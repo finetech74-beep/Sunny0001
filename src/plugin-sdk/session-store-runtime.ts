@@ -158,7 +158,6 @@ function preserveCoreRecoveryState(
     ? { ...publicPatch, ...recoveryState }
     : clearRecoveryStateForRotatedSessionPatch(persistedEntry, publicPatch);
 }
-
 function resolveLegacySessionStoreTarget(storePath: string): {
   agentId?: string;
   storePath: string;

@@ -483,6 +483,11 @@ export function createPluginRuntimeMock(overrides: DeepPartial<PluginRuntime> = 
       vi.fn() as unknown as PluginRuntime["channel"]["session"]["recordSessionMetaFromInbound"],
     recordInboundSession:
       vi.fn() as unknown as PluginRuntime["channel"]["session"]["recordInboundSession"],
+    resetSessionEntryLifecycle: vi
+      .fn()
+      .mockResolvedValue(
+        null,
+      ) as unknown as PluginRuntime["channel"]["session"]["resetSessionEntryLifecycle"],
     updateLastRoute: vi.fn() as unknown as PluginRuntime["channel"]["session"]["updateLastRoute"],
     resolveEntryResetFreshness: vi.fn(resolveSessionEntryResetFreshness),
   };
@@ -634,6 +639,11 @@ export function createPluginRuntimeMock(overrides: DeepPartial<PluginRuntime> = 
           .mockResolvedValue(
             null,
           ) as unknown as PluginRuntime["agent"]["session"]["patchSessionEntry"],
+        resetSessionEntryLifecycle: vi
+          .fn()
+          .mockResolvedValue(
+            null,
+          ) as unknown as PluginRuntime["agent"]["session"]["resetSessionEntryLifecycle"],
         upsertSessionEntry: vi
           .fn()
           .mockResolvedValue(
