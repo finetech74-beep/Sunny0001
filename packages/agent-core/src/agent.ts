@@ -180,6 +180,11 @@ class PendingMessageQueue {
     this.messages.push(message);
   }
 
+  /** Insert messages at the head, preserving their given order. */
+  prepend(messages: AgentMessage[]): void {
+    this.messages = [...messages, ...this.messages];
+  }
+
   hasItems(): boolean {
     return this.messages.length > 0;
   }
@@ -565,11 +570,11 @@ export class Agent {
       getSteeringMessages,
       getFollowUpMessages: async () => this.followUpQueue.drain(),
       // Guard termination can fire while drained-but-unconsumed steering is
-      // still in flight; put it back so the next run processes it.
+      // still in flight; put it back so the next run processes it. Prepend
+      // (not append) so already-drained messages keep their original FIFO
+      // position ahead of messages still waiting in the queue.
       requeueSteeringMessages: (messages) => {
-        for (const message of messages) {
-          this.steeringQueue.enqueue(message);
-        }
+        this.steeringQueue.prepend(messages);
       },
     };
   }

@@ -4279,6 +4279,59 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     expect(lastAssistantText(agent.state.messages)).toBe("redirected");
   });
 
+  it("requeues two drained steering messages in their original FIFO order", async () => {
+    const requestMessages: Message[][] = [];
+    const args = { url: "https://mam.example/v1/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "ping", args),
+      turn("call-2", "ping", args),
+      turn("call-3", "ping", args),
+      [{ type: "text", text: "after-first" }],
+      [{ type: "text", text: "after-second" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    let toolUseCount = 0;
+    agent.subscribe(async (event) => {
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        if (event.message.stopReason === "toolUse") {
+          await Promise.resolve();
+          toolUseCount += 1;
+          if (toolUseCount === 3) {
+            // Two steering messages queue while the third identical ping is
+            // about to trip the guard.
+            agent.steer({ role: "user", content: "first", timestamp: 10 });
+            agent.steer({ role: "user", content: "second", timestamp: 11 });
+          }
+        }
+      }
+    });
+
+    await agent.prompt("start");
+
+    // The guard fires after the third identical ping. In one-at-a-time mode
+    // only "first" was drained into the run; "second" is still in the queue.
+    expect(requestMessages).toHaveLength(3);
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+
+    // Requeue must restore FIFO order: "first" (drained first) is processed
+    // before "second" (still queued) in the next run.
+    await agent.continue();
+    expect(requestMessages).toHaveLength(5);
+    expect(requestMessages[3].filter((m) => m.role === "user").at(-1)).toMatchObject({
+      content: "first",
+    });
+    expect(requestMessages[4].filter((m) => m.role === "user").at(-1)).toMatchObject({
+      content: "second",
+    });
+    expect(lastAssistantText(agent.state.messages)).toBe("after-second");
+  });
+
   it("resets the idle counter when the signature changes", async () => {
     const requestMessages: Message[][] = [];
     const first = { url: "https://mam.example/v1/status", mode: "poll" };

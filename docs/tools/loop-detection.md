@@ -146,13 +146,18 @@ picks it up.
 
 ## Recommended setup
 
-- For smaller models, set `enabled: true`. Flagship models rarely need rolling-history detection and can
-  leave the master switch `false` while still benefiting from the
-  runLoop guards and the post-compaction guard.
+- Leave `enabled` **unset** for most agents: the runLoop guards are on by
+  default at runtime (200 turns / 3 error batches / 3 idle repeats), so no
+  `tools.loopDetection` block is needed at all. Do **not** set
+  `enabled: false` to "just turn off rolling-history detection" — it disables
+  **all** of the new guardrails, including the runLoop guards and the
+  post-compaction guard, not only the rolling-history detectors.
+- For smaller models that do want rolling-history detection, set
+  `enabled: true` explicitly.
 - Lower `turnLimit` for long-lived background agents where a runaway would be
   most expensive.
-- To disable everything, including the runLoop guards, set
-  `tools.loopDetection.enabled: false` explicitly.
+- To disable everything — runLoop guards, rolling-history detectors, and the
+  post-compaction guard — set `tools.loopDetection.enabled: false` explicitly.
 
 ## Post-compaction guard
 
