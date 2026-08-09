@@ -4414,6 +4414,41 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     expect(lastAssistantText(agent.state.messages)).toBe("done");
   });
 
+  it("does not reset the idle streak on a tool-less turn", async () => {
+    const requestMessages: Message[][] = [];
+    const args = { url: "https://mam.example/v1/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "ping", args),
+      [{ type: "text", text: "thinking between polls" }],
+      turn("call-2", "ping", args),
+      turn("call-3", "ping", args),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    // A steering message after every turn keeps the run going across the
+    // tool-less turn (which would otherwise end the run naturally).
+    agent.subscribe(async (event) => {
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        await Promise.resolve();
+        agent.steer({ role: "user", content: "continue", timestamp: 10 });
+      }
+    });
+
+    await agent.prompt("start");
+
+    // The tool-less turn neither extends nor resets the streak: the third
+    // identical ping after the text-only turn still trips the guard (4
+    // provider requests total). A reset would need a fifth request.
+    expect(requestMessages).toHaveLength(4);
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+  });
+
   it("resets the idle counter on continuation", async () => {
     const requestMessages1: Message[][] = [];
     const stream1 = agentLoop(

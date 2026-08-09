@@ -317,4 +317,70 @@ describe("worker launch descriptor", () => {
       "invalid worker launch descriptor",
     );
   });
+
+  it("round-trips an operator-serialized loopGuardConfig on the assignment", () => {
+    const descriptor = launchDescriptor();
+    descriptor.assignment.loopGuardConfig = {
+      maxTurns: 50,
+      maxConsecutiveErrorBatches: 3,
+      maxIdleRepeatCalls: 5,
+    };
+
+    expect(parseWorkerLaunchDescriptor(structuredClone(descriptor))).toEqual(descriptor);
+
+    // A fully-disabled (opt-out) state serializes as all-undefined values.
+    const disabled = launchDescriptor();
+    disabled.assignment.loopGuardConfig = {
+      maxTurns: undefined,
+      maxConsecutiveErrorBatches: undefined,
+      maxIdleRepeatCalls: undefined,
+    };
+    expect(parseWorkerLaunchDescriptor(structuredClone(disabled))).toEqual(disabled);
+  });
+
+  it("rejects a malformed loopGuardConfig on the assignment", () => {
+    const descriptor = launchDescriptor();
+    const cases: unknown[] = [
+      {
+        ...descriptor,
+        assignment: { ...descriptor.assignment, loopGuardConfig: { maxTurns: -1 } },
+      },
+      {
+        ...descriptor,
+        assignment: {
+          ...descriptor.assignment,
+          loopGuardConfig: { maxTurns: 1.5, maxConsecutiveErrorBatches: 3, maxIdleRepeatCalls: 3 },
+        },
+      },
+      {
+        ...descriptor,
+        assignment: {
+          ...descriptor.assignment,
+          loopGuardConfig: {
+            maxTurns: "200",
+            maxConsecutiveErrorBatches: 3,
+            maxIdleRepeatCalls: 3,
+          },
+        },
+      },
+      {
+        ...descriptor,
+        assignment: {
+          ...descriptor.assignment,
+          loopGuardConfig: {
+            maxTurns: 50,
+            maxConsecutiveErrorBatches: 3,
+            maxIdleRepeatCalls: 3,
+            unexpected: true,
+          },
+        },
+      },
+    ];
+
+    for (const candidate of cases) {
+      expect(() => parseWorkerLaunchDescriptor(candidate)).toThrow(
+        "invalid worker launch descriptor",
+      );
+    }
+  });
 });

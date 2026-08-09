@@ -122,7 +122,10 @@ defaults; `tools.loopDetection.enabled: false` disables all three.
   inside one assistant message (a concurrent parallel batch) count as a single
   occurrence, because no result or retry interval separates them - the streak
   only builds when the identical call repeats across turns, each a provider
-  round trip after the model saw the previous result.
+  round trip after the model saw the previous result. A turn with no tool
+  calls at all neither extends nor resets any streak - the model made no
+  repeat decision - so an intervening text-only turn does not mask an idle
+  loop.
 
 Guard state is scoped to a single run: continuations and new runs start with a
 fresh budget (same semantics as the tool-loop recovery allowance). Termination

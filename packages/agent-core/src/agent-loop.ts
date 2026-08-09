@@ -458,10 +458,14 @@ async function runLoop(
       }
       // A signature that did not appear this turn had its consecutive streak
       // broken; drop it so a stale count cannot accumulate across gaps.
-      // Map iteration tolerates deleting entries mid-loop.
-      for (const signature of idleRepeatCounts.keys()) {
-        if (!seenSignatures.has(signature)) {
-          idleRepeatCounts.delete(signature);
+      // Map iteration tolerates deleting entries mid-loop. A turn with no
+      // tool calls at all neither extends nor resets any streak (the model
+      // made no repeat decision), so keep the map untouched in that case.
+      if (seenSignatures.size > 0) {
+        for (const signature of idleRepeatCounts.keys()) {
+          if (!seenSignatures.has(signature)) {
+            idleRepeatCounts.delete(signature);
+          }
         }
       }
     }
