@@ -393,21 +393,26 @@ export function createBeamMirrorRunner(params: {
           catalog.id !== "beam" && mirror.catalogs.includes(catalog.id),
       );
       const catalogById = new Map(catalogs.map((catalog) => [catalog.id, catalog]));
+      const observedCatalogIds = new Set<string>();
       const candidates: BeamMirrorCandidate[] = [];
       for (const catalog of catalogs) {
         try {
           const hosts = await catalog.list({ agentId, limitPerHost: MIRROR_LIST_LIMIT });
+          observedCatalogIds.add(catalog.id);
           candidates.push(...hostCandidates(catalog.id, hosts, activeSinceMs));
         } catch (error) {
           warnThrottled(`beam mirror list failed for ${catalog.id}: ${String(error)}`);
         }
       }
       candidates.sort((left, right) => right.recencyAt - left.recencyAt);
+      const activeKeys = new Set(
+        candidates.map(
+          (candidate) => `${candidate.catalogId}\0${candidate.hostId}\0${candidate.threadId}`,
+        ),
+      );
       const selected = candidates.slice(0, MIRROR_MAX_SESSIONS);
-      const selectedKeys = new Set<string>();
       for (const candidate of selected) {
         const key = `${candidate.catalogId}\0${candidate.hostId}\0${candidate.threadId}`;
-        selectedKeys.add(key);
         const catalog = catalogById.get(candidate.catalogId);
         if (!catalog) {
           continue;
@@ -428,7 +433,9 @@ export function createBeamMirrorRunner(params: {
       // Sessions that left the active window get one final completed upload so
       // remote rows flip from live to completed instead of lingering until TTL.
       for (const [key, entry] of tracked) {
-        if (selectedKeys.has(key)) {
+        // Completion requires a successful full catalog observation. The cap only
+        // bounds reads/uploads; overflow and list failures do not prove inactivity.
+        if (!observedCatalogIds.has(entry.candidate.catalogId) || activeKeys.has(key)) {
           continue;
         }
         tracked.delete(key);
