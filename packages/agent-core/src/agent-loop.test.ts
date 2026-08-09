@@ -4233,6 +4233,41 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     );
   });
 
+  it("trips when alternating parallel batches repeat two signatures across turns", async () => {
+    const requestMessages: Message[][] = [];
+    const argsA = { url: "https://mam.example/v1/status", mode: "poll" };
+    const argsB = { url: "https://mam.example/v2/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      [
+        { type: "toolCall", id: "call-1", name: "ping", arguments: argsA },
+        { type: "toolCall", id: "call-2", name: "ping", arguments: argsB },
+      ],
+      [
+        { type: "toolCall", id: "call-3", name: "ping", arguments: argsA },
+        { type: "toolCall", id: "call-4", name: "ping", arguments: argsB },
+      ],
+      [
+        { type: "toolCall", id: "call-5", name: "ping", arguments: argsA },
+        { type: "toolCall", id: "call-6", name: "ping", arguments: argsB },
+      ],
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    await agent.prompt("start");
+
+    // Each alternating batch is one observed occurrence per signature. A
+    // single shared streak would reset on every A/B switch and never trip;
+    // per-signature streaks reach 3 on the third batch.
+    expect(requestMessages).toHaveLength(3);
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+  });
+
   it("requeues drained steering when a post-tool guard fires", async () => {
     const requestMessages: Message[][] = [];
     const args = { url: "https://mam.example/v1/status", mode: "poll" };
@@ -4323,10 +4358,10 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     // before "second" (still queued) in the next run.
     await agent.continue();
     expect(requestMessages).toHaveLength(5);
-    expect(requestMessages[3]?.filter((m) => m.role === "user").at(-1)).toMatchObject({
+    expect(requestMessages[3]?.findLast((m) => m.role === "user")).toMatchObject({
       content: "first",
     });
-    expect(requestMessages[4]?.filter((m) => m.role === "user").at(-1)).toMatchObject({
+    expect(requestMessages[4]?.findLast((m) => m.role === "user")).toMatchObject({
       content: "second",
     });
     expect(lastAssistantText(agent.state.messages)).toBe("after-second");

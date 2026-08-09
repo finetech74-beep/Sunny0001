@@ -324,8 +324,11 @@ async function runLoop(
   // restart the counters (same scope as toolLoopRecoveryState).
   let turnCount = 0;
   let consecutiveErrorBatches = 0;
-  let lastToolSignature: string | undefined;
-  let idleRepeatCount = 0;
+  // Per-signature consecutive-repeat counts for the idle-repeat guard. A
+  // signature's streak only survives turns in which it actually appears, so
+  // alternating parallel batches [A,B],[A,B],[A,B] build each signature's
+  // count to 3 instead of resetting on every alternation.
+  const idleRepeatCounts = new Map<string, number>();
   // Check for steering messages at start (user may have typed while waiting)
   const initialSteering = getSteeringAtCheckpoint(config);
   let pendingMessages: AgentMessage[] = Array.isArray(initialSteering)
@@ -444,17 +447,21 @@ async function runLoop(
           continue;
         }
         seenSignatures.add(signature);
-        if (signature === lastToolSignature) {
-          idleRepeatCount += 1;
-        } else {
-          lastToolSignature = signature;
-          idleRepeatCount = 1;
-        }
-        if (
-          config.maxIdleRepeatCalls !== undefined &&
-          idleRepeatCount >= config.maxIdleRepeatCalls
-        ) {
+        // Each signature tracks its own consecutive streak across turns.
+        // A batch that alternates signatures (e.g. [A,B] then [A,B] again)
+        // still advances both streaks instead of resetting on each switch.
+        const count = (idleRepeatCounts.get(signature) ?? 0) + 1;
+        idleRepeatCounts.set(signature, count);
+        if (config.maxIdleRepeatCalls !== undefined && count >= config.maxIdleRepeatCalls) {
           return LOOP_GUARD_MAX_IDLE_REPEATS_MESSAGE(config.maxIdleRepeatCalls);
+        }
+      }
+      // A signature that did not appear this turn had its consecutive streak
+      // broken; drop it so a stale count cannot accumulate across gaps.
+      // Map iteration tolerates deleting entries mid-loop.
+      for (const signature of idleRepeatCounts.keys()) {
+        if (!seenSignatures.has(signature)) {
+          idleRepeatCounts.delete(signature);
         }
       }
     }

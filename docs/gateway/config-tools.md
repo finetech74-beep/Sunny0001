@@ -251,7 +251,7 @@ Loop protection has two layers:
 }
 ```
 
-See [Loop detection](../tools/loop-detection.md) for termination semantics, what counts as a repeat, and the `enabled: false` kill switch.
+See [Loop detection](/tools/loop-detection) for termination semantics, what counts as a repeat, and the `enabled: false` kill switch.
 
 ### `tools.web`
 
