@@ -116,8 +116,11 @@ const WORKER_TOOL_CONFIG = { plugins: { enabled: false } } satisfies OpenClawCon
  * overrides, `enabled: false` kill switch) into the launch descriptor; the
  * worker sandbox runs with a fixed minimal config, so without a serialized
  * value it falls back to that fixed resolution (built-in defaults, guards on).
+ *
+ * Module-internal: only the turn harness consumes it, so an export would be
+ * flagged as dead code by the production Knip scan (test usage is excluded).
  */
-export function resolveWorkerSessionLoopGuardConfig(
+function resolveWorkerSessionLoopGuardConfig(
   serialized: LoopGuardRuntimeConfig | undefined,
 ): LoopGuardRuntimeConfig {
   return (
