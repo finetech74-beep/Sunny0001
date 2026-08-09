@@ -8,17 +8,21 @@ read_when:
   - You hit `compaction_loop_persisted` aborts after a context-overflow retry
 ---
 
-OpenClaw has two cooperating guardrails against repetitive tool-call patterns,
-both configured under `tools.loopDetection`:
+OpenClaw has three cooperating guardrails against runaway loop behavior, all
+configured under `tools.loopDetection`:
 
-1. **Loop detection** (`enabled`) - disabled by default. Watches the rolling
+1. **RunLoop guards** (on by default at runtime) - three hard cutoffs inside
+   the agent-core run loop: a maximum assistant-turn count, a maximum
+   consecutive all-error tool batches, and a maximum identical repeated tool
+   call. They end the run gracefully instead of burning tokens.
+2. **Loop detection** (`enabled`) - disabled by default. Watches the rolling
    tool-call history for repeated patterns and unknown-tool retries.
-2. **Post-compaction guard** - enabled whenever
+3. **Post-compaction guard** - enabled whenever
    `enabled` is not explicitly `false`. Arms after every compaction-retry and
    aborts the run if the agent repeats the same `(tool, args, result)` triple
    within the window.
 
-Set `tools.loopDetection.enabled: false` to silence both guardrails.
+Set `tools.loopDetection.enabled: false` to silence all of them.
 
 ## Why this exists
 
@@ -28,6 +32,9 @@ Set `tools.loopDetection.enabled: false` to silence both guardrails.
 - Detect specific repeated-call patterns for known polling tools.
 - Break context-overflow -> compaction -> same-loop cycles instead of letting
   them run indefinitely.
+- Bound turns even when a loop hides inside **successful** tool output (e.g.
+  an HTTP 429 masked as a normal response) - the idle-repeat guard keys on the
+  tool name and arguments only, never on results.
 
 ## Configuration block
 
@@ -37,7 +44,12 @@ Global setting:
 {
   tools: {
     loopDetection: {
-      enabled: false, // master switch for the rolling-history detectors
+      // Master switch. `false` disables everything below.
+      enabled: false,
+      // Optional per-guard overrides (defaults: 200 / 3 / 3):
+      turnLimit: 200,
+      maxConsecutiveErrorBatches: 3,
+      maxIdleRepeatCalls: 3,
     },
   },
 }
@@ -54,6 +66,7 @@ Per-agent override (optional, at `agents.entries.*.tools.loopDetection`):
         tools: {
           loopDetection: {
             enabled: true,
+            turnLimit: 50,
           },
         },
       },
@@ -62,15 +75,18 @@ Per-agent override (optional, at `agents.entries.*.tools.loopDetection`):
 }
 ```
 
-The per-agent setting overrides the global setting.
+The per-agent setting overrides the global setting field by field.
 
 You can also enable the global rolling-history detectors in **Settings -> Labs** in the Control UI.
 
 ### Field behavior
 
-| Field     | Default | Effect                                                                                            |
-| --------- | ------- | ------------------------------------------------------------------------------------------------- |
-| `enabled` | `false` | Master switch for the rolling-history detectors. `false` also disables the post-compaction guard. |
+| Field                        | Default | Effect                                                                                                            |
+| ---------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------- |
+| `enabled`                    | unset   | Master switch. `false` disables the runLoop guards, the rolling-history detectors, and the post-compaction guard. |
+| `turnLimit`                  | `200`   | Maximum assistant turns in one run before graceful termination (agent-core `maxTurns`).                           |
+| `maxConsecutiveErrorBatches` | `3`     | Maximum consecutive tool batches in which every call errored; any successful result resets the streak.            |
+| `maxIdleRepeatCalls`         | `3`     | Maximum consecutive tool calls with the same name and identical arguments; fires even when results succeed.       |
 
 For `exec`, no-progress hashing compares stable command outcomes (status,
 exit code, timed-out flag, output) and ignores volatile runtime metadata such
@@ -81,12 +97,53 @@ result. When a run id is available, history is evaluated only within that run,
 so scheduled heartbeat cycles and fresh runs do not inherit stale loop counts
 from earlier runs.
 
+## RunLoop guards
+
+The three runLoop guards live in the agent-core loop that drives main,
+embedded, worker, and sub-agent runs. They are **on by default at runtime**
+with built-in defaults (`200` turns, `3` consecutive error batches, `3` idle
+repeats) and apply to every agent that runs the native loop, even with no
+`tools.loopDetection` block at all. Per-key values in the config override the
+defaults; `tools.loopDetection.enabled: false` disables all three.
+
+- **Turn limit** (`turnLimit` / `maxTurns`): counts assistant responses in one
+  run. Reaching the limit stops the run with a terminal assistant message
+  instead of making another provider request, so no extra tokens are burned.
+- **Consecutive error batches** (`maxConsecutiveErrorBatches`): counts tool
+  batches in which _every_ finalized call errored. Any successful result (or a
+  turn without tool calls) resets the streak.
+- **Idle repeats** (`maxIdleRepeatCalls`): counts consecutive tool calls with
+  the same name and byte-identical arguments (stable-stringified). The streak
+  resets when the name or arguments change. Results are deliberately ignored,
+  so a "successful" output that hides a failure still cannot spin forever.
+
+Guard state is scoped to a single run: continuations and new runs start with a
+fresh budget (same semantics as the tool-loop recovery allowance). Termination
+is graceful - the run ends with a terminal assistant message and an
+`agent_end` event, and queued steering/follow-up messages stay queued for the
+next run.
+
+```json5
+{
+  tools: {
+    loopDetection: {
+      enabled: true, // rolling-history detectors + runLoop guards
+      turnLimit: 50, // tight budget for long-lived background agents
+      maxConsecutiveErrorBatches: 2,
+      maxIdleRepeatCalls: 3,
+    },
+  },
+}
+```
+
 ## Recommended setup
 
 - For smaller models, set `enabled: true`. Flagship models rarely need rolling-history detection and can
   leave the master switch `false` while still benefiting from the
-  post-compaction guard.
-- To disable everything, including the post-compaction guard, set
+  runLoop guards and the post-compaction guard.
+- Lower `turnLimit` for long-lived background agents where a runaway would be
+  most expensive.
+- To disable everything, including the runLoop guards, set
   `tools.loopDetection.enabled: false` explicitly.
 
 ## Post-compaction guard

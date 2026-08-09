@@ -3732,3 +3732,466 @@ describe("agentLoop thinking state", () => {
   });
 });
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
+
+function makeGuardAssistantMessage(content: AssistantMessage["content"]): AssistantMessage {
+  return {
+    role: "assistant",
+    content,
+    api: "test-api",
+    provider: "test-provider",
+    model: "test-model",
+    usage: TEST_USAGE,
+    stopReason: content.some((item) => item.type === "toolCall") ? "toolUse" : "stop",
+    timestamp: 1,
+  };
+}
+
+function makeGuardTurnSequenceStream(
+  turns: AssistantMessage["content"][],
+  requestMessages: Message[][],
+): StreamFn {
+  let turnIndex = 0;
+  return (_activeModel, context) => {
+    requestMessages.push(context.messages.slice());
+    const content = turns[turnIndex];
+    turnIndex += 1;
+    if (!content) {
+      throw new Error(`unexpected provider request ${turnIndex}`);
+    }
+    const stream = createAssistantMessageEventStream();
+    queueMicrotask(() => {
+      const message = makeGuardAssistantMessage(content);
+      stream.push({
+        type: "done",
+        reason: message.stopReason === "toolUse" ? "toolUse" : "stop",
+        message,
+      });
+      stream.end();
+    });
+    return stream;
+  };
+}
+
+describe("agentLoop maxTurns guard", () => {
+  function makeGuardTool(name: string, executed: string[]): AgentTool {
+    return {
+      name,
+      label: name,
+      description: name,
+      parameters: Type.Object({}, { additionalProperties: false }),
+      execute: async () => {
+        executed.push(name);
+        return {
+          content: [{ type: "text", text: `${name} result` }],
+          details: { name },
+        };
+      },
+    };
+  }
+
+  function lastAssistantText(messages: AgentMessage[]): string {
+    const last = messages.at(-1);
+    if (!last || last.role !== "assistant") {
+      return "";
+    }
+    return last.content
+      .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
+      .map((part) => part.text)
+      .join("");
+  }
+
+  function toolUseTurn(id: string, name: string, args: Record<string, unknown> = {}) {
+    return [{ type: "toolCall" as const, id, name, arguments: args }];
+  }
+
+  it("terminates gracefully after maxTurns assistant responses", async () => {
+    const executed: string[] = [];
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      toolUseTurn("call-1", "work"),
+      toolUseTurn("call-2", "work"),
+      toolUseTurn("call-3", "work"),
+      toolUseTurn("call-4", "work"),
+      toolUseTurn("call-5", "work"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [makeGuardTool("work", executed)] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxTurns: 2,
+    });
+    await agent.prompt("start");
+
+    expect(requestMessages).toHaveLength(2);
+    expect(executed).toEqual(["work", "work"]);
+    expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+    expect(lastAssistantText(agent.state.messages)).toContain("maximum of 2 assistant turns");
+  });
+
+  it("does not terminate when maxTurns is unset", async () => {
+    const executed: string[] = [];
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      toolUseTurn("call-1", "work"),
+      toolUseTurn("call-2", "work"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [makeGuardTool("work", executed)] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+    });
+    await agent.prompt("start");
+
+    expect(requestMessages).toHaveLength(3);
+    expect(executed).toEqual(["work", "work"]);
+    expect(lastAssistantText(agent.state.messages)).toBe("done");
+  });
+
+  it("does not replace a natural stop that coincides with the limit", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      toolUseTurn("call-1", "work"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [makeGuardTool("work", [])] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxTurns: 2,
+    });
+    await agent.prompt("start");
+
+    expect(requestMessages).toHaveLength(2);
+    expect(lastAssistantText(agent.state.messages)).toBe("done");
+    expect(lastAssistantText(agent.state.messages)).not.toContain("maxTurns");
+  });
+
+  it("resets the turn budget on continuation", async () => {
+    const requestMessages1: Message[][] = [];
+    const stream1 = agentLoop(
+      [{ role: "user", content: "start", timestamp: 1 }],
+      { systemPrompt: "", messages: [], tools: [makeGuardTool("work", [])] },
+      // Stop after the first tool turn so the run ends on a toolResult (the
+      // loop always requests another provider turn after a tool batch).
+      { ...config, maxTurns: 2, shouldStopAfterTurn: () => true },
+      undefined,
+      makeGuardTurnSequenceStream([toolUseTurn("call-1", "work")], requestMessages1),
+    );
+    await collectEvents(stream1);
+    const result1 = await stream1.result();
+    expect(requestMessages1).toHaveLength(1);
+    expect(result1.at(-1)).toMatchObject({ role: "toolResult" });
+
+    // A continuation gets a fresh budget: it may run two more turns and the
+    // second one trips the limit again.
+    const requestMessages2: Message[][] = [];
+    const stream2 = agentLoopContinue(
+      { systemPrompt: "", messages: result1, tools: [makeGuardTool("work", [])] },
+      { ...config, maxTurns: 2 },
+      undefined,
+      makeGuardTurnSequenceStream(
+        [toolUseTurn("call-2", "work"), toolUseTurn("call-3", "work")],
+        requestMessages2,
+      ),
+    );
+    await collectEvents(stream2);
+    const result2 = await stream2.result();
+
+    expect(requestMessages2).toHaveLength(2);
+    expect(lastAssistantText(result2)).toContain("maximum of 2 assistant turns");
+  });
+});
+
+describe("agentLoop maxConsecutiveErrorBatches guard", () => {
+  function failingTool(name: string): AgentTool {
+    return {
+      name,
+      label: name,
+      description: name,
+      parameters: Type.Object({}, { additionalProperties: false }),
+      execute: async () => {
+        throw new Error(`${name} exploded`);
+      },
+    };
+  }
+
+  function okTool(name: string): AgentTool {
+    return {
+      name,
+      label: name,
+      description: name,
+      parameters: Type.Object({}, { additionalProperties: false }),
+      execute: async () => ({
+        content: [{ type: "text", text: `${name} ok` }],
+        details: {},
+      }),
+    };
+  }
+
+  function turn(id: string, name: string) {
+    return [{ type: "toolCall" as const, id, name, arguments: {} }];
+  }
+
+  function lastAssistantText(messages: AgentMessage[]): string {
+    const last = messages.at(-1);
+    if (!last || last.role !== "assistant") {
+      return "";
+    }
+    return last.content
+      .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
+      .map((part) => part.text)
+      .join("");
+  }
+
+  it("terminates after maxConsecutiveErrorBatches all-error batches", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "boom"),
+      turn("call-2", "boom"),
+      turn("call-3", "boom"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [failingTool("boom")] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxConsecutiveErrorBatches: 3,
+    });
+    await agent.prompt("start");
+
+    expect(requestMessages).toHaveLength(3);
+    expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "3 consecutive tool batches in a row ended in errors",
+    );
+  });
+
+  it("resets the error-batch counter after a successful batch", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "boom"),
+      turn("call-2", "boom"),
+      turn("call-3", "ok"),
+      turn("call-4", "boom"),
+      turn("call-5", "boom"),
+      turn("call-6", "boom"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [failingTool("boom"), okTool("ok")] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxConsecutiveErrorBatches: 3,
+    });
+    await agent.prompt("start");
+
+    // 2 errors -> success resets -> 3 errors trip the guard on the 6th request.
+    expect(requestMessages).toHaveLength(6);
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "3 consecutive tool batches in a row ended in errors",
+    );
+  });
+
+  it("does not terminate while batches mix errors and successes", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "boom"),
+      turn("call-2", "ok"),
+      turn("call-3", "boom"),
+      turn("call-4", "ok"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [failingTool("boom"), okTool("ok")] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxConsecutiveErrorBatches: 3,
+    });
+    await agent.prompt("start");
+
+    expect(requestMessages).toHaveLength(5);
+    expect(lastAssistantText(agent.state.messages)).toBe("done");
+  });
+
+  it("resets the error-batch counter on continuation", async () => {
+    const requestMessages1: Message[][] = [];
+    const stream1 = agentLoop(
+      [{ role: "user", content: "start", timestamp: 1 }],
+      { systemPrompt: "", messages: [], tools: [failingTool("boom")] },
+      // Stop after the first tool turn so the run ends on a toolResult.
+      { ...config, maxConsecutiveErrorBatches: 3, shouldStopAfterTurn: () => true },
+      undefined,
+      makeGuardTurnSequenceStream([turn("call-1", "boom")], requestMessages1),
+    );
+    await collectEvents(stream1);
+    const result1 = await stream1.result();
+    // One error batch stays under the 3-batch limit and the run ends naturally.
+    expect(requestMessages1).toHaveLength(1);
+    expect(result1.at(-1)).toMatchObject({ role: "toolResult" });
+
+    const requestMessages2: Message[][] = [];
+    const stream2 = agentLoopContinue(
+      { systemPrompt: "", messages: result1, tools: [failingTool("boom")] },
+      { ...config, maxConsecutiveErrorBatches: 3 },
+      undefined,
+      makeGuardTurnSequenceStream(
+        [turn("call-3", "boom"), turn("call-4", "boom"), turn("call-5", "boom")],
+        requestMessages2,
+      ),
+    );
+    await collectEvents(stream2);
+    const result2 = await stream2.result();
+
+    expect(requestMessages2).toHaveLength(3);
+    expect(lastAssistantText(result2)).toContain(
+      "3 consecutive tool batches in a row ended in errors",
+    );
+  });
+});
+
+describe("agentLoop maxIdleRepeatCalls guard", () => {
+  function pingTool(): AgentTool {
+    return {
+      name: "ping",
+      label: "ping",
+      description: "ping",
+      parameters: Type.Any(),
+      execute: async () => ({
+        content: [{ type: "text", text: "pong" }],
+        details: {},
+      }),
+    };
+  }
+
+  function otherTool(): AgentTool {
+    return {
+      name: "other",
+      label: "other",
+      description: "other",
+      parameters: Type.Any(),
+      execute: async () => ({
+        content: [{ type: "text", text: "other ok" }],
+        details: {},
+      }),
+    };
+  }
+
+  function turn(id: string, name: string, args: Record<string, unknown>) {
+    return [{ type: "toolCall" as const, id, name, arguments: args }];
+  }
+
+  function lastAssistantText(messages: AgentMessage[]): string {
+    const last = messages.at(-1);
+    if (!last || last.role !== "assistant") {
+      return "";
+    }
+    return last.content
+      .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
+      .map((part) => part.text)
+      .join("");
+  }
+
+  it("terminates on identical repeated calls even when results succeed", async () => {
+    const requestMessages: Message[][] = [];
+    const args = { url: "https://mam.example/v1/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "ping", args),
+      turn("call-2", "ping", args),
+      turn("call-3", "ping", args),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    await agent.prompt("start");
+
+    // Success results do not hide the loop: the guard keys on name + args only.
+    expect(requestMessages).toHaveLength(3);
+    expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+  });
+
+  it("resets the idle counter when the signature changes", async () => {
+    const requestMessages: Message[][] = [];
+    const first = { url: "https://mam.example/v1/status", mode: "poll" };
+    const second = { url: "https://mam.example/v1/status", mode: "watch" };
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "ping", first),
+      turn("call-2", "ping", first),
+      turn("call-3", "ping", second),
+      turn("call-4", "ping", first),
+      turn("call-5", "ping", first),
+      turn("call-6", "ping", first),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    await agent.prompt("start");
+
+    // 2x first -> second (reset) -> 3x first trips the guard on the 6th request.
+    expect(requestMessages).toHaveLength(6);
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+  });
+
+  it("does not terminate while the signature keeps changing", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "ping", { url: "a" }),
+      turn("call-2", "ping", { url: "b" }),
+      turn("call-3", "other", { url: "a" }),
+      turn("call-4", "ping", { url: "a" }),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool(), otherTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    await agent.prompt("start");
+
+    expect(requestMessages).toHaveLength(5);
+    expect(lastAssistantText(agent.state.messages)).toBe("done");
+  });
+
+  it("resets the idle counter on continuation", async () => {
+    const requestMessages1: Message[][] = [];
+    const stream1 = agentLoop(
+      [{ role: "user", content: "start", timestamp: 1 }],
+      { systemPrompt: "", messages: [], tools: [pingTool()] },
+      // Stop after the first tool turn so the run ends on a toolResult.
+      { ...config, maxIdleRepeatCalls: 3, shouldStopAfterTurn: () => true },
+      undefined,
+      makeGuardTurnSequenceStream([turn("call-1", "ping", { url: "a" })], requestMessages1),
+    );
+    await collectEvents(stream1);
+    const result1 = await stream1.result();
+    // One ping stays under the 3-repeat limit and the run ends naturally.
+    expect(requestMessages1).toHaveLength(1);
+    expect(result1.at(-1)).toMatchObject({ role: "toolResult" });
+
+    const requestMessages2: Message[][] = [];
+    const stream2 = agentLoopContinue(
+      { systemPrompt: "", messages: result1, tools: [pingTool()] },
+      { ...config, maxIdleRepeatCalls: 3 },
+      undefined,
+      makeGuardTurnSequenceStream(
+        [
+          turn("call-2", "ping", { url: "a" }),
+          turn("call-3", "ping", { url: "a" }),
+          turn("call-4", "ping", { url: "a" }),
+        ],
+        requestMessages2,
+      ),
+    );
+    await collectEvents(stream2);
+    const result2 = await stream2.result();
+
+    expect(requestMessages2).toHaveLength(3);
+    expect(lastAssistantText(result2)).toContain("identical arguments 3 times in a row");
+  });
+});

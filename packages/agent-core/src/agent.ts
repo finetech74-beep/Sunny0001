@@ -160,6 +160,12 @@ export interface AgentOptions {
   maxRetryDelayMs?: number;
   /** Default strategy for executing multiple tool calls in one assistant message. */
   toolExecution?: ToolExecutionMode;
+  /** Maximum assistant turns per loop run; undefined disables (default). */
+  maxTurns?: number;
+  /** Maximum consecutive all-error tool batches before graceful termination; undefined disables. */
+  maxConsecutiveErrorBatches?: number;
+  /** Maximum consecutive identical tool calls (same name + args) before graceful termination; undefined disables. */
+  maxIdleRepeatCalls?: number;
 }
 
 class PendingMessageQueue {
@@ -261,6 +267,12 @@ export class Agent {
   public maxRetryDelayMs?: number;
   /** Tool execution strategy for assistant messages that contain multiple tool calls. */
   public toolExecution: ToolExecutionMode;
+  /** Maximum assistant turns per loop run; undefined disables (default). */
+  public maxTurns?: number;
+  /** Maximum consecutive all-error tool batches before graceful termination; undefined disables. */
+  public maxConsecutiveErrorBatches?: number;
+  /** Maximum consecutive identical tool calls (same name + args) before graceful termination; undefined disables. */
+  public maxIdleRepeatCalls?: number;
 
   constructor(options: AgentOptions = {}) {
     this.mutableState = createMutableAgentState(options.initialState);
@@ -284,6 +296,9 @@ export class Agent {
     this.transport = options.transport ?? "auto";
     this.maxRetryDelayMs = options.maxRetryDelayMs;
     this.toolExecution = options.toolExecution ?? "parallel";
+    this.maxTurns = options.maxTurns;
+    this.maxConsecutiveErrorBatches = options.maxConsecutiveErrorBatches;
+    this.maxIdleRepeatCalls = options.maxIdleRepeatCalls;
   }
 
   /**
@@ -526,6 +541,9 @@ export class Agent {
       thinkingBudgets: this.thinkingBudgets,
       maxRetryDelayMs: this.maxRetryDelayMs,
       toolExecution: this.toolExecution,
+      maxTurns: this.maxTurns,
+      maxConsecutiveErrorBatches: this.maxConsecutiveErrorBatches,
+      maxIdleRepeatCalls: this.maxIdleRepeatCalls,
       beforeToolCall: this.beforeToolCall,
       beforeToolBatch: getInternalBeforeToolBatch(this),
       toolLoopRecoveryState: this.toolLoopRecoveryState,

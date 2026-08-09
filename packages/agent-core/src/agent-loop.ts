@@ -10,6 +10,7 @@ import type {
   ToolResultMessage,
 } from "@openclaw/llm-core";
 import type { EventStream as SourceEventStream } from "@openclaw/llm-core";
+import { stableStringify } from "@openclaw/normalization-core";
 import { coerceErrorMessage } from "@openclaw/normalization-core/error-coercion";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { TranscriptNotContinuableError } from "./errors.js";
@@ -72,6 +73,12 @@ type AssistantMessageUpdateEvent = Extract<
 const TOOL_LOOP_RECOVERY_TERMINATED_MESSAGE =
   "OpenClaw stopped this run because tool-loop recovery encountered another critical loop. No blocked tool action was executed.";
 const STEERING_TOOL_SKIP_MESSAGE = "Skipped due to queued user message.";
+const LOOP_GUARD_MAX_TURNS_MESSAGE = (limit: number) =>
+  `OpenClaw stopped this run because it reached the configured maximum of ${limit} assistant turns (maxTurns).`;
+const LOOP_GUARD_MAX_ERROR_BATCHES_MESSAGE = (limit: number) =>
+  `OpenClaw stopped this run because ${limit} consecutive tool batches in a row ended in errors (maxConsecutiveErrorBatches).`;
+const LOOP_GUARD_MAX_IDLE_REPEATS_MESSAGE = (limit: number) =>
+  `OpenClaw stopped this run because the same tool was called with identical arguments ${limit} times in a row without progress (maxIdleRepeatCalls).`;
 
 function getSteeringAtCheckpoint(
   config: AgentLoopConfig,
@@ -312,6 +319,13 @@ async function runLoop(
   const toolLoopRecoveryState = initialConfig.toolLoopRecoveryState ?? {
     criticalToolLoopSeen: false,
   };
+  // Run-scoped loop-guard state. Each guard is optional (undefined = disabled)
+  // and scoped to this single loop run: continuations and new prompt runs
+  // restart the counters (same scope as toolLoopRecoveryState).
+  let turnCount = 0;
+  let consecutiveErrorBatches = 0;
+  let lastToolSignature: string | undefined;
+  let idleRepeatCount = 0;
   // Check for steering messages at start (user may have typed while waiting)
   const initialSteering = getSteeringAtCheckpoint(config);
   let pendingMessages: AgentMessage[] = Array.isArray(initialSteering)
@@ -347,6 +361,86 @@ async function runLoop(
     return true;
   };
 
+  // Emits a terminal "guard stopped this run" message (same event ceremony as
+  // the tool-loop recovery termination) and ends the run without throwing.
+  const emitLoopGuardTermination = async (text: string): Promise<void> => {
+    const terminalMessage: AssistantMessage = {
+      role: "assistant",
+      content: [{ type: "text", text }],
+      api: config.model.api,
+      provider: config.model.provider,
+      model: config.model.id,
+      stopReason: "stop",
+      timestamp: Date.now(),
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    };
+    currentContext.messages.push(terminalMessage);
+    newMessages.push(terminalMessage);
+    if (!turnOpen) {
+      await emit({ type: "turn_start" });
+      turnOpen = true;
+    }
+    await emit({ type: "message_start", message: terminalMessage });
+    await emit({ type: "message_end", message: terminalMessage });
+    await emit({ type: "turn_end", message: terminalMessage, toolResults: [] });
+    turnOpen = false;
+    await emit({ type: "agent_end", messages: newMessages });
+  };
+
+  // Advances the consecutive-error-batch and idle-repeat counters for the turn
+  // that just completed and returns the guard stop text when a threshold is
+  // reached. Both state machines are run-scoped and reset on a new run.
+  const updateLoopGuardState = (
+    message: AssistantMessage,
+    executedToolBatch: ExecutedToolCallBatch | undefined,
+  ): string | undefined => {
+    if (
+      config.maxConsecutiveErrorBatches !== undefined ||
+      config.maxIdleRepeatCalls !== undefined
+    ) {
+      const batchAllError = executedToolBatch !== undefined && executedToolBatch.allError;
+      if (batchAllError) {
+        consecutiveErrorBatches += 1;
+      } else {
+        // A turn with at least one non-error result or no tool calls at all
+        // breaks the streak.
+        consecutiveErrorBatches = 0;
+      }
+      if (
+        config.maxConsecutiveErrorBatches !== undefined &&
+        consecutiveErrorBatches >= config.maxConsecutiveErrorBatches
+      ) {
+        return LOOP_GUARD_MAX_ERROR_BATCHES_MESSAGE(config.maxConsecutiveErrorBatches);
+      }
+      for (const toolCall of message.content) {
+        if (toolCall.type !== "toolCall") {
+          continue;
+        }
+        const signature = stableStringify({ name: toolCall.name, args: toolCall.arguments });
+        if (signature === lastToolSignature) {
+          idleRepeatCount += 1;
+        } else {
+          lastToolSignature = signature;
+          idleRepeatCount = 1;
+        }
+        if (
+          config.maxIdleRepeatCalls !== undefined &&
+          idleRepeatCount >= config.maxIdleRepeatCalls
+        ) {
+          return LOOP_GUARD_MAX_IDLE_REPEATS_MESSAGE(config.maxIdleRepeatCalls);
+        }
+      }
+    }
+    return undefined;
+  };
+
   // Outer loop: continues when queued follow-up messages arrive after agent would stop
   while (true) {
     let hasMoreToolCalls = true;
@@ -354,6 +448,14 @@ async function runLoop(
     // Inner loop: process tool calls and steering messages
     while (hasMoreToolCalls || pendingMessages.length > 0) {
       if (await stopIfAborted()) {
+        return;
+      }
+
+      // maxTurns is a hard cutoff checked right before another provider
+      // request would start, so a turn that stops naturally (no tool calls,
+      // no queued messages) ends cleanly without a guard message.
+      if (config.maxTurns !== undefined && turnCount >= config.maxTurns) {
+        await emitLoopGuardTermination(LOOP_GUARD_MAX_TURNS_MESSAGE(config.maxTurns));
         return;
       }
 
@@ -394,6 +496,7 @@ async function runLoop(
         turnTainted,
       );
       newMessages.push(message);
+      turnCount += 1;
 
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         await emit({ type: "turn_end", message, toolResults: [] });
@@ -410,8 +513,9 @@ async function runLoop(
       const toolResults: ToolResultMessage[] = [];
       hasMoreToolCalls = false;
       let terminateRun = false;
+      let executedToolBatch: ExecutedToolCallBatch | undefined;
       if (message.stopReason === "toolUse" && toolCalls.length > 0) {
-        const executedToolBatch = await executeToolCalls(
+        executedToolBatch = await executeToolCalls(
           currentContext,
           message,
           config,
@@ -457,6 +561,18 @@ async function runLoop(
         await emit({ type: "turn_end", message: terminalMessage, toolResults: [] });
         turnOpen = false;
         await emit({ type: "agent_end", messages: newMessages });
+        return;
+      }
+
+      // Run-loop guards: graceful safety cutoffs for runaway loops. They fire
+      // after the current turn fully completes (turn_end already emitted) and
+      // terminate with a terminal message + agent_end instead of throwing, so
+      // no provider tokens are burned on the stop. They are hard cutoffs: they
+      // take precedence over queued steering/follow-up messages (which remain
+      // queued for the next run) because their purpose is bounding the run.
+      const loopGuardStopText = updateLoopGuardState(message, executedToolBatch);
+      if (loopGuardStopText !== undefined) {
+        await emitLoopGuardTermination(loopGuardStopText);
         return;
       }
 
@@ -743,6 +859,8 @@ type ExecutedToolCallBatch = {
   terminate: boolean;
   terminateRun: boolean;
   intervention?: ToolLoopIntervention;
+  /** True when the batch had at least one call and every finalized call result is an error. */
+  allError: boolean;
 };
 
 type ResolvedToolCallOutcome =
@@ -940,6 +1058,7 @@ async function executeToolCallsSequential(
     steeringMessages,
     terminate: shouldTerminateToolBatch(finalizedCalls),
     terminateRun: false,
+    allError: finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.isError),
   };
 }
 
@@ -1142,6 +1261,9 @@ async function executeToolCallsParallel(
       steeringMessages,
       terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
       terminateRun: false,
+      allError:
+        orderedFinalizedCalls.length > 0 &&
+        orderedFinalizedCalls.every((finalized) => finalized.isError),
     };
   } finally {
     for (const execution of pendingExecutions) {
@@ -1778,6 +1900,7 @@ async function completeToolLoopInterventionBatch(params: {
     terminate: params.terminal || shouldTerminateToolBatch(finalizedCalls),
     terminateRun: params.terminal,
     intervention: params.intervention,
+    allError: finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.isError),
   };
 }
 

@@ -32,6 +32,7 @@ import {
 import { createAgentSessionForEmbeddedRunner } from "../../sessions/sdk.js";
 import { wrapToolDefinition } from "../../sessions/tools/tool-definition-wrapper.js";
 import { resolveToolSearchCatalogTool } from "../../tool-search.js";
+import { resolveLoopGuardRuntimeConfig } from "../../tool-loop-detection-config.js";
 import { runContextEngineMaintenance } from "../context-engine-maintenance.js";
 import { buildEmbeddedExtensionFactories } from "../extensions.js";
 import { log } from "../logger.js";
@@ -206,6 +207,12 @@ export async function prepareEmbeddedAttemptAgentSession(input: {
     beforeToolBatch: input.clientToolPreparation.catalogToolHookContext
       ? createToolLoopBatchAdmission(input.clientToolPreparation.catalogToolHookContext)
       : undefined,
+    // RunLoop guards: per-agent config over global, built-in defaults, and
+    // `tools.loopDetection.enabled: false` as the kill switch.
+    loopGuardConfig: resolveLoopGuardRuntimeConfig({
+      cfg: attempt.config,
+      agentId: input.sessionAgentId,
+    }),
   });
   const activeSession = createdSession.session;
   if (!activeSession) {

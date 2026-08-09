@@ -26,6 +26,10 @@ import {
   setInternalBeforeToolBatch,
   type InternalBeforeToolBatchHook,
 } from "../runtime/internal-hooks.js";
+import {
+  resolveLoopGuardRuntimeConfig,
+  type LoopGuardRuntimeConfig,
+} from "../tool-loop-detection-config.js";
 import type { AgentSessionConfig } from "./agent-session-types.js";
 import { AgentSession, type AgentSessionWriteSettlementRunner } from "./agent-session.js";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.js";
@@ -131,7 +135,15 @@ export interface CreateAgentSessionOptions {
 type CreateAgentSessionInternalOptions = Pick<
   AgentSessionConfig,
   "cleanupProviderSessionResourcesOnDispose" | "contextOverflowRecoveryOwner"
-> & { beforeToolBatch?: InternalBeforeToolBatchHook };
+> & {
+  beforeToolBatch?: InternalBeforeToolBatchHook;
+  /**
+   * Resolved runLoop guard values for the embedded runner. When omitted, the
+   * built-in runtime defaults apply (guards on: 200 turns / 3 error batches /
+   * 3 idle repeats). Pass all-`undefined` values to disable the guards.
+   */
+  loopGuardConfig?: LoopGuardRuntimeConfig;
+};
 
 /** Result from createAgentSession */
 interface CreateAgentSessionResult {
@@ -318,6 +330,12 @@ async function createAgentSessionImpl(
   const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
   const sessionManager =
     options.sessionManager ?? (await createDefaultSdkSessionManager(cwd, agentDir));
+
+  // RunLoop guard values for the agent-core Agent. The embedded runner passes
+  // config-resolved values (per-agent over global, `enabled: false` disables);
+  // every other runtime path gets the built-in defaults so no agent runs
+  // without the three loop guardrails.
+  const loopGuardConfig = internalOptions.loopGuardConfig ?? resolveLoopGuardRuntimeConfig({});
 
   if (!resourceLoader) {
     resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
@@ -538,6 +556,9 @@ async function createAgentSessionImpl(
     transport: settingsManager.getTransport(),
     thinkingBudgets: settingsManager.getThinkingBudgets(),
     maxRetryDelayMs: settingsManager.getProviderRetrySettings().maxRetryDelayMs,
+    maxTurns: loopGuardConfig.maxTurns,
+    maxConsecutiveErrorBatches: loopGuardConfig.maxConsecutiveErrorBatches,
+    maxIdleRepeatCalls: loopGuardConfig.maxIdleRepeatCalls,
   });
   setInternalBeforeToolBatch(agent, internalOptions.beforeToolBatch);
   if (agent.streamFn) {

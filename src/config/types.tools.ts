@@ -159,8 +159,22 @@ export type MediaToolsConfig = {
 export type ToolProfileId = "minimal" | "coding" | "messaging" | "full";
 
 export type ToolLoopDetectionConfig = {
-  /** Enable tool-loop protection (default: false). */
+  /**
+   * Master switch for loop protection.
+   *
+   * `false` disables everything under this block (the rolling-history
+   * detectors AND the runLoop guards). When unset, runLoop guards are enabled
+   * at runtime with built-in defaults (200 turns / 3 error batches / 3 idle
+   * repeats); the rolling-history detectors stay opt-in and only engage when
+   * `enabled` is `true`.
+   */
   enabled?: boolean;
+  /** Maximum assistant turns in one runLoop run before graceful termination (agent-core `maxTurns`). Default: 200. */
+  turnLimit?: number;
+  /** Maximum consecutive all-error tool batches before graceful termination. Default: 3. */
+  maxConsecutiveErrorBatches?: number;
+  /** Maximum consecutive identical tool calls (same name + arguments) before graceful termination. Default: 3. */
+  maxIdleRepeatCalls?: number;
 };
 
 export type ToolSearchConfig =

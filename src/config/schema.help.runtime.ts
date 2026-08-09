@@ -369,7 +369,13 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
   "tools.exec.applyPatch.allowModels":
     'Optional allowlist of model ids (e.g. "gpt-5.4" or "openai/gpt-5.4").',
   "tools.loopDetection.enabled":
-    "Enable repetitive tool-call loop detection and backoff safety checks (default: false).",
+    "Master switch for loop protection. Set false to disable both the rolling-history detectors and the runLoop guards. When unset, runLoop guards are enabled with built-in defaults (200 assistant turns, 3 consecutive error batches, 3 idle repeats); the rolling-history detectors only engage when enabled is true.",
+  "tools.loopDetection.turnLimit":
+    "Maximum assistant turns in one runLoop run. Reaching the limit ends the run gracefully with a terminal message instead of another provider request (no extra tokens burned). Default 200; the runaway-loop incident that motivated this guard burned 219 turns. Set a lower value for tight budgets.",
+  "tools.loopDetection.maxConsecutiveErrorBatches":
+    "Maximum consecutive tool batches in which every call errored. Reaching the limit ends the run gracefully; any successful result resets the streak. Default 3.",
+  "tools.loopDetection.maxIdleRepeatCalls":
+    "Maximum consecutive tool calls with the same name and identical arguments. Reaching the limit ends the run gracefully even when results succeed (catches errors hidden inside successful output). Default 3.",
   "tools.exec.notifyOnExit":
     "When true (default), backgrounded exec sessions on exit and node exec lifecycle events enqueue a system event and request a heartbeat.",
   "tools.exec.notifyOnExitEmptySuccess":
