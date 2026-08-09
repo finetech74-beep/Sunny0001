@@ -4323,10 +4323,10 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     // before "second" (still queued) in the next run.
     await agent.continue();
     expect(requestMessages).toHaveLength(5);
-    expect(requestMessages[3].filter((m) => m.role === "user").at(-1)).toMatchObject({
+    expect(requestMessages[3]?.filter((m) => m.role === "user").at(-1)).toMatchObject({
       content: "first",
     });
-    expect(requestMessages[4].filter((m) => m.role === "user").at(-1)).toMatchObject({
+    expect(requestMessages[4]?.filter((m) => m.role === "user").at(-1)).toMatchObject({
       content: "second",
     });
     expect(lastAssistantText(agent.state.messages)).toBe("after-second");
