@@ -321,6 +321,17 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
   getFollowUpMessages?: () => Promise<AgentMessage[]>;
 
   /**
+   * @internal Requeues messages that were drained from the queue but not
+   * consumed because the run ended early (a run-loop guard fired). The agent's
+   * steering queue drains destructively, so without a requeue the user input
+   * would be lost. Called exactly once at guard termination with the
+   * unconsumed messages, in drain order. Follow-up messages that were polled
+   * into `pendingMessages` are re-enqueued here too so they are processed as
+   * steering on the next run instead of being dropped.
+   */
+  requeueSteeringMessages?: (messages: AgentMessage[]) => void;
+
+  /**
    * Maximum number of assistant turns (one `streamAssistantResponse` call each)
    * a single loop run may execute before the loop terminates gracefully.
    *
@@ -350,8 +361,11 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
    *
    * Detection keys on the tool name + raw arguments only, deliberately not on
    * the result, so identical retries whose errors are hidden inside successful
-   * outputs are still caught. The streak resets when a different signature
-   * appears; turns without tool calls neither extend nor reset it.
+   * outputs are still caught. Repeats are counted per observed model decision:
+   * multiple identical calls inside one assistant message (a concurrent
+   * parallel batch) count as a single occurrence, because no result or model
+   * retry interval separates them. The streak resets when a different
+   * signature appears; turns without tool calls neither extend nor reset it.
    * `undefined` (the default) disables detection.
    */
   maxIdleRepeatCalls?: number;

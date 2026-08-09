@@ -25,6 +25,7 @@ import { guardSessionManager } from "../session-tool-result-guard-wrapper.js";
 import { sanitizeToolUseResultPairingForModel } from "../session-transcript-repair.js";
 import { agentSessionAutomaticCompaction } from "../sessions/agent-session-compaction.js";
 import { type AgentSession, estimateTokens, SessionManager } from "../sessions/index.js";
+import { resolveLoopGuardRuntimeConfig } from "../tool-loop-detection-config.js";
 import { getModelRegistryRuntime } from "../sessions/model-registry-runtime.js";
 import { createAgentSessionForEmbeddedRunner } from "../sessions/sdk.js";
 import { resolveCompactionFailureReason } from "./compact-reasons.js";
@@ -235,7 +236,15 @@ export async function executePreparedCompactionSession(runtime: PreparedCompacti
               settingsManager,
               resourceLoader,
             },
-            {},
+            {
+              // Compaction is a native-owner session: honor the same
+              // `tools.loopDetection` resolution as the main run so the kill
+              // switch and per-key overrides apply to compaction turns too.
+              loopGuardConfig: resolveLoopGuardRuntimeConfig({
+                cfg: params.config,
+                agentId: sessionAgentId,
+              }),
+            },
           );
           session = createdSession.session;
           session.setActiveToolsByName(sessionToolAllowlist);

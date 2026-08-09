@@ -3899,6 +3899,43 @@ describe("agentLoop maxTurns guard", () => {
     expect(requestMessages2).toHaveLength(2);
     expect(lastAssistantText(result2)).toContain("maximum of 2 assistant turns");
   });
+
+  it("requeues drained steering when the maxTurns guard fires", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      toolUseTurn("call-1", "work"),
+      [{ type: "text", text: "redirected" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [makeGuardTool("work", [])] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxTurns: 1,
+    });
+    agent.subscribe(async (event) => {
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        if (event.message.stopReason === "toolUse") {
+          await Promise.resolve();
+          agent.steer({ role: "user", content: "redirect now", timestamp: 2 });
+        }
+      }
+    });
+
+    await agent.prompt("start");
+
+    // The guard fires before the steering turn starts. The steering was
+    // drained into the loop (destructively) during tool execution, so the
+    // guard must requeue it: it is neither processed this run nor lost.
+    expect(requestMessages).toHaveLength(1);
+    expect(lastAssistantText(agent.state.messages)).toContain("maximum of 1 assistant turns");
+    expect(
+      agent.state.messages.some((m) => m.role === "user" && m.content === "redirect now"),
+    ).toBe(false);
+
+    // The next run picks the requeued steering up instead of dropping it.
+    await agent.continue();
+    expect(requestMessages).toHaveLength(2);
+    expect(lastAssistantText(agent.state.messages)).toBe("redirected");
+  });
 });
 
 describe("agentLoop maxConsecutiveErrorBatches guard", () => {
@@ -4144,7 +4181,7 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     );
   });
 
-  it("accumulates identical calls within a single assistant message", async () => {
+  it("counts identical parallel calls as one observed repeat", async () => {
     const requestMessages: Message[][] = [];
     const args = { url: "https://mam.example/v1/status", mode: "poll" };
     const turns: AssistantMessage["content"][] = [
@@ -4162,13 +4199,84 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     });
     await agent.prompt("start");
 
-    // The idle state machine walks every tool call in the assistant message,
-    // so a single parallel batch of three identical calls is already the
-    // disease and trips the guard without another provider round trip.
-    expect(requestMessages).toHaveLength(1);
+    // One parallel batch of three identical calls is a single observed model
+    // decision: the calls were prepared/executed concurrently with no result
+    // or retry interval between them, so it must not trip the guard by itself.
+    expect(requestMessages).toHaveLength(2);
+    expect(lastAssistantText(agent.state.messages)).toBe("done");
+  });
+
+  it("trips after the identical call repeats across three observed turns", async () => {
+    const requestMessages: Message[][] = [];
+    const args = { url: "https://mam.example/v1/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      [
+        { type: "toolCall", id: "call-1", name: "ping", arguments: args },
+        { type: "toolCall", id: "call-2", name: "ping", arguments: args },
+      ],
+      [{ type: "toolCall", id: "call-3", name: "ping", arguments: args }],
+      [{ type: "toolCall", id: "call-4", name: "ping", arguments: args }],
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    await agent.prompt("start");
+
+    // Turn 1 (two parallel pings) = one observed repeat, turn 2 = two,
+    // turn 3 = three: the guard fires after the third provider request.
+    expect(requestMessages).toHaveLength(3);
     expect(lastAssistantText(agent.state.messages)).toContain(
       "identical arguments 3 times in a row",
     );
+  });
+
+  it("requeues drained steering when a post-tool guard fires", async () => {
+    const requestMessages: Message[][] = [];
+    const args = { url: "https://mam.example/v1/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "ping", args),
+      turn("call-2", "ping", args),
+      turn("call-3", "ping", args),
+      [{ type: "text", text: "redirected" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    let toolUseCount = 0;
+    agent.subscribe(async (event) => {
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        if (event.message.stopReason === "toolUse") {
+          await Promise.resolve();
+          toolUseCount += 1;
+          if (toolUseCount === 3) {
+            agent.steer({ role: "user", content: "stop and redirect", timestamp: 10 });
+          }
+        }
+      }
+    });
+
+    await agent.prompt("start");
+
+    // The third identical ping trips the idle-repeat guard. The steering
+    // drained during that tool batch is requeued: not processed this run,
+    // not lost.
+    expect(requestMessages).toHaveLength(3);
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+    expect(
+      agent.state.messages.some((m) => m.role === "user" && m.content === "stop and redirect"),
+    ).toBe(false);
+
+    // The next run processes the requeued steering.
+    await agent.continue();
+    expect(requestMessages).toHaveLength(4);
+    expect(lastAssistantText(agent.state.messages)).toBe("redirected");
   });
 
   it("resets the idle counter when the signature changes", async () => {

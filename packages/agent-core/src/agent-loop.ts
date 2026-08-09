@@ -364,6 +364,14 @@ async function runLoop(
   // Emits a terminal "guard stopped this run" message (same event ceremony as
   // the tool-loop recovery termination) and ends the run without throwing.
   const emitLoopGuardTermination = async (text: string): Promise<void> => {
+    // The agent's steering queue drains destructively: messages polled into
+    // pendingMessages are already removed from the queue. Guards are hard
+    // cutoffs that take precedence over queued input, so requeue anything
+    // that was not consumed before terminating, keeping it for the next run.
+    if (pendingMessages.length > 0) {
+      config.requeueSteeringMessages?.(pendingMessages);
+      pendingMessages = [];
+    }
     const terminalMessage: AssistantMessage = {
       role: "assistant",
       content: [{ type: "text", text }],
@@ -419,11 +427,23 @@ async function runLoop(
       ) {
         return LOOP_GUARD_MAX_ERROR_BATCHES_MESSAGE(config.maxConsecutiveErrorBatches);
       }
+      // Idle repeats count per *observed* model decision: multiple identical
+      // calls inside one assistant message were prepared/executed concurrently
+      // with no result or model retry interval in between, so they count as a
+      // single occurrence. Only a signature repeating across turns (each a
+      // provider round trip) builds the streak, matching the "429 hidden in a
+      // successful output" disease: the model re-issues the same call after
+      // seeing the same result each time.
+      const seenSignatures = new Set<string>();
       for (const toolCall of message.content) {
         if (toolCall.type !== "toolCall") {
           continue;
         }
         const signature = stableStringify({ name: toolCall.name, args: toolCall.arguments });
+        if (seenSignatures.has(signature)) {
+          continue;
+        }
+        seenSignatures.add(signature);
         if (signature === lastToolSignature) {
           idleRepeatCount += 1;
         } else {

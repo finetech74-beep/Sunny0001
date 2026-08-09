@@ -21,7 +21,7 @@ import { DefaultResourceLoader } from "../agents/sessions/resource-loader.js";
 import { createAgentSession } from "../agents/sessions/sdk.js";
 import { SessionManager } from "../agents/sessions/session-manager.js";
 import { SettingsManager } from "../agents/sessions/settings-manager.js";
-import { resolveToolLoopDetectionConfig } from "../agents/tool-loop-detection-config.js";
+import { resolveLoopGuardRuntimeConfig, resolveToolLoopDetectionConfig } from "../agents/tool-loop-detection-config.js";
 import { wrapToolWithGatewayCallerIdentity } from "../agents/tools/gateway-caller-context.js";
 import { DEFAULT_AGENTS_FILENAME, loadWorkspaceBootstrapFiles } from "../agents/workspace.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -251,6 +251,13 @@ export async function runWorkerEmbeddedTurn(params: RunWorkerEmbeddedTurnParams)
         settingsManager,
         resourceLoader,
         withSessionWriteSettlement: transcriptRuntime.withSessionWriteSettlement,
+        // Worker sessions are native-owner loops: resolve the same loopDetection
+        // config used for the tool hook context so `enabled: false` and per-key
+        // overrides apply here too (the worker config is fixed by the sandbox).
+        loopGuardConfig: resolveLoopGuardRuntimeConfig({
+          cfg: WORKER_TOOL_CONFIG,
+          agentId: DEFAULT_AGENT_ID,
+        }),
       });
     } catch (error) {
       await browserRuntime?.dispose();

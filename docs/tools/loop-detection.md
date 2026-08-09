@@ -118,15 +118,18 @@ defaults; `tools.loopDetection.enabled: false` disables all three.
   the same name and byte-identical arguments (stable-stringified). The streak
   resets when the name or arguments change. Results are deliberately ignored,
   so a "successful" output that hides a failure still cannot spin forever.
-  The count walks every tool call in the assistant message, so a single
-  parallel batch of three identical calls trips the guard just like three
-  identical calls across separate turns.
+  Repeats are counted per observed model decision: multiple identical calls
+  inside one assistant message (a concurrent parallel batch) count as a single
+  occurrence, because no result or retry interval separates them - the streak
+  only builds when the identical call repeats across turns, each a provider
+  round trip after the model saw the previous result.
 
 Guard state is scoped to a single run: continuations and new runs start with a
 fresh budget (same semantics as the tool-loop recovery allowance). Termination
 is graceful - the run ends with a terminal assistant message and an
-`agent_end` event, and queued steering/follow-up messages stay queued for the
-next run.
+`agent_end` event. Steering or follow-up input that was drained into the loop
+but not yet processed is **re-enqueued**, so it is not lost: the next run
+picks it up.
 
 ```json5
 {

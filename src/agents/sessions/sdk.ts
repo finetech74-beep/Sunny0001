@@ -130,6 +130,15 @@ export interface CreateAgentSessionOptions {
   sessionStartEvent?: SessionStartEvent;
   /** Optional settlement boundary for session writes and write-capable extension hooks. */
   withSessionWriteSettlement?: AgentSessionWriteSettlementRunner;
+  /**
+   * Resolved runLoop guard values for this session's agent. When omitted, the
+   * built-in runtime defaults apply (guards on: 200 turns / 3 error batches /
+   * 3 idle repeats). Pass a config-resolved value (e.g. from
+   * `resolveLoopGuardRuntimeConfig`) so `tools.loopDetection` settings — the
+   * per-key overrides and the `enabled: false` kill switch — take effect on
+   * every native-owner path, not just the embedded runner.
+   */
+  loopGuardConfig?: LoopGuardRuntimeConfig;
 }
 
 type CreateAgentSessionInternalOptions = Pick<
@@ -333,9 +342,13 @@ async function createAgentSessionImpl(
 
   // RunLoop guard values for the agent-core Agent. The embedded runner passes
   // config-resolved values (per-agent over global, `enabled: false` disables);
-  // every other runtime path gets the built-in defaults so no agent runs
-  // without the three loop guardrails.
-  const loopGuardConfig = internalOptions.loopGuardConfig ?? resolveLoopGuardRuntimeConfig({});
+  // other native owners (worker, compaction) pass their resolved config via
+  // `options.loopGuardConfig`; anything else gets the built-in defaults so no
+  // agent runs without the three loop guardrails.
+  const loopGuardConfig =
+    internalOptions.loopGuardConfig ??
+    options.loopGuardConfig ??
+    resolveLoopGuardRuntimeConfig({});
 
   if (!resourceLoader) {
     resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });

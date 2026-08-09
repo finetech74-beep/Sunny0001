@@ -564,6 +564,13 @@ export class Agent {
       getApiKey: this.getApiKey,
       getSteeringMessages,
       getFollowUpMessages: async () => this.followUpQueue.drain(),
+      // Guard termination can fire while drained-but-unconsumed steering is
+      // still in flight; put it back so the next run processes it.
+      requeueSteeringMessages: (messages) => {
+        for (const message of messages) {
+          this.steeringQueue.enqueue(message);
+        }
+      },
     };
   }
 
