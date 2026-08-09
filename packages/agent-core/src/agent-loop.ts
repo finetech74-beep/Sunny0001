@@ -1363,7 +1363,9 @@ function allErrorOfBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
   const errorRelevantCalls = finalizedCalls.filter(
     (finalized) => !isSteeringSkippedFinalized(finalized),
   );
-  return errorRelevantCalls.length > 0 && errorRelevantCalls.every((finalized) => finalized.isError);
+  return (
+    errorRelevantCalls.length > 0 && errorRelevantCalls.every((finalized) => finalized.isError)
+  );
 }
 
 function prepareToolCallArguments(tool: AgentTool, toolCall: AgentToolCall): AgentToolCall {

@@ -3,9 +3,6 @@
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
-  LOOP_GUARD_DEFAULT_MAX_CONSECUTIVE_ERROR_BATCHES,
-  LOOP_GUARD_DEFAULT_MAX_IDLE_REPEAT_CALLS,
-  LOOP_GUARD_DEFAULT_MAX_TURNS,
   resolveLoopGuardRuntimeConfig,
   resolveToolLoopDetectionConfig,
 } from "./tool-loop-detection-config.js";
@@ -13,9 +10,9 @@ import {
 describe("resolveLoopGuardRuntimeConfig", () => {
   it("applies the built-in runtime defaults when no loopDetection config exists", () => {
     expect(resolveLoopGuardRuntimeConfig({})).toEqual({
-      maxTurns: LOOP_GUARD_DEFAULT_MAX_TURNS,
-      maxConsecutiveErrorBatches: LOOP_GUARD_DEFAULT_MAX_CONSECUTIVE_ERROR_BATCHES,
-      maxIdleRepeatCalls: LOOP_GUARD_DEFAULT_MAX_IDLE_REPEAT_CALLS,
+      maxTurns: 200,
+      maxConsecutiveErrorBatches: 3,
+      maxIdleRepeatCalls: 3,
     });
     expect(resolveLoopGuardRuntimeConfig({ cfg: { tools: {} } })).toEqual({
       maxTurns: 200,

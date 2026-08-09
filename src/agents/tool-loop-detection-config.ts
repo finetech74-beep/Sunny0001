@@ -8,9 +8,9 @@ import type { ToolLoopDetectionConfig } from "../config/types.tools.js";
 import { resolveAgentConfig } from "./agent-scope.js";
 
 /** Built-in runtime defaults for the runLoop guards (confirmed by product: 200/3/3). */
-export const LOOP_GUARD_DEFAULT_MAX_TURNS = 200;
-export const LOOP_GUARD_DEFAULT_MAX_CONSECUTIVE_ERROR_BATCHES = 3;
-export const LOOP_GUARD_DEFAULT_MAX_IDLE_REPEAT_CALLS = 3;
+const LOOP_GUARD_DEFAULT_MAX_TURNS = 200;
+const LOOP_GUARD_DEFAULT_MAX_CONSECUTIVE_ERROR_BATCHES = 3;
+const LOOP_GUARD_DEFAULT_MAX_IDLE_REPEAT_CALLS = 3;
 
 /** Effective runLoop guard values for an agent-core Agent. `undefined` disables a guard. */
 export type LoopGuardRuntimeConfig = {

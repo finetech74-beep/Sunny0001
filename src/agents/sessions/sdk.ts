@@ -346,9 +346,7 @@ async function createAgentSessionImpl(
   // `options.loopGuardConfig`; anything else gets the built-in defaults so no
   // agent runs without the three loop guardrails.
   const loopGuardConfig =
-    internalOptions.loopGuardConfig ??
-    options.loopGuardConfig ??
-    resolveLoopGuardRuntimeConfig({});
+    internalOptions.loopGuardConfig ?? options.loopGuardConfig ?? resolveLoopGuardRuntimeConfig({});
 
   if (!resourceLoader) {
     resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });

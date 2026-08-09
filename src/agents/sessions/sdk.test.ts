@@ -30,6 +30,10 @@ vi.mock("../../llm/stream.js", () => ({
   streamSimple: streamMocks.streamSimple,
 }));
 import { takeRuntimeUserTurnTranscriptContext } from "../../sessions/user-turn-transcript-runtime-context.js";
+import {
+  resolveLoopGuardRuntimeConfig,
+  type LoopGuardRuntimeConfig,
+} from "../tool-loop-detection-config.js";
 import { AuthStorage } from "./auth-storage.js";
 import { createExtensionRuntime } from "./extensions/loader.js";
 import type { LoadExtensionsResult, ToolDefinition } from "./extensions/types.js";
@@ -41,10 +45,6 @@ import { createAgentSession, createAgentSessionForEmbeddedRunner } from "./sdk.j
 import { CURRENT_SESSION_VERSION, SessionManager } from "./session-manager.js";
 import { SettingsManager } from "./settings-manager.js";
 import { createSyntheticSourceInfo } from "./source-info.js";
-import {
-  resolveLoopGuardRuntimeConfig,
-  type LoopGuardRuntimeConfig,
-} from "../tool-loop-detection-config.js";
 
 const testModel: Model = {
   id: "test-model",
