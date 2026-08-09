@@ -1058,7 +1058,7 @@ async function executeToolCallsSequential(
     steeringMessages,
     terminate: shouldTerminateToolBatch(finalizedCalls),
     terminateRun: false,
-    allError: finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.isError),
+    allError: allErrorOfBatch(finalizedCalls),
   };
 }
 
@@ -1261,9 +1261,7 @@ async function executeToolCallsParallel(
       steeringMessages,
       terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
       terminateRun: false,
-      allError:
-        orderedFinalizedCalls.length > 0 &&
-        orderedFinalizedCalls.every((finalized) => finalized.isError),
+      allError: allErrorOfBatch(orderedFinalizedCalls),
     };
   } finally {
     for (const execution of pendingExecutions) {
@@ -1327,6 +1325,25 @@ function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): b
     finalizedCalls.length > 0 &&
     finalizedCalls.every((finalized) => finalized.result.terminate === true)
   );
+}
+
+// Steering interruptions complete the unstarted tail as synthetic error results
+// so committed tool calls stay paired. Those are not tool failures: a batch
+// whose calls were all steered away must not count toward the consecutive
+// error-batch guard, or three interruptions in a row would misreport the run
+// as "ended in errors". Real executions in the same batch still count.
+function isSteeringSkippedFinalized(finalized: FinalizedToolCallOutcome): boolean {
+  const details = finalized.result.details as
+    | { status?: string; deniedReason?: string }
+    | undefined;
+  return details?.status === "skipped" && details?.deniedReason === "steering";
+}
+
+function allErrorOfBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {
+  const errorRelevantCalls = finalizedCalls.filter(
+    (finalized) => !isSteeringSkippedFinalized(finalized),
+  );
+  return errorRelevantCalls.length > 0 && errorRelevantCalls.every((finalized) => finalized.isError);
 }
 
 function prepareToolCallArguments(tool: AgentTool, toolCall: AgentToolCall): AgentToolCall {

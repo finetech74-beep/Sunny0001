@@ -111,11 +111,16 @@ defaults; `tools.loopDetection.enabled: false` disables all three.
   instead of making another provider request, so no extra tokens are burned.
 - **Consecutive error batches** (`maxConsecutiveErrorBatches`): counts tool
   batches in which _every_ finalized call errored. Any successful result (or a
-  turn without tool calls) resets the streak.
+  turn without tool calls) resets the streak. Calls skipped because a steering
+  message interrupted the batch are not tool failures and are excluded from
+  the count, so consecutive steering interruptions never trip this guard.
 - **Idle repeats** (`maxIdleRepeatCalls`): counts consecutive tool calls with
   the same name and byte-identical arguments (stable-stringified). The streak
   resets when the name or arguments change. Results are deliberately ignored,
   so a "successful" output that hides a failure still cannot spin forever.
+  The count walks every tool call in the assistant message, so a single
+  parallel batch of three identical calls trips the guard just like three
+  identical calls across separate turns.
 
 Guard state is scoped to a single run: continuations and new runs start with a
 fresh budget (same semantics as the tool-loop recovery allowance). Termination

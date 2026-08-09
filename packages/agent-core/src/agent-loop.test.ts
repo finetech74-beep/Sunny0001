@@ -4009,6 +4009,39 @@ describe("agentLoop maxConsecutiveErrorBatches guard", () => {
     expect(lastAssistantText(agent.state.messages)).toBe("done");
   });
 
+  it("does not count steering-skipped batches as error batches", async () => {
+    const requestMessages: Message[][] = [];
+    const turns: AssistantMessage["content"][] = [
+      turn("call-1", "boom"),
+      turn("call-2", "boom"),
+      turn("call-3", "boom"),
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [failingTool("boom")] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxConsecutiveErrorBatches: 3,
+      toolExecution: "sequential",
+    });
+    let steerIndex = 0;
+    agent.subscribe(async (event) => {
+      if (event.type === "message_end" && event.message.role === "assistant") {
+        if (event.message.stopReason === "toolUse") {
+          await Promise.resolve();
+          steerIndex += 1;
+          agent.steer({ role: "user", content: "stop please", timestamp: 1 + steerIndex });
+        }
+      }
+    });
+
+    await agent.prompt("start");
+
+    // Steering interruptions are not tool failures: three in a row must not
+    // trip the consecutive error-batch guard or misreport the run as errors.
+    expect(requestMessages).toHaveLength(4);
+    expect(lastAssistantText(agent.state.messages)).toBe("done");
+  });
+
   it("resets the error-batch counter on continuation", async () => {
     const requestMessages1: Message[][] = [];
     const stream1 = agentLoop(
@@ -4106,6 +4139,33 @@ describe("agentLoop maxIdleRepeatCalls guard", () => {
     // Success results do not hide the loop: the guard keys on name + args only.
     expect(requestMessages).toHaveLength(3);
     expect(agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+    expect(lastAssistantText(agent.state.messages)).toContain(
+      "identical arguments 3 times in a row",
+    );
+  });
+
+  it("accumulates identical calls within a single assistant message", async () => {
+    const requestMessages: Message[][] = [];
+    const args = { url: "https://mam.example/v1/status", mode: "poll" };
+    const turns: AssistantMessage["content"][] = [
+      [
+        { type: "toolCall", id: "call-1", name: "ping", arguments: args },
+        { type: "toolCall", id: "call-2", name: "ping", arguments: args },
+        { type: "toolCall", id: "call-3", name: "ping", arguments: args },
+      ],
+      [{ type: "text", text: "done" }],
+    ];
+    const agent = new Agent({
+      initialState: { model, systemPrompt: "", tools: [pingTool()] },
+      streamFn: makeGuardTurnSequenceStream(turns, requestMessages),
+      maxIdleRepeatCalls: 3,
+    });
+    await agent.prompt("start");
+
+    // The idle state machine walks every tool call in the assistant message,
+    // so a single parallel batch of three identical calls is already the
+    // disease and trips the guard without another provider round trip.
+    expect(requestMessages).toHaveLength(1);
     expect(lastAssistantText(agent.state.messages)).toContain(
       "identical arguments 3 times in a row",
     );
