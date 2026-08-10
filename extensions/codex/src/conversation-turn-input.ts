@@ -1,6 +1,6 @@
 // Codex plugin module implements conversation turn input behavior.
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { safeFileURLToPath } from "openclaw/plugin-sdk/file-access-runtime";
 import type { PluginHookInboundClaimEvent } from "openclaw/plugin-sdk/plugin-entry";
 import { normalizeSingleOrTrimmedStringList } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { CodexUserInput } from "./app-server/protocol.js";
@@ -75,11 +75,11 @@ function isImageMedia(media: InboundMedia): boolean {
 }
 
 function normalizeFileUrl(value: string): string | undefined {
-  if (!value.startsWith("file://")) {
+  if (!/^file:\/\//iu.test(value)) {
     return value;
   }
   try {
-    return fileURLToPath(value);
+    return safeFileURLToPath(value);
   } catch {
     return undefined;
   }
@@ -89,7 +89,7 @@ function readLocalMediaPath(value: string | undefined): string | undefined {
   if (!value) {
     return undefined;
   }
-  if (value.startsWith("file://")) {
+  if (/^file:\/\//iu.test(value)) {
     return value;
   }
   if (value.startsWith("//")) {
