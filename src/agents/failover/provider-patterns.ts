@@ -41,7 +41,8 @@ let cachedProviderRuntimeHooks: ProviderRuntimeHooks | null | undefined;
 const PROVIDER_CONTEXT_OVERFLOW_SIGNAL_RE =
   /\b(?:context|window|prompt|token|tokens|input|request|model)\b/i;
 const PROVIDER_CONTEXT_OVERFLOW_ACTION_RE =
-  /\b(?:too\s+(?:large|long|many)|exceed(?:s|ed|ing)?|overflow|limit|maximum|max)\b/i;
+  /\b(?:too\s+(?:large|long|many)|long|exceed(?:s|ed|ing)?|overflow|limit|maximum|max)\b/i;
+const PROVIDER_LONG_CONTEXT_RE = /\blong\s+context\b|\bcontext\b[^\n]{0,40}\blong\b/i;
 
 function resolveProviderRuntimeHooks(): ProviderRuntimeHooks | null {
   if (cachedProviderRuntimeHooks !== undefined) {
@@ -63,9 +64,9 @@ function resolveProviderRuntimeHooks(): ProviderRuntimeHooks | null {
 
 export function looksLikeProviderContextOverflowCandidate(errorMessage: string): boolean {
   return (
-    !isRateLimitErrorMessage(errorMessage) &&
     PROVIDER_CONTEXT_OVERFLOW_SIGNAL_RE.test(errorMessage) &&
-    PROVIDER_CONTEXT_OVERFLOW_ACTION_RE.test(errorMessage)
+    PROVIDER_CONTEXT_OVERFLOW_ACTION_RE.test(errorMessage) &&
+    (PROVIDER_LONG_CONTEXT_RE.test(errorMessage) || !isRateLimitErrorMessage(errorMessage))
   );
 }
 

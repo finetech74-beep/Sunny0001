@@ -545,7 +545,8 @@ and troubleshooting see the main [FAQ](/help/faq).
     call can itself fall back on eligible provider errors). Start a fresh session with
     `/reset` (or `/new`), or switch to a larger-context model.
 
-    Set a **fallback model** so OpenClaw keeps replying while a provider is rate-limited.
+    For ordinary rate-limit errors (not the long-context body above), set a **fallback model**
+    so OpenClaw keeps replying while a provider is rate-limited.
     See [Models](/cli/models), [OAuth](/concepts/oauth), and
     [Anthropic 429 extra usage required for long context](/gateway/troubleshooting#anthropic-429-extra-usage-required-for-long-context).
 

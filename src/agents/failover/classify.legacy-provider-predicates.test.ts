@@ -148,6 +148,20 @@ describe("isContextOverflowError with provider patterns", () => {
 });
 
 describe("classifyFailoverReason with provider patterns", () => {
+  it("keeps Anthropic long-context classification provider-scoped", () => {
+    const message =
+      '429 {"type":"error","error":{"type":"rate_limit_error","message":"Extra usage is required for long context requests."}}';
+    hoisted.classifyProviderFailoverSignalWithPlugin
+      .mockReturnValueOnce("context_overflow")
+      .mockReturnValue(null);
+
+    expect(classifyFailoverReason(message, { provider: "anthropic" })).toBe("context_overflow");
+    expect(classifyFailoverReason(message, { provider: "openai" })).toBe("billing");
+    expect(classifyFailoverReason(message)).toBe("billing");
+
+    hoisted.classifyProviderFailoverSignalWithPlugin.mockReset().mockReturnValue(null);
+  });
+
   it("classifies Bedrock ThrottlingException via provider patterns", () => {
     expect(classifyFailoverReason("ThrottlingException: Too many concurrent requests")).toBe(
       "rate_limit",
