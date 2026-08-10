@@ -6,6 +6,7 @@ import {
   WORKER_RPC_SET_VERSION,
 } from "../../packages/gateway-protocol/src/schema/worker-admission.js";
 import { WORKER_INFERENCE_MAX_CONTEXT_MESSAGES } from "../../packages/gateway-protocol/src/schema/worker-inference.js";
+import type { LoopGuardRuntimeConfig } from "../agents/tool-loop-detection-config.js";
 import type { WorkerLaunchDescriptor } from "./launch-descriptor.js";
 import { buildWorkerConnectParams, parseWorkerLaunchDescriptor } from "./launch-descriptor.js";
 
@@ -336,6 +337,47 @@ describe("worker launch descriptor", () => {
       maxIdleRepeatCalls: undefined,
     };
     expect(parseWorkerLaunchDescriptor(structuredClone(disabled))).toEqual(disabled);
+  });
+
+  it("round-trips a JSON-serialized loopGuardConfig exactly as it arrives on the wire", () => {
+    // JSON.stringify drops `undefined` values, so the gateway-side object
+    // shapes must survive the wire: full, partial, and fully-disabled `{}`.
+    const cases: Array<{
+      in: LoopGuardRuntimeConfig;
+      onTheWire: Record<string, unknown>;
+    }> = [
+      {
+        in: { maxTurns: 50, maxConsecutiveErrorBatches: 3, maxIdleRepeatCalls: 5 },
+        onTheWire: { maxTurns: 50, maxConsecutiveErrorBatches: 3, maxIdleRepeatCalls: 5 },
+      },
+      {
+        // enabled: false resolves to all-undefined on the gateway; JSON drops
+        // every key and the worker sees `{}`.
+        in: {
+          maxTurns: undefined,
+          maxConsecutiveErrorBatches: undefined,
+          maxIdleRepeatCalls: undefined,
+        },
+        onTheWire: {},
+      },
+      {
+        // A partial override arrives with only its set keys; the missing
+        // guards stay disabled.
+        in: { maxTurns: 50, maxConsecutiveErrorBatches: undefined, maxIdleRepeatCalls: undefined },
+        onTheWire: { maxTurns: 50 },
+      },
+    ];
+
+    for (const { in: input, onTheWire } of cases) {
+      const descriptor = launchDescriptor();
+      descriptor.assignment.loopGuardConfig = input;
+      // oxlint-disable-next-line unicorn/prefer-structured-clone -- JSON.stringify drops `undefined` keys, which is exactly the disabled-state wire shape under test.
+      const wire = JSON.parse(JSON.stringify(structuredClone(descriptor)));
+      expect(wire.assignment.loopGuardConfig).toEqual(onTheWire);
+
+      const parsed = parseWorkerLaunchDescriptor(wire);
+      expect(parsed.assignment.loopGuardConfig).toEqual(input);
+    }
   });
 
   it("rejects a malformed loopGuardConfig on the assignment", () => {

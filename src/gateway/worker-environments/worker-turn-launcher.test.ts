@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WORKER_LAUNCH_V2_PROTOCOL_FEATURE } from "../../../packages/gateway-protocol/src/schema/worker-admission.js";
+import {
+  WORKER_EXECUTION_CONTEXT_PROTOCOL_FEATURE,
+  WORKER_LOOP_GUARD_PROTOCOL_FEATURE,
+} from "../../../packages/gateway-protocol/src/schema/worker-admission.js";
 import { createDeferred } from "../../../test/helpers/promise.js";
+import { makeAgentAssistantMessage } from "../../agents/test-helpers/agent-message-fixtures.js";
 import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
+import type { SpawnResult } from "../../process/exec.js";
+import type { WorkerLaunchPlan } from "../../worker/launch-descriptor.js";
+import { createWorkerSessionPlacementGate } from "./placement-worker-gate.js";
 import type { WorkerTunnelHandle } from "./tunnel-contract.js";
 import {
   ENVIRONMENT_ID,
@@ -12,6 +20,8 @@ import {
   attachedEnvironment,
   cleanupWorkerTurnLauncherTest,
   createWorkerSessionTurnPlacementProvider,
+  credential,
+  openSessionManager,
   placements,
   seedActivePlacement,
   sessionTarget,
@@ -430,4 +440,107 @@ describe("worker turn launcher local placement", () => {
     expect(environments.startTunnel).not.toHaveBeenCalled();
     expect(placements.get(SESSION_ID)).toMatchObject({ state: "active", turnClaim: null });
   });
+
+  it.each([
+    [
+      "legacy bundle without the loop-guard feature",
+      [WORKER_EXECUTION_CONTEXT_PROTOCOL_FEATURE],
+      undefined,
+    ],
+    [
+      "loop-guard bundle",
+      [WORKER_EXECUTION_CONTEXT_PROTOCOL_FEATURE, WORKER_LOOP_GUARD_PROTOCOL_FEATURE],
+      { maxTurns: 200, maxConsecutiveErrorBatches: 3, maxIdleRepeatCalls: 3 },
+    ],
+  ] as const)(
+    "feature-gates the serialized loopGuardConfig in the launch descriptor for a %s",
+    async (_label, protocolFeatures, expectedLoopGuardConfig) => {
+      seedActivePlacement();
+      let capturedPlan: WorkerLaunchPlan | undefined;
+      const tunnel: WorkerTunnelHandle = {
+        environmentId: ENVIRONMENT_ID,
+        ownerEpoch: OWNER_EPOCH,
+        launchTurn: vi.fn(async (request): Promise<SpawnResult> => {
+          capturedPlan = request.plan;
+          request.onDispatchReady?.();
+          const completed = openSessionManager();
+          const leafId = completed.appendMessage(
+            makeAgentAssistantMessage({
+              content: [{ type: "text", text: "Worker reply" }],
+              timestamp: 21,
+            }),
+          );
+          createWorkerSessionPlacementGate(placements).updateAckCursors({
+            sessionId: SESSION_ID,
+            environmentId: ENVIRONMENT_ID,
+            ownerEpoch: OWNER_EPOCH,
+            runId: "run-loop-guard-feature",
+            transcriptSeq: 2,
+            liveSeq: 1,
+          });
+          return {
+            stdout: JSON.stringify({
+              status: "completed",
+              transcriptLeafId: leafId,
+              transcriptNextSeq: (placements.get(SESSION_ID)?.lastTranscriptAckCursor ?? 0) + 1,
+            }),
+            stderr: "",
+            code: 0,
+            signal: null,
+            killed: false,
+            termination: "exit",
+          };
+        }),
+        runWorkspaceCommand: vi.fn(),
+        quiesceWorkspace: vi.fn(async () => ({
+          assertActive: vi.fn(async () => {}),
+          resume: vi.fn(async () => {}),
+        })),
+        syncWorkspace: vi.fn(async () => {
+          throw new Error("unexpected workspace sync");
+        }),
+        reconcileWorkspace: vi.fn(async (request) => {
+          request.journal.commit(MANIFEST_REF);
+          return {
+            manifestRef: MANIFEST_REF,
+            changed: false,
+            verifyStable: async () => {},
+            verifyLocalStable: async () => {},
+          };
+        }),
+        stop: vi.fn(async () => {}),
+      };
+      const baseEnvironment = attachedEnvironment();
+      const environments: WorkerTurnEnvironmentService = {
+        ...unusedEnvironments(),
+        get: vi.fn(() => ({
+          ...baseEnvironment,
+          bootstrapReceipt: {
+            ...baseEnvironment.bootstrapReceipt!,
+            protocolFeatures: [...protocolFeatures],
+          },
+        })),
+        acquireTurnCredential: vi.fn(async () => credential()),
+        acknowledgeCredentialDelivery: vi.fn(() => true),
+        startTunnel: vi.fn(async () => tunnel),
+      };
+      const provider = createWorkerSessionTurnPlacementProvider({ environments, placements });
+
+      await provider.executeTurn(
+        {
+          sessionId: SESSION_ID,
+          sessionKey: SESSION_KEY,
+          agentId: "main",
+          runId: "run-loop-guard-feature",
+        },
+        {
+          ...turn("run-loop-guard-feature"),
+          suppressNextUserMessagePersistence: true,
+        },
+        async () => ({ meta: { durationMs: 1 } }),
+      );
+
+      expect(capturedPlan?.assignment.loopGuardConfig).toEqual(expectedLoopGuardConfig);
+    },
+  );
 });

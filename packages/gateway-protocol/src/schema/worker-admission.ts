@@ -43,6 +43,14 @@ export const WORKER_LIVE_EVENT_PROTOCOL_FEATURE = "worker-live-event-v1";
 export const WORKER_LAUNCH_V2_PROTOCOL_FEATURE = "worker-launch-v2";
 export const WORKER_EXECUTION_CONTEXT_PROTOCOL_FEATURE = "worker-execution-context-v1";
 export const WORKER_SESSION_TOOLS_PROTOCOL_FEATURE = "worker-session-tools-v1";
+/**
+ * Advertised by worker bundles built from the loop-guard launch contract:
+ * the gateway may serialize the operator-resolved runLoop guard state as the
+ * `loopGuardConfig` assignment field. Bundles without this feature reject
+ * unknown launch fields, so the gateway must omit the field until the
+ * environment is reprovisioned with a bundle that advertises it.
+ */
+export const WORKER_LOOP_GUARD_PROTOCOL_FEATURE = "worker-loop-guard-v1";
 export const WORKER_PROTOCOL_FEATURES = [
   "worker-heartbeat-v1",
   WORKER_TRANSCRIPT_COMMIT_PROTOCOL_FEATURE,
@@ -51,6 +59,7 @@ export const WORKER_PROTOCOL_FEATURES = [
   // launch V2: an older gateway would adopt this worker and send the old shape.
   WORKER_EXECUTION_CONTEXT_PROTOCOL_FEATURE,
   WORKER_SESSION_TOOLS_PROTOCOL_FEATURE,
+  WORKER_LOOP_GUARD_PROTOCOL_FEATURE,
   "worker-inference-v1",
 ] as const;
 export const WORKER_PROTOCOL_MAX_METHOD_LENGTH = 64;

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { WORKER_LOOP_GUARD_PROTOCOL_FEATURE } from "../../../packages/gateway-protocol/src/schema/worker-admission.js";
 import { mapThinkingLevelForProvider } from "../../agents/embedded-agent-runner/utils.js";
 import type { SandboxContext } from "../../agents/sandbox/types.js";
 import type {
@@ -9,6 +10,7 @@ import type {
 } from "../../agents/session-placement-admission.js";
 import { convertToLlm } from "../../agents/sessions/messages.js";
 import { SessionManager } from "../../agents/sessions/session-manager.js";
+import { resolveLoopGuardRuntimeConfig } from "../../agents/tool-loop-detection-config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { emitAgentRunStatusEvent } from "../../infra/agent-run-status-events.js";
 import { redactSensitiveText } from "../../logging/redact.js";
@@ -201,6 +203,22 @@ async function executeWorkerTurn(params: {
   });
   // Project the wire handshake; the receipt also carries storage-only provenance.
   const { bundleHash, openclawVersion, protocolFeatures } = bootstrapReceipt;
+  // Resolve the operator's runLoop guard state on the gateway side and carry
+  // the effective values across the process boundary: the worker sandbox runs
+  // with a fixed minimal config, so `tools.loopDetection` (global + per-agent
+  // overrides, `enabled: false` kill switch) must be applied here for worker
+  // sessions to honor the same guards as native loops. Only bundles that
+  // advertise the loop-guard launch feature understand the serialized field;
+  // older bundles reject unknown launch fields, so the field stays omitted
+  // (worker-side pre-guard behavior) until the environment is reprovisioned.
+  const loopGuardConfig = bootstrapReceipt?.protocolFeatures.includes(
+    WORKER_LOOP_GUARD_PROTOCOL_FEATURE,
+  )
+    ? resolveLoopGuardRuntimeConfig({
+        cfg: turn.config,
+        agentId: turn.agentId,
+      })
+    : undefined;
   const launchPlan = await fitLaunchDescriptorWithRuntimeIdentity({
     runtimeIdentity,
     messages: initialMessages,
@@ -238,6 +256,7 @@ async function executeWorkerTurn(params: {
           },
           toolAuthority,
           ...(browser ? { browser } : {}),
+          ...(loopGuardConfig === undefined ? {} : { loopGuardConfig }),
         },
       }),
   });
