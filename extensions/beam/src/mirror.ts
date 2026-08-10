@@ -305,6 +305,13 @@ export function createBeamMirrorRunner(params: {
     }
   };
 
+  const deferTerminalRetry = (key: string, entry: TrackedMirrorSession) => {
+    // Move failed terminal work behind the other entries so a persistent
+    // transcript or receiver failure cannot starve later completions.
+    tracked.delete(key);
+    tracked.set(key, entry);
+  };
+
   const warnThrottled = (message: string) => {
     if (now() - lastWarnAt >= MIRROR_WARN_INTERVAL_MS) {
       lastWarnAt = now();
@@ -462,16 +469,20 @@ export function createBeamMirrorRunner(params: {
         .slice(0, MIRROR_MAX_SESSIONS)) {
         const catalog = catalogById.get(entry.candidate.catalogId);
         if (!catalog) {
+          deferTerminalRetry(key, entry);
           continue;
         }
         try {
           const payload = await buildUpload(catalog, entry.candidate, true);
           if (await upload(mirror.endpoint, token, payload)) {
             tracked.delete(key);
+          } else {
+            deferTerminalRetry(key, entry);
           }
         } catch {
           // Retain bounded retry state; receiver expiry ends retries if the
           // session store or endpoint stays unavailable.
+          deferTerminalRetry(key, entry);
         }
       }
     } finally {

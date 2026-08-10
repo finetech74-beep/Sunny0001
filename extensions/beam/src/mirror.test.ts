@@ -489,6 +489,50 @@ describe("createBeamMirrorRunner", () => {
     expect(sent.some((request) => request.payload.beamId === evictedBeamId)).toBe(false);
   });
 
+  it("rotates terminal retries when earlier entries keep failing", async () => {
+    const sent: SentRequest[] = [];
+    const lateBeamId = beamMirrorId("claude", "gateway:local", "t32");
+    let phase = 0;
+    const catalog = fakeCatalog({ id: "claude", sessions: [] });
+    catalog.list = async () => {
+      const sessions =
+        phase === 0
+          ? Array.from({ length: 32 }, (_, index) => ({
+              threadId: "t" + index,
+              recencyAt: NOW - index,
+            }))
+          : phase === 1
+            ? [
+                ...Array.from({ length: 31 }, (_, index) => ({
+                  threadId: "t" + index,
+                  recencyAt: NOW - index,
+                })),
+                { threadId: "t32", recencyAt: NOW + 1 },
+              ]
+            : [];
+      return fakeCatalog({ id: "claude", sessions }).list({});
+    };
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent, (request) =>
+        !request.payload.completed || request.payload.beamId === lateBeamId ? 200 : 503,
+      ),
+      now: () => NOW,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    phase = 1;
+    await runner.tick();
+    phase = 2;
+    await runner.tick();
+
+    expect(
+      sent.some((request) => request.payload.beamId === lateBeamId && request.payload.completed),
+    ).toBe(true);
+  });
+
   it("keeps tracking for retry when the receiver rejects an upload", async () => {
     const sent: SentRequest[] = [];
     const warnings: string[] = [];
