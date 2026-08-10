@@ -364,17 +364,48 @@ async function runLoop(
     return true;
   };
 
+  // Guards and tool-loop recovery are hard cutoffs that take precedence over
+  // queued steering. getSteeringMessages is an exported callback that drains
+  // its source destructively: messages polled into pendingMessages are already
+  // removed from the source. Only Agent supplies requeueSteeringMessages, so
+  // direct agentLoop/runAgentLoop callers would otherwise lose that input.
+  // Preserve it: requeue for the next run when a sink exists, otherwise emit
+  // the drained messages into this run's terminal sequence (before the
+  // terminal message) so the run's result carries them instead of dropping
+  // them silently.
+  const preserveDrainedSteering = async (): Promise<void> => {
+    if (pendingMessages.length === 0) {
+      return;
+    }
+    if (config.requeueSteeringMessages) {
+      config.requeueSteeringMessages(pendingMessages);
+      pendingMessages = [];
+      return;
+    }
+    const drained = pendingMessages;
+    pendingMessages = [];
+    if (!turnOpen) {
+      await emit({ type: "turn_start" });
+      turnOpen = true;
+    }
+    for (const message of drained) {
+      if (message.role === "user") {
+        turnTainted = false;
+      }
+      await emit({ type: "message_start", message });
+      await emit({ type: "message_end", message });
+      currentContext.messages.push(message);
+      newMessages.push(message);
+    }
+  };
+
   // Emits a terminal "guard stopped this run" message (same event ceremony as
   // the tool-loop recovery termination) and ends the run without throwing.
   const emitLoopGuardTermination = async (text: string): Promise<void> => {
-    // The agent's steering queue drains destructively: messages polled into
-    // pendingMessages are already removed from the queue. Guards are hard
-    // cutoffs that take precedence over queued input, so requeue anything
-    // that was not consumed before terminating, keeping it for the next run.
-    if (pendingMessages.length > 0) {
-      config.requeueSteeringMessages?.(pendingMessages);
-      pendingMessages = [];
-    }
+    // Guards are hard cutoffs that take precedence over queued input:
+    // requeue drained steering for the next run (Agent path) or preserve it
+    // in this run's terminal sequence (direct loop callers).
+    await preserveDrainedSteering();
     const terminalMessage: AssistantMessage = {
       role: "assistant",
       content: [{ type: "text", text }],
@@ -575,6 +606,10 @@ async function runLoop(
         return;
       }
       if (terminateRun) {
+        // The tool batch that requested termination may have drained steering
+        // into pendingMessages; preserve it (requeue or terminal sequence)
+        // instead of dropping it, matching the guard termination path.
+        await preserveDrainedSteering();
         const terminalMessage = {
           ...createFailureMessage(
             config.model,
@@ -585,8 +620,10 @@ async function runLoop(
         };
         currentContext.messages.push(terminalMessage);
         newMessages.push(terminalMessage);
-        await emit({ type: "turn_start" });
-        turnOpen = true;
+        if (!turnOpen) {
+          await emit({ type: "turn_start" });
+          turnOpen = true;
+        }
         await emit({ type: "message_start", message: terminalMessage });
         await emit({ type: "message_end", message: terminalMessage });
         await emit({ type: "turn_end", message: terminalMessage, toolResults: [] });
