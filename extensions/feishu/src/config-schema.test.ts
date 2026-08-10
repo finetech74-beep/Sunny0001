@@ -189,6 +189,14 @@ describe("FeishuConfigSchema webhook validation", () => {
       "domain",
     );
     expectSchemaIssue(
+      FeishuConfigSchema.safeParse({ domain: "https://tenant.example.com?" }),
+      "domain",
+    );
+    expectSchemaIssue(
+      FeishuConfigSchema.safeParse({ domain: "https://tenant.example.com#" }),
+      "domain",
+    );
+    expectSchemaIssue(
       FeishuConfigSchema.safeParse({
         accounts: { work: { domain: usernameOnlyDomain.href } },
       }),

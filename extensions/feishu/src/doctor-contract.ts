@@ -113,7 +113,15 @@ function normalizeLegacyCustomDomain(value: unknown): string | undefined {
   if (url.protocol.toLowerCase() !== "https:") {
     return undefined;
   }
-  if (!url.username && !url.password && !url.search && !url.hash) {
+  // Bare trailing ?/# leave search/hash empty on URL but still need migration.
+  if (
+    !url.username &&
+    !url.password &&
+    !url.search &&
+    !url.hash &&
+    !value.includes("?") &&
+    !value.includes("#")
+  ) {
     return undefined;
   }
   url.protocol = "https:";

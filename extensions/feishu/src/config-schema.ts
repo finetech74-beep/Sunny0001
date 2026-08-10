@@ -47,13 +47,15 @@ const CustomFeishuDomainSchema = z
         message: "Custom Feishu domain must not include credentials",
       });
     }
-    if (parsed.search) {
+    // URL.search/hash are empty for bare trailing "?" / "#", but those still
+    // produce invalid request bases when an API path is appended later.
+    if (parsed.search || value.includes("?")) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "Custom Feishu domain must not include a query string",
       });
     }
-    if (parsed.hash) {
+    if (parsed.hash || value.includes("#")) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "Custom Feishu domain must not include a fragment",
