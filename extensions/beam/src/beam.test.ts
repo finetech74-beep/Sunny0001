@@ -1,6 +1,9 @@
 import http from "node:http";
+import type { PluginRuntime } from "openclaw/plugin-sdk/plugin-runtime";
+import type { ActiveSessionCatalog } from "openclaw/plugin-sdk/session-catalog-runtime";
 import { afterEach, describe, expect, it } from "vitest";
 import { createBeamRequestHandler } from "./http.js";
+import { createBeamMirrorRunner } from "./mirror.js";
 import { createBeamSessionCatalog } from "./session-catalog.js";
 import type { BeamStore } from "./store.js";
 import { BEAM_MAX_BODY_BYTES, parseBeamUpload, type BeamStoredSession } from "./types.js";
@@ -93,6 +96,90 @@ async function serve(handler: ReturnType<typeof createBeamRequestHandler>): Prom
     throw new Error("test server did not bind a TCP port");
   }
   return `http://127.0.0.1:${address.port}/api/v1/beam/sessions`;
+}
+
+async function serveWithTerminalFailure(
+  handler: ReturnType<typeof createBeamRequestHandler>,
+): Promise<{ endpoint: string; requests: string[] }> {
+  const requests: string[] = [];
+  let requestCount = 0;
+  const server = http.createServer((req, res) => {
+    requestCount += 1;
+    if (requestCount === 2) {
+      requests.push("completed:503");
+      req.resume();
+      res.statusCode = 503;
+      res.end("temporary receiver failure");
+      return;
+    }
+    requests.push(requestCount === 1 ? "live:200" : "completed:200");
+    void handler(req, res)
+      .then((handled) => {
+        if (!handled && !res.writableEnded) {
+          res.statusCode = 404;
+          res.end("Not Found");
+        }
+      })
+      .catch((error: unknown) => {
+        if (!res.writableEnded) {
+          res.statusCode = 500;
+          res.end(error instanceof Error ? error.message : "test handler failed");
+        }
+      });
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("test server did not bind a TCP port");
+  }
+  return {
+    endpoint: `http://127.0.0.1:${address.port}/api/v1/beam/sessions`,
+    requests,
+  };
+}
+
+function mirrorRuntime(endpoint: string): PluginRuntime {
+  return {
+    config: {
+      current: () => ({
+        plugins: {
+          entries: {
+            beam: {
+              enabled: true,
+              config: {
+                mirror: {
+                  endpoint,
+                  catalogs: ["claude"],
+                  pollSeconds: 30,
+                  activeWindowMinutes: 180,
+                },
+              },
+            },
+          },
+        },
+      }),
+    },
+  } as unknown as PluginRuntime;
+}
+
+function mirrorCatalog(params: {
+  list: () => Promise<Awaited<ReturnType<ActiveSessionCatalog["list"]>>>;
+}): ActiveSessionCatalog {
+  return {
+    pluginId: "claude",
+    id: "claude",
+    label: "Claude",
+    list: params.list,
+    read: async ({ hostId, threadId }) => ({
+      hostId,
+      label: "Local",
+      threadId,
+      items: [{ type: "agentMessage", text: "Receiver-boundary proof." }],
+    }),
+  };
 }
 
 describe("Beam payload validation", () => {
@@ -257,6 +344,74 @@ describe("Beam receiver", () => {
       }),
     ).toBe(413);
     expect(store.values.size).toBe(0);
+  });
+});
+
+describe("Beam mirror receiver boundary", () => {
+  it("recovers a failed terminal upload through the real loopback receiver", async () => {
+    const store = memoryStore();
+    const receiver = await serveWithTerminalFailure(
+      createBeamRequestHandler({
+        store,
+        resolveClient: writeClient,
+        resolveControlUiTarget: mainControlUiTarget,
+      }),
+    );
+    let phase = 0;
+    let clock = Date.parse("2026-07-20T12:00:00.000Z");
+    const catalog = mirrorCatalog({
+      list: async () =>
+        phase === 0
+          ? [
+              {
+                hostId: "gateway:local",
+                label: "Local",
+                kind: "gateway",
+                connected: true,
+                sessions: [
+                  {
+                    threadId: "terminal-retry-proof",
+                    name: "Terminal retry proof",
+                    status: "stored",
+                    createdAt: clock - 60_000,
+                    updatedAt: clock - 60_000,
+                    recencyAt: clock - 60_000,
+                    archived: false,
+                    canContinue: false,
+                    canArchive: false,
+                  },
+                ],
+              },
+            ]
+          : [
+              {
+                hostId: "gateway:local",
+                label: "Local",
+                kind: "gateway",
+                connected: true,
+                sessions: [],
+              },
+            ],
+    });
+    const runner = createBeamMirrorRunner({
+      runtime: mirrorRuntime(receiver.endpoint),
+      logger: { warn: () => {}, info: () => {} },
+      now: () => clock,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    phase = 1;
+    clock += 4 * 60 * 60_000;
+    await runner.tick();
+    expect(store.values.size).toBe(1);
+    expect([...store.values.values()][0]?.completed).toBe(false);
+    await runner.tick();
+
+    expect(receiver.requests).toEqual(["live:200", "completed:503", "completed:200"]);
+    expect(store.values.size).toBe(1);
+    const stored = [...store.values.values()][0];
+    expect(stored?.completed).toBe(true);
   });
 });
 
