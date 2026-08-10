@@ -82,6 +82,31 @@ function cloneValidationValue<T>(value: T): T {
   return structuredClone(value);
 }
 
+// Mirror src/shared/json-schema-defaults.ts: only real child-schema keywords
+// can contain patternProperties that TypeBox will compile as regexes. Do not
+// recurse into annotation literals (default, const, examples, description, …).
+const schemaMapKeywords = new Set([
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+  "patternProperties",
+  "properties",
+]);
+const schemaValueKeywords = new Set([
+  "additionalItems",
+  "additionalProperties",
+  "contains",
+  "else",
+  "if",
+  "items",
+  "not",
+  "propertyNames",
+  "then",
+  "unevaluatedItems",
+  "unevaluatedProperties",
+]);
+const schemaArrayKeywords = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
+
 function findUnsafePatternProperty(schema: unknown, path = "$"): string | null {
   if (!schema || typeof schema !== "object") {
     return null;
@@ -105,15 +130,46 @@ function findUnsafePatternProperty(schema: unknown, path = "$"): string | null {
       }
     }
   }
-  for (const [key, value] of Object.entries(record)) {
-    if (key === "patternProperties") {
-      // Patterns themselves already checked; still walk nested property schemas.
-      const nestedMap = value as Record<string, unknown>;
-      for (const [pattern, nestedSchema] of Object.entries(nestedMap)) {
-        const nested = findUnsafePatternProperty(
-          nestedSchema,
-          `${path}.patternProperties[${JSON.stringify(pattern)}]`,
-        );
+  for (const key of schemaMapKeywords) {
+    const value = record[key];
+    if (value === undefined || !value || typeof value !== "object" || Array.isArray(value)) {
+      continue;
+    }
+    for (const [entryKey, entry] of Object.entries(value as Record<string, unknown>)) {
+      const nested = findUnsafePatternProperty(entry, `${path}.${key}.${entryKey}`);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  if (
+    record.dependencies &&
+    typeof record.dependencies === "object" &&
+    !Array.isArray(record.dependencies)
+  ) {
+    for (const [depKey, depValue] of Object.entries(
+      record.dependencies as Record<string, unknown>,
+    )) {
+      if (Array.isArray(depValue)) {
+        continue;
+      }
+      const nested = findUnsafePatternProperty(depValue, `${path}.dependencies.${depKey}`);
+      if (nested) {
+        return nested;
+      }
+    }
+  }
+  for (const key of schemaValueKeywords) {
+    const value = record[key];
+    if (value === undefined || typeof value === "boolean") {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      if (key !== "items") {
+        continue;
+      }
+      for (let i = 0; i < value.length; i += 1) {
+        const nested = findUnsafePatternProperty(value[i], `${path}.${key}[${i}]`);
         if (nested) {
           return nested;
         }
@@ -123,6 +179,18 @@ function findUnsafePatternProperty(schema: unknown, path = "$"): string | null {
     const nested = findUnsafePatternProperty(value, `${path}.${key}`);
     if (nested) {
       return nested;
+    }
+  }
+  for (const key of schemaArrayKeywords) {
+    const value = record[key];
+    if (!Array.isArray(value)) {
+      continue;
+    }
+    for (let i = 0; i < value.length; i += 1) {
+      const nested = findUnsafePatternProperty(value[i], `${path}.${key}[${i}]`);
+      if (nested) {
+        return nested;
+      }
     }
   }
   return null;

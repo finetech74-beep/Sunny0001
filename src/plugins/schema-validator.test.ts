@@ -1851,6 +1851,27 @@ describe("schema validator", () => {
     );
   });
 
+  it("does not reject annotation literals that contain patternProperties shapes", () => {
+    const result = validateJsonSchemaValue({
+      cacheKey: "schema-validator.test.defaults.annotation-pattern-properties",
+      schema: {
+        type: "object",
+        properties: {
+          meta: {
+            type: "object",
+            // Annotation only: default/examples are not schema subtrees TypeBox compiles.
+            default: { patternProperties: { "(a+)+$": { type: "string" } } },
+            examples: [{ patternProperties: { "(a+)+$": { type: "string" } } }],
+          },
+        },
+        additionalProperties: false,
+      },
+      value: {},
+      applyDefaults: true,
+    });
+    expect(result.ok).toBe(true);
+  });
+
   it("does not clone values when default application has no defaults to inject", () => {
     const value = { mode: "manual" };
     const result = validateJsonSchemaValue({
