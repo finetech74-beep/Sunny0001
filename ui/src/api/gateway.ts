@@ -51,7 +51,7 @@ import {
   signDevicePayload,
 } from "../lib/nodes/index.ts";
 import { generateUUID } from "../lib/uuid.ts";
-import { createBrowserGatewaySocket } from "./gateway-browser-socket.ts";
+import * as gatewaySocket from "./gateway-browser-socket.ts";
 import {
   enrichProtocolMismatchDetails,
   resolveGatewayErrorDetailCode,
@@ -228,20 +228,6 @@ function formatBrowserWebSocketConstructorError(err: unknown, url: string): Erro
   };
 }
 
-async function deriveLegacyV4RecoveryScope(material: string | undefined): Promise<string> {
-  if (!material || typeof crypto === "undefined" || !crypto.subtle) {
-    return "";
-  }
-  try {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(material));
-    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
-      "",
-    );
-  } catch {
-    return "";
-  }
-}
-
 async function buildGatewayConnectDevice(params: {
   deviceIdentity: Awaited<ReturnType<typeof loadOrCreateDeviceIdentity>> | null;
   client: ConnectParams["client"];
@@ -283,7 +269,7 @@ async function buildGatewayConnectDevice(params: {
 
 export class GatewayBrowserClient {
   private readonly client: GatewayProtocolClient<ConnectPlan>;
-  private maxPayloadBytes: number | undefined;
+  private maxPayloadBytes = gatewaySocket.DEFAULT_GATEWAY_MAX_PAYLOAD_BYTES;
   private scopeUpgradeRuntime: Promise<GatewayScopeUpgrade> | null = null;
   inboundActivitySeq = 0;
   private lastInboundActivityAtMs: number | null = null;
@@ -296,8 +282,10 @@ export class GatewayBrowserClient {
 
   constructor(private opts: GatewayBrowserClientOptions) {
     this.client = new GatewayProtocolClient<ConnectPlan>({
-      createSocket: (handlers) => createBrowserGatewaySocket(this.opts.url, handlers),
+      createSocket: (handlers) => gatewaySocket.createBrowserGatewaySocket(this.opts.url, handlers),
       createRequestId: generateUUID,
+      validateRequestFrame: (frame, method) =>
+        gatewaySocket.validateGatewayRequestFrame(frame, method, this.maxPayloadBytes),
       createRequestError: (error) =>
         new GatewayRequestError({
           code: error.code ?? "UNAVAILABLE",
@@ -499,7 +487,7 @@ export class GatewayBrowserClient {
   }
 
   private handleConnectHello(hello: GatewayHelloOk, plan: ConnectPlan) {
-    this.maxPayloadBytes = hello.policy?.maxPayload;
+    this.maxPayloadBytes = gatewaySocket.resolveGatewayMaxPayloadBytes(hello.policy);
     this.startTickWatch(hello);
     this.pendingDeviceTokenRetry = false;
     this.deviceTokenRetryBudgetUsed = false;
@@ -649,21 +637,12 @@ export class GatewayBrowserClient {
     });
   }
 
-  async request<T = unknown>(
+  request<T = unknown>(
     method: string,
     params?: unknown,
     options?: GatewayProtocolRequestOptions,
   ): Promise<T> {
-    // The UUID request envelope adds 75 bytes with params, 61 when params is omitted.
-    const requestBytes =
-      new TextEncoder().encode(JSON.stringify([method, params])).byteLength +
-      (params === undefined ? 61 : 75);
-    if (this.maxPayloadBytes !== undefined && requestBytes > this.maxPayloadBytes) {
-      throw new Error(
-        "Request exceeds the Gateway payload limit. Shorten the message or remove one or more attachments and retry.",
-      );
-    }
-    return await this.client.request<T>(method, params, options);
+    return this.client.request<T>(method, params, options);
   }
 
   async requestScopeUpgrade(options: { onPending?: (requestId: string) => void } = {}) {
