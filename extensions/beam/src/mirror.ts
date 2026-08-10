@@ -250,6 +250,10 @@ function hostCandidates(
   return out;
 }
 
+function hostObservationKey(catalogId: string, hostId: string): string {
+  return catalogId + "\0" + hostId;
+}
+
 type TrackedMirrorSession = {
   candidate: BeamMirrorCandidate;
   fingerprint: string;
@@ -393,12 +397,16 @@ export function createBeamMirrorRunner(params: {
           catalog.id !== "beam" && mirror.catalogs.includes(catalog.id),
       );
       const catalogById = new Map(catalogs.map((catalog) => [catalog.id, catalog]));
-      const observedCatalogIds = new Set<string>();
+      const fullyObservedHostKeys = new Set<string>();
       const candidates: BeamMirrorCandidate[] = [];
       for (const catalog of catalogs) {
         try {
           const hosts = await catalog.list({ agentId, limitPerHost: MIRROR_LIST_LIMIT });
-          observedCatalogIds.add(catalog.id);
+          for (const host of hosts) {
+            if (host.kind === "gateway" && !host.error && host.nextCursor === undefined) {
+              fullyObservedHostKeys.add(hostObservationKey(catalog.id, host.hostId));
+            }
+          }
           candidates.push(...hostCandidates(catalog.id, hosts, activeSinceMs));
         } catch (error) {
           warnThrottled(`beam mirror list failed for ${catalog.id}: ${String(error)}`);
@@ -433,9 +441,15 @@ export function createBeamMirrorRunner(params: {
       // Sessions that left the active window get one final completed upload so
       // remote rows flip from live to completed instead of lingering until TTL.
       for (const [key, entry] of tracked) {
-        // Completion requires a successful full catalog observation. The cap only
-        // bounds reads/uploads; overflow and list failures do not prove inactivity.
-        if (!observedCatalogIds.has(entry.candidate.catalogId) || activeKeys.has(key)) {
+        // Completion requires a successful full host observation. The cap only
+        // bounds reads/uploads; overflow, pagination, and host failures do not
+        // prove inactivity.
+        if (
+          !fullyObservedHostKeys.has(
+            hostObservationKey(entry.candidate.catalogId, entry.candidate.hostId),
+          ) ||
+          activeKeys.has(key)
+        ) {
           continue;
         }
         tracked.delete(key);
