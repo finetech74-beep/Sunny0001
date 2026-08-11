@@ -64,7 +64,11 @@ function buildRecoveryInput(params: {
       contextEngine: {
         info: { id: "legacy", name: "Legacy" },
         ingest: async () => ({ ingested: true }),
-        assemble: async ({ messages }) => ({ messages, estimatedTokens: 0 }),
+        assemble: async ({
+          messages,
+        }: {
+          messages: EmbeddedRunAttemptResult["messagesSnapshot"];
+        }) => ({ messages, estimatedTokens: 0 }),
         compact: async () => ({ ok: true, compacted: false }),
       },
       contextTokenBudget: 200_000,
