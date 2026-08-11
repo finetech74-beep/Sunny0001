@@ -2,8 +2,6 @@
 import { describe, expect, it } from "vitest";
 import {
   compileSafeRegex,
-  compileJsonSchemaPatternRegex,
-  compileJsonSchemaPatternRegexDetailed,
   compileSafeRegexDetailed,
   testRegexWithBoundedInput,
 } from "./safe-regex.js";
@@ -21,13 +19,39 @@ describe("safe regex", () => {
   it.each([
     ["(a+)+$", null],
     ["(a|aa)+$", null],
+    ["(a|a)+$", null],
+    ["(?:a|aa)+$", null],
+    ["(?:a|a)+$", null],
+    ["(?:(a|a))+$", null],
+    ["(aa|a.)+$", null],
+    ["([ab]|a.)+$", null],
+    ["(a|b)+$", RegExp],
+    ["(\\w|\\d)+$", null],
+    ["^(\\w|\\d)+$", null],
+    ["([\\w]|[-.])+$", RegExp],
+    ["([a-z]|[0-9])+$", RegExp],
+    ["(?:a|b)+$", RegExp],
+    ["(aa|bb)+$", RegExp],
+    ["^(ab|ac)+$", RegExp],
+    // Disjoint unequal-length alts under + are not ReDoS (not length-diff alone).
+    ["(a|bc)+$", RegExp],
+    ["^(?:a|bc)+$", RegExp],
     ["(a|aa){2}$", RegExp],
+    ["(a|a){2}$", RegExp],
+    ["(aa|a.){2}$", RegExp],
   ] as const)("compiles %s safely", (pattern, expected) => {
     if (expected === null) {
       expect(compileSafeRegex(pattern)).toBeNull();
       return;
     }
     expect(compileSafeRegex(pattern)).toBeInstanceOf(expected);
+  });
+
+  it("rejects ignore-case overlapping alternatives with locale-independent folding", () => {
+    // JS `i` matching is not process-locale dependent; Turkish locale must not
+    // accept ^(I|i)+$ as disjoint.
+    expect(compileSafeRegex("^(I|i)+$", "i")).toBeNull();
+    expect(compileSafeRegexDetailed("^(I|i)+$", "i").reason).toBe("unsafe-nested-repetition");
   });
 
   it("compiles common safe filter regex", () => {
@@ -41,39 +65,49 @@ describe("safe regex", () => {
     expect("TOKEN=abcd1234".replace(re, "***")).toBe("***");
   });
 
+  it("trims shared compiler source (whitespace contract for non-exec callers)", () => {
+    const padded = compileSafeRegexDetailed(" a ");
+    expect(padded.source).toBe("a");
+    expect(padded.regex?.source).toBe("a");
+    expect(padded.regex?.test("a")).toBe(true);
+
+    // Shared trim turns "\ " into "\", which is invalid — that is intentional.
+    // Exec path (compileExecArgPattern) keeps the original source.
+    const escapedSpace = String.raw`\ `;
+    const escapedResult = compileSafeRegexDetailed(escapedSpace);
+    expect(escapedResult.reason).toBe("invalid-regex");
+    expect(escapedResult.source).toBe("\\");
+  });
+
   it.each([
     ["   ", "empty"],
     ["(a+)+$", "unsafe-nested-repetition"],
+    ["(a|a)+$", "unsafe-nested-repetition"],
+    ["(aa|a.)+$", "unsafe-nested-repetition"],
     ["(invalid", "invalid-regex"],
     ["^agent:main$", null],
   ] as const)("returns structured reject reason for %s", (pattern, expected) => {
     expect(compileSafeRegexDetailed(pattern).reason).toBe(expected);
   });
 
-  it("preserves exact JSON Schema sources without trimming", () => {
-    const space = compileJsonSchemaPatternRegexDetailed(" ");
-    expect(space.reason).toBeNull();
-    expect(space.regex).toBeInstanceOf(RegExp);
-    expect(space.source).toBe(" ");
-    expect(space.regex?.test(" ")).toBe(true);
-    expect(space.regex?.test("x")).toBe(false);
-
-    const trailing = compileJsonSchemaPatternRegexDetailed("^x ");
-    expect(trailing.reason).toBeNull();
-    expect(trailing.source).toBe("^x ");
-    expect(trailing.regex?.test("x ")).toBe(true);
-    // Trimmed "^x" would incorrectly match this key.
-    expect(trailing.regex?.test("xy")).toBe(false);
-
-    // Default trim contract still rejects blank sources.
-    expect(compileSafeRegexDetailed(" ").reason).toBe("empty");
-    expect(compileJsonSchemaPatternRegex(" ")).toBeInstanceOf(RegExp);
+  it("fails closed on unprobed non-ASCII overlapping single-token alternatives", () => {
+    // ASCII probe alone would miss U+0100 overlap; must reject as unsafe.
+    const pattern = String.raw`^(?:[\u0100]|\u0100)+$`;
+    const result = compileSafeRegexDetailed(pattern);
+    expect(result.reason).toBe("unsafe-nested-repetition");
   });
 
-  it("still rejects nested repetition with exact-source JSON Schema compile", () => {
-    expect(compileJsonSchemaPatternRegexDetailed(" (a+)+$ ").reason).toBe(
-      "unsafe-nested-repetition",
-    );
+  it("rejects Greek sigma case-fold ReDoS under ignore-case (Σ vs ς)", () => {
+    // String#toLowerCase treats these as different; JS /i matches both.
+    expect(compileSafeRegexDetailed("^(Σ|ς)+$", "i").reason).toBe("unsafe-nested-repetition");
+    expect(compileSafeRegex("^(Σ|ς)+$", "i")).toBeNull();
+  });
+
+  it("accepts disjoint escaped ASCII alternatives (decoded scalar escapes)", () => {
+    const pattern = String.raw`^(?:\u0061|\u0062)+$`;
+    const result = compileSafeRegexDetailed(pattern);
+    expect(result.reason).toBeNull();
+    expect(result.regex).toBeInstanceOf(RegExp);
   });
 
   it.each([
