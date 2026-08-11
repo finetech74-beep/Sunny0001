@@ -1166,11 +1166,16 @@ export function buildAnthropicProvider(): ProviderPlugin {
       (!isAnthropicMandatoryClaude5Model(modelId) ||
         normalizeLowercaseStringOrEmpty(provider) === PROVIDER_ID),
     resolveReasoningOutputMode: () => "native",
-    classifyFailoverReason: ({ code, errorMessage, errorType }) =>
-      ANTHROPIC_LONG_CONTEXT_USAGE_RE.test(errorMessage)
+    classifyFailoverReason: ({ provider, code, errorMessage, errorType }) => {
+      const normalizedProvider = normalizeLowercaseStringOrEmpty(provider);
+      if (![PROVIDER_ID, CLAUDE_CLI_BACKEND_ID].includes(normalizedProvider)) {
+        return undefined;
+      }
+      return ANTHROPIC_LONG_CONTEXT_USAGE_RE.test(errorMessage)
         ? "context_overflow"
         : (classifyAnthropicFailoverDescriptor(errorType) ??
-          classifyAnthropicFailoverDescriptor(code)),
+            classifyAnthropicFailoverDescriptor(code));
+    },
     resolveThinkingProfile: ({ provider, modelId, params }) => {
       const contractModelId = resolveClaudeModelIdentity({ id: modelId, params });
       return isAnthropicMythos5Model(contractModelId) &&

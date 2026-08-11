@@ -232,6 +232,15 @@ describe("anthropic provider replay hooks", () => {
         }),
       ).toBe("context_overflow");
     }
+    for (const providerId of [undefined, "openai"]) {
+      expect(
+        provider.classifyFailoverReason?.({
+          provider: providerId,
+          errorMessage:
+            '429 {"type":"error","error":{"type":"rate_limit_error","message":"Extra usage is required for long context requests."}}',
+        }),
+      ).toBeUndefined();
+    }
   });
 
   it("owns replay policy for Claude transports", async () => {
