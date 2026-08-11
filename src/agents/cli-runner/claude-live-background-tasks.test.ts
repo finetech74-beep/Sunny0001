@@ -313,9 +313,10 @@ describe("claude live session provisional results", () => {
       expect(phases).toEqual(["resolve", "send"]);
       expect(driver.cancel).not.toHaveBeenCalled();
       await waitForDiagnosticEventsDrained();
-      expect(
-        getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" }).lastProgressReason,
-      ).toBe("cli_live:result_deferred_background_tasks");
+      expect(getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" })).toMatchObject({
+        hasOutstandingBackgroundWork: true,
+        lastProgressReason: "cli_live:result_deferred_background_tasks",
+      });
 
       driver.stdout.emit(
         jsonl([
@@ -356,6 +357,10 @@ describe("claude live session provisional results", () => {
       expect(result.output.text).toContain("Working on it in the background.");
       expect(result.output.text).toContain("Subagent finished: subagent final output");
       expect(driver.cancel).not.toHaveBeenCalled();
+      await waitForDiagnosticEventsDrained();
+      expect(getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" })).not.toHaveProperty(
+        "hasOutstandingBackgroundWork",
+      );
     },
   );
 

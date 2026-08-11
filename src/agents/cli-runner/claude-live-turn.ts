@@ -6,6 +6,7 @@ import {
   type DiagnosticToolParamsSummary,
   type DiagnosticToolSource,
 } from "../../infra/diagnostic-events.js";
+import { markDiagnosticOutstandingBackgroundWork } from "../../logging/diagnostic-run-activity.js";
 import type {
   CliBackendConfig,
   CliBackendParseJsonlEvent,
@@ -374,6 +375,16 @@ function applyBackgroundTasksChanged(
     if (RESULT_HOLDING_BACKGROUND_TASK_TYPES.has(taskType) && taskId) {
       host.outstandingBackgroundTaskIds.add(taskId);
     }
+  }
+  const turn = host.currentTurn;
+  if (turn) {
+    // The CLI's task list is authoritative while a child owns the quiet turn.
+    markDiagnosticOutstandingBackgroundWork({
+      runId: turn.diagnosticRefs.runId,
+      sessionId: turn.diagnosticRefs.sessionId,
+      sessionKey: turn.diagnosticRefs.sessionKey,
+      outstanding: host.outstandingBackgroundTaskIds.size > 0,
+    });
   }
 }
 
