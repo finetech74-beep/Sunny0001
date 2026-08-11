@@ -860,6 +860,61 @@ describe("buildEmbeddedRunPayloads", () => {
     expectSinglePayloadSummary(payloads, { text });
   });
 
+  it.each([
+    "The sub-issue API rejected the link so each body carries a Related pointer instead.",
+    "The API refused the update, so I left the existing body unchanged.",
+    "GitHub denied the request to create the issue.",
+    "The update was rejected by the remote API.",
+  ])("suppresses write warnings when reply uses rejection vocabulary: %s", (text) => {
+    const payloads = buildPayloads({
+      assistantTexts: [text],
+      lastAssistant: { stopReason: "end_turn" } as unknown as AssistantMessage,
+      lastToolError: {
+        toolName: "write",
+        error: "HTTP 422: Validation Failed",
+        mutatingAction: true,
+      },
+    });
+
+    expectSinglePayloadSummary(payloads, { text });
+  });
+
+  it.each([
+    "The update was not rejected; it succeeded.",
+    "The API was never refused; the write completed cleanly.",
+    "The request was not denied by GitHub.",
+  ])("keeps write warnings when reply only negates rejection vocabulary: %s", (text) => {
+    const payloads = buildPayloads({
+      assistantTexts: [text],
+      lastAssistant: { stopReason: "end_turn" } as unknown as AssistantMessage,
+      lastToolError: {
+        toolName: "write",
+        error: "HTTP 422: Validation Failed",
+        mutatingAction: true,
+      },
+    });
+
+    expect(payloads).toHaveLength(2);
+    expect(payloads[0]?.text).toBe(text);
+    expect(payloads[1]?.isError).toBe(true);
+    expect(payloads[1]?.text).toContain("Write");
+  });
+
+  it("suppresses write warnings when a later genuine failure follows negated success", () => {
+    const text = "The first attempt was not rejected. The second write failed.";
+    const payloads = buildPayloads({
+      assistantTexts: [text],
+      lastAssistant: { stopReason: "end_turn" } as unknown as AssistantMessage,
+      lastToolError: {
+        toolName: "write",
+        error: "HTTP 422: Validation Failed",
+        mutatingAction: true,
+      },
+    });
+
+    expectSinglePayloadSummary(payloads, { text });
+  });
+
   it("does not treat session_status read failures as mutating when explicitly flagged", () => {
     const payloads = buildPayloads({
       assistantTexts: ["Status loaded."],
