@@ -358,9 +358,9 @@ describe("claude live session provisional results", () => {
       expect(result.output.text).toContain("Subagent finished: subagent final output");
       expect(driver.cancel).not.toHaveBeenCalled();
       await waitForDiagnosticEventsDrained();
-      expect(getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" })).not.toHaveProperty(
-        "hasOutstandingBackgroundWork",
-      );
+      expect(
+        getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" }),
+      ).not.toHaveProperty("hasOutstandingBackgroundWork");
     },
   );
 
@@ -496,9 +496,9 @@ describe("claude live session provisional results", () => {
       rawError: expect.stringMatching(/agent crashed/i),
     });
     await waitForDiagnosticEventsDrained();
-    expect(getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" })).not.toHaveProperty(
-      "hasOutstandingBackgroundWork",
-    );
+    expect(
+      getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" }),
+    ).not.toHaveProperty("hasOutstandingBackgroundWork");
   });
 
   it("does not no-output-abort while a background task is outstanding within the blocked-tool floor", async () => {
