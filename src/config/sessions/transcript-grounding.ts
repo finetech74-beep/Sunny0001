@@ -13,7 +13,7 @@
 // conversation is never touched.
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { isPathInside } from "@openclaw/fs-safe/path";
+import { isPathInside } from "../../infra/path-guards.js";
 import { resolveMediaStoreDir } from "../../media/store-paths.js";
 
 // Test files assert the literal directly; keeping this module-local avoids
