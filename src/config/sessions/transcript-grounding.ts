@@ -25,6 +25,11 @@ const UNGROUNDED_MEDIA_PLACEHOLDER = "[unverified media reference removed]";
 // backtick of inline code spans.
 const PATH_TOKEN_END = /[\s"'`<>)\]}]/;
 
+// Sentence punctuation terminates an exact root token but remains outside the
+// replacement. Descendant tokens consume it first, then trim it below, which
+// preserves the same authored bytes for both token shapes.
+const PATH_TRAILING_PUNCTUATION = /[.,;:!?]/;
+
 type GroundingOptions = {
   /** Managed media root; defaults to the configured media store dir. */
   mediaDir?: string;
@@ -147,7 +152,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
     // original so redaction and fs probes see the authored spelling.
     const searchText = normalizeSeparators(result);
     const windowsStyleRoot = /^[a-z]:\//i.test(root) || root.startsWith("//");
-    const rootPattern = new RegExp(`${escapeRegExp(root)}/`, windowsStyleRoot ? "gi" : "g");
+    const rootPattern = new RegExp(escapeRegExp(root), windowsStyleRoot ? "gi" : "g");
     let match: RegExpExecArray | null;
     let rebuilt = "";
     let cursor = 0;
@@ -157,7 +162,18 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       if (tokenStart < cursor || !isPathTokenStart(searchText, tokenStart)) {
         continue;
       }
-      const tokenEnd = findPathTokenEnd(searchText, tokenStart);
+      const rootEnd = tokenStart + root.length;
+      const afterRoot = searchText.charAt(rootEnd);
+      const exactRootToken =
+        afterRoot === "" ||
+        PATH_TOKEN_END.test(afterRoot) ||
+        PATH_TRAILING_PUNCTUATION.test(afterRoot);
+      // A managed root is a token only when it is exact or starts a descendant.
+      // Do not redact longer path/word prefixes such as "media-backup".
+      if (afterRoot !== "/" && !exactRootToken) {
+        continue;
+      }
+      const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, tokenStart);
       const token = trimTrailingPunctuation(result.slice(tokenStart, tokenEnd));
       const normalizedToken = normalizeSeparators(token);
       // A token can start with the managed-media root yet use ".." to resolve
@@ -165,7 +181,9 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       // probe a real file beyond the sandbox and wrongly preserve a fabricated
       // ref, so require the resolved path to stay contained in the root before
       // trusting the probe; an escaping token is redacted like any ungrounded one.
-      const contained = isPathInside(root, normalizedToken);
+      // The managed root itself is a directory, never a usable attachment,
+      // even if an injected probe claims otherwise.
+      const contained = !exactRootToken && isPathInside(root, normalizedToken);
       if (contained && exists(token)) {
         continue;
       }

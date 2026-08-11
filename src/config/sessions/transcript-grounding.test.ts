@@ -69,9 +69,39 @@ describe("redactUngroundedMediaRefs", () => {
 
   it("treats the managed media root itself as an ungrounded directory", () => {
     const tempDir = tempDirs.make("grounding-root-dir-");
-    expect(redactUngroundedMediaRefs(`root ${tempDir}/ end`, { mediaDir: tempDir })).toBe(
-      `root ${UNGROUNDED_MEDIA_PLACEHOLDER} end`,
+    expect(redactUngroundedMediaRefs(`IMAGE:${tempDir}.`, { mediaDir: tempDir })).toBe(
+      `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}.`,
     );
+  });
+
+  it.each([
+    ["at EOF", ""],
+    ["before whitespace", " next"],
+    ["before a quote", '" next'],
+    ["before a bracket", ") next"],
+    ["before sentence punctuation", ". next"],
+    ["before punctuation without whitespace", ",next"],
+  ])("redacts the exact managed-media root %s and preserves delimiter bytes", (_name, suffix) => {
+    const text = `IMAGE:${mediaDir}${suffix}`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: () => true })).toBe(
+      `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}${suffix}`,
+    );
+  });
+
+  it("keeps a grounded descendant while redacting an exact root in the same text", () => {
+    const real = `${mediaDir}/inbound/real.jpg`;
+    const text = `root ${mediaDir}, file ${real}`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir,
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(`root ${UNGROUNDED_MEDIA_PLACEHOLDER}, file ${real}`);
+  });
+
+  it("does not treat a longer root-prefixed word as a managed-media token", () => {
+    const text = `backup ${mediaDir}-backup is not a media reference`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
   });
 
   it("treats a symlink at the referenced path as ungrounded", () => {
