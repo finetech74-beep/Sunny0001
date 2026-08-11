@@ -127,7 +127,7 @@ function finishClaudeTurn(host: ClaudeLiveTurnHost, output: CliOutput): void {
   turn.streamingParser.finish();
   failActiveClaudeLiveTools(turn, new Error("Tool result missing before turn completed"));
   clearClaudeTurnTimers(turn);
-  host.outstandingBackgroundTaskIds.clear();
+  clearClaudeLiveOutstandingBackgroundTasks(host, turn);
   host.currentTurn = null;
   turn.resolve(output);
   host.scheduleIdleClose();
@@ -152,7 +152,7 @@ export function failClaudeTurn(host: ClaudeLiveTurnHost, error: unknown): void {
   const partialOutput = interrupted ? turn.streamingParser.getOutput() : undefined;
   failActiveClaudeLiveTools(turn, error);
   clearClaudeTurnTimers(turn);
-  host.outstandingBackgroundTaskIds.clear();
+  clearClaudeLiveOutstandingBackgroundTasks(host, turn);
   host.currentTurn = null;
   if (!partialOutput?.text.trim() || partialOutput.errorText) {
     turn.reject(error);
@@ -174,6 +174,22 @@ export function createClaudeOutputLimitError(
   return createCliFailoverError(message, "format", {
     provider: host.providerId,
     model: host.modelId,
+  });
+}
+
+export function clearClaudeLiveOutstandingBackgroundTasks(
+  host: ClaudeLiveTurnHost,
+  turn = host.currentTurn,
+): void {
+  host.outstandingBackgroundTaskIds.clear();
+  if (!turn) {
+    return;
+  }
+  markDiagnosticOutstandingBackgroundWork({
+    runId: turn.diagnosticRefs.runId,
+    sessionId: turn.diagnosticRefs.sessionId,
+    sessionKey: turn.diagnosticRefs.sessionKey,
+    outstanding: false,
   });
 }
 
