@@ -13,8 +13,8 @@
 // conversation is never touched.
 import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { isPathInside } from "../../infra/fs-safe.js";
-import { getMediaDir } from "../../media/store.js";
+import { isPathInside } from "@openclaw/fs-safe/path";
+import { resolveMediaStoreDir } from "../../media/store-paths.js";
 
 // Test files assert the literal directly; keeping this module-local avoids
 // an unused production export (knip --production).
@@ -68,15 +68,22 @@ function normalizeSeparators(value: string): string {
   return value.replaceAll("\\", "/");
 }
 
-// macOS mounts /var as a symlink to /private/var, so managed media paths can
-// legitimately appear with either spelling. Match both, verify either.
-function managedMediaRoots(mediaDir: string): string[] {
-  const resolved = normalizeSeparators(mediaDir).replace(/\/+$/, "");
-  const roots = new Set<string>([resolved]);
-  if (resolved.startsWith("/private/var/")) {
-    roots.add(resolved.slice("/private".length));
-  } else if (resolved.startsWith("/var/")) {
-    roots.add(`/private${resolved}`);
+// Managed paths can use either the configured root spelling or its canonical
+// realpath (including macOS's /var -> /private/var twin). Match all aliases so
+// a symlinked state/config root cannot move fabricated refs outside the scan.
+function managedMediaRoots(mediaDir: string, mediaRootReal: string | null): string[] {
+  const roots = new Set<string>();
+  for (const candidate of [mediaDir, mediaRootReal]) {
+    if (!candidate) {
+      continue;
+    }
+    const resolved = normalizeSeparators(candidate).replace(/\/+$/, "");
+    roots.add(resolved);
+    if (resolved.startsWith("/private/var/")) {
+      roots.add(resolved.slice("/private".length));
+    } else if (resolved.startsWith("/var/")) {
+      roots.add(`/private${resolved}`);
+    }
   }
   // Longest first so /private/var/... is consumed by its own root before the
   // bare /var/... twin can substring-match inside it.
@@ -116,7 +123,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
   if (!text.includes("/") && !text.includes("\\")) {
     return text;
   }
-  const mediaDir = options.mediaDir ?? getMediaDir();
+  const mediaDir = options.mediaDir ?? resolveMediaStoreDir();
   // path.win32.isAbsolute accepts POSIX ("/x"), drive ("C:\x"), and UNC
   // shapes, so the guard behaves identically on every host platform.
   if (!mediaDir || !path.win32.isAbsolute(mediaDir)) {
@@ -135,11 +142,12 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
   const exists =
     options.exists ?? ((candidate: string) => isGroundedRegularFile(candidate, mediaRootReal));
   let result = text;
-  for (const root of managedMediaRoots(mediaDir)) {
+  for (const root of managedMediaRoots(mediaDir, mediaRootReal)) {
     // Match against the separator-normalized copy; slice tokens from the
     // original so redaction and fs probes see the authored spelling.
     const searchText = normalizeSeparators(result);
-    const rootPattern = new RegExp(`${escapeRegExp(root)}/`, "g");
+    const windowsStyleRoot = /^[a-z]:\//i.test(root) || root.startsWith("//");
+    const rootPattern = new RegExp(`${escapeRegExp(root)}/`, windowsStyleRoot ? "gi" : "g");
     let match: RegExpExecArray | null;
     let rebuilt = "";
     let cursor = 0;
@@ -158,7 +166,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       // ref, so require the resolved path to stay contained in the root before
       // trusting the probe; an escaping token is redacted like any ungrounded one.
       const contained = isPathInside(root, normalizedToken);
-      if (normalizedToken === `${root}/` || (contained && exists(token))) {
+      if (contained && exists(token)) {
         continue;
       }
       rebuilt += result.slice(cursor, tokenStart) + UNGROUNDED_MEDIA_PLACEHOLDER;

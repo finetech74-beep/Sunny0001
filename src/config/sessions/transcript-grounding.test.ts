@@ -1,13 +1,15 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { persistSessionTranscriptTurn, replaceSessionEntry } from "./session-accessor.js";
 import { redactUngroundedMediaRefs } from "./transcript-grounding.js";
+import { readRecentUserAssistantTextForSession } from "./transcript.js";
 
 // User-visible replacement artifact; the literal is the contract under test.
 const UNGROUNDED_MEDIA_PLACEHOLDER = "[unverified media reference removed]";
-import { readRecentUserAssistantTextForSession } from "./transcript.js";
+
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 describe("redactUngroundedMediaRefs", () => {
   const mediaDir = "/managed/state/media";
@@ -53,43 +55,49 @@ describe("redactUngroundedMediaRefs", () => {
   });
 
   it("treats a directory at the referenced path as ungrounded", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "grounding-probe-"));
-    try {
-      const dirRef = path.join(tempDir, "fake-dir.jpg");
-      fs.mkdirSync(dirRef);
-      const realFile = path.join(tempDir, "real.jpg");
-      fs.writeFileSync(realFile, "jpeg-bytes");
-      const text = `dir ${dirRef} file ${realFile}`;
-      // No injected probe: exercises the default regular-file check.
-      expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(
-        `dir ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`,
-      );
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    const tempDir = tempDirs.make("grounding-probe-");
+    const dirRef = path.join(tempDir, "fake-dir.jpg");
+    fs.mkdirSync(dirRef);
+    const realFile = path.join(tempDir, "real.jpg");
+    fs.writeFileSync(realFile, "jpeg-bytes");
+    const text = `dir ${dirRef} file ${realFile}`;
+    // No injected probe: exercises the default regular-file check.
+    expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(
+      `dir ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`,
+    );
+  });
+
+  it("treats the managed media root itself as an ungrounded directory", () => {
+    const tempDir = tempDirs.make("grounding-root-dir-");
+    expect(redactUngroundedMediaRefs(`root ${tempDir}/ end`, { mediaDir: tempDir })).toBe(
+      `root ${UNGROUNDED_MEDIA_PLACEHOLDER} end`,
+    );
   });
 
   it("treats a symlink at the referenced path as ungrounded", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "grounding-symlink-"));
-    try {
-      const realFile = path.join(tempDir, "real.jpg");
-      fs.writeFileSync(realFile, "jpeg-bytes");
-      const linkRef = path.join(tempDir, "link.jpg");
-      fs.symlinkSync(realFile, linkRef);
-      const text = `link ${linkRef} file ${realFile}`;
-      // No injected probe: the default check must lstat so a symlink cannot
-      // launder a fabricated ref via its target.
-      expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(
-        `link ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`,
-      );
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    const tempDir = tempDirs.make("grounding-symlink-");
+    const realFile = path.join(tempDir, "real.jpg");
+    fs.writeFileSync(realFile, "jpeg-bytes");
+    const linkRef = path.join(tempDir, "link.jpg");
+    fs.symlinkSync(realFile, linkRef);
+    const text = `link ${linkRef} file ${realFile}`;
+    // No injected probe: the default check must lstat so a symlink cannot
+    // launder a fabricated ref via its target.
+    expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(
+      `link ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`,
+    );
   });
 
   it("redacts Windows-spelled managed paths with backslash separators", () => {
     const winDir = "C:\\Users\\bot\\state\\media";
     const text = "IMAGE:C:\\Users\\bot\\state\\media\\fake.png looks great.";
+    const redacted = redactUngroundedMediaRefs(text, { mediaDir: winDir, exists: never });
+    expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
+  it("matches Windows-spelled managed paths case-insensitively", () => {
+    const winDir = "C:\\Users\\Bot\\state\\media";
+    const text = "IMAGE:c:\\users\\bot\\STATE\\media\\fake.png looks great.";
     const redacted = redactUngroundedMediaRefs(text, { mediaDir: winDir, exists: never });
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
@@ -123,62 +131,63 @@ describe("redactUngroundedMediaRefs", () => {
   });
 
   it("redacts a managed-prefixed token that traverses out to a real file on disk", () => {
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "grounding-escape-"));
-    try {
-      const dir = path.join(tempRoot, "media");
-      fs.mkdirSync(dir);
-      const outsideFile = path.join(tempRoot, "secret.jpg");
-      fs.writeFileSync(outsideFile, "jpeg-bytes");
-      // Prefixed by the media dir but ".." resolves back out to a sibling real
-      // file (every intermediate exists so lstat actually confirms it): the
-      // default probe would keep it, so containment must redact.
-      const escaping = `${dir}/../secret.jpg`;
-      const text = `see ${escaping} here`;
-      expect(redactUngroundedMediaRefs(text, { mediaDir: dir })).toBe(
-        `see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`,
-      );
-    } finally {
-      fs.rmSync(tempRoot, { recursive: true, force: true });
-    }
+    const tempRoot = tempDirs.make("grounding-escape-");
+    const dir = path.join(tempRoot, "media");
+    fs.mkdirSync(dir);
+    const outsideFile = path.join(tempRoot, "secret.jpg");
+    fs.writeFileSync(outsideFile, "jpeg-bytes");
+    // Prefixed by the media dir but ".." resolves back out to a sibling real
+    // file (every intermediate exists so lstat actually confirms it): the
+    // default probe would keep it, so containment must redact.
+    const escaping = `${dir}/../secret.jpg`;
+    const text = `see ${escaping} here`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir: dir })).toBe(
+      `see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`,
+    );
   });
 
   it("redacts a ref whose intermediate directory symlink escapes the media root", () => {
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "grounding-dirlink-"));
-    try {
-      const dir = path.join(tempRoot, "media");
-      fs.mkdirSync(dir);
-      const outsideDir = path.join(tempRoot, "outside");
-      fs.mkdirSync(outsideDir);
-      fs.writeFileSync(path.join(outsideDir, "secret.jpg"), "jpeg-bytes");
-      // Intermediate directory symlink UNDER the media root pointing OUTSIDE it.
-      // lstat on the leaf follows this symlink to a real regular file, so the
-      // lexical containment gate passes; only realpath-aware parent containment
-      // catches the escape and redacts the laundered ref.
-      fs.symlinkSync(outsideDir, path.join(dir, "evil"));
-      const escaping = path.join(dir, "evil", "secret.jpg");
-      const text = `see ${escaping} here`;
-      expect(redactUngroundedMediaRefs(text, { mediaDir: dir })).toBe(
-        `see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`,
-      );
-    } finally {
-      fs.rmSync(tempRoot, { recursive: true, force: true });
-    }
+    const tempRoot = tempDirs.make("grounding-dirlink-");
+    const dir = path.join(tempRoot, "media");
+    fs.mkdirSync(dir);
+    const outsideDir = path.join(tempRoot, "outside");
+    fs.mkdirSync(outsideDir);
+    fs.writeFileSync(path.join(outsideDir, "secret.jpg"), "jpeg-bytes");
+    // Intermediate directory symlink UNDER the media root pointing OUTSIDE it.
+    // lstat on the leaf follows this symlink to a real regular file, so the
+    // lexical containment gate passes; only realpath-aware parent containment
+    // catches the escape and redacts the laundered ref.
+    fs.symlinkSync(outsideDir, path.join(dir, "evil"));
+    const escaping = path.join(dir, "evil", "secret.jpg");
+    const text = `see ${escaping} here`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir: dir })).toBe(
+      `see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`,
+    );
   });
 
   it("grounds a real file under the media root via the default realpath probe", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "grounding-real-"));
-    try {
-      const realFile = path.join(tempDir, "inbound-photo.jpg");
-      fs.mkdirSync(path.dirname(realFile), { recursive: true });
-      fs.writeFileSync(realFile, "jpeg-bytes");
-      // No injected probe: the realpath-aware default probe must keep a genuine
-      // regular file under the real media root grounded (parent realpath equals
-      // the root realpath, including the macOS /var -> /private/var twin).
-      const text = `pic ${realFile} done`;
-      expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(text);
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    const tempDir = tempDirs.make("grounding-real-");
+    const realFile = path.join(tempDir, "inbound-photo.jpg");
+    fs.mkdirSync(path.dirname(realFile), { recursive: true });
+    fs.writeFileSync(realFile, "jpeg-bytes");
+    // No injected probe: the realpath-aware default probe must keep a genuine
+    // regular file under the real media root grounded (parent realpath equals
+    // the root realpath, including the macOS /var -> /private/var twin).
+    const text = `pic ${realFile} done`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(text);
+  });
+
+  it("redacts missing refs written with a symlinked media root's canonical path", () => {
+    const tempRoot = tempDirs.make("grounding-root-alias-");
+    const realDir = path.join(tempRoot, "real-media");
+    fs.mkdirSync(realDir);
+    const linkedDir = path.join(tempRoot, "media-link");
+    fs.symlinkSync(realDir, linkedDir);
+    const missingViaCanonicalRoot = path.join(realDir, "missing.jpg");
+
+    expect(
+      redactUngroundedMediaRefs(`pic ${missingViaCanonicalRoot} done`, { mediaDir: linkedDir }),
+    ).toBe(`pic ${UNGROUNDED_MEDIA_PLACEHOLDER} done`);
   });
 
   it("preserves an in-dir token that stays contained after normalization", () => {
@@ -219,71 +228,67 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
   });
 
   it("grounds assistant text on replay but never rewrites user text", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "transcript-grounding-"));
-    try {
-      process.env.OPENCLAW_STATE_DIR = tempDir;
-      const mediaDir = path.join(tempDir, "media");
-      const realFile = path.join(mediaDir, "inbound", "real.jpg");
-      fs.mkdirSync(path.dirname(realFile), { recursive: true });
-      fs.writeFileSync(realFile, "jpeg-bytes");
-      const fakeFile = path.join(mediaDir, "whats-app-image-909898742550877.jpg");
+    const tempDir = tempDirs.make("transcript-grounding-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaDir = path.join(tempDir, "media");
+    const realFile = path.join(mediaDir, "inbound", "real.jpg");
+    fs.mkdirSync(path.dirname(realFile), { recursive: true });
+    fs.writeFileSync(realFile, "jpeg-bytes");
+    const fakeFile = path.join(mediaDir, "whats-app-image-909898742550877.jpg");
 
-      const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
-      fs.mkdirSync(sessionsDir, { recursive: true });
-      const storePath = path.join(sessionsDir, "sessions.json");
-      // Canonical agent-scoped store key: the replay reader resolves lookups
-      // through scopeLegacySessionKeyToAgent, so a bare legacy key would miss.
-      const sessionKey = "agent:main:grounding";
-      const sessionId = "grounding-session";
-      await replaceSessionEntry(
-        { sessionKey, storePath },
-        { sessionId, chatType: "direct", updatedAt: 1 },
-      );
-      // Persist through the canonical SQLite turn writer so this proves the
-      // production replay path grounds assistant text, not just the legacy
-      // JSONL reader.
-      await persistSessionTranscriptTurn(
-        { agentId: "main", sessionId, sessionKey, storePath },
-        {
-          updateMode: "none",
-          messages: [
-            {
-              message: {
-                role: "user",
-                timestamp: 1,
-                content: [{ type: "text", text: `user mentions ${fakeFile} verbatim` }],
-              },
+    const sessionsDir = path.join(tempDir, "agents", "main", "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    const storePath = path.join(sessionsDir, "sessions.json");
+    // Canonical agent-scoped store key: the replay reader resolves lookups
+    // through scopeLegacySessionKeyToAgent, so a bare legacy key would miss.
+    const sessionKey = "agent:main:grounding";
+    const sessionId = "grounding-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    // Persist through the canonical SQLite turn writer so this proves the
+    // production replay path grounds assistant text, not just the legacy
+    // JSONL reader.
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          {
+            message: {
+              role: "user",
+              timestamp: 1,
+              content: [{ type: "text", text: `user mentions ${fakeFile} verbatim` }],
             },
-            {
-              message: {
-                role: "assistant",
-                timestamp: 2,
-                content: [
-                  {
-                    type: "text",
-                    text: `IMAGE:${fakeFile} That's a serious setup. Original at ${realFile}.`,
-                  },
-                ],
-              },
+          },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 2,
+              content: [
+                {
+                  type: "text",
+                  text: `IMAGE:${fakeFile} That's a serious setup. Original at ${realFile}.`,
+                },
+              ],
             },
-          ],
-        },
-      );
+          },
+        ],
+      },
+    );
 
-      const entries = await readRecentUserAssistantTextForSession({
-        agentId: "main",
-        sessionKey,
-        storePath,
-        limit: 10,
-      });
-      const user = entries.find((entry) => entry.role === "user");
-      const assistant = entries.find((entry) => entry.role === "assistant");
-      expect(user?.text).toBe(`user mentions ${fakeFile} verbatim`);
-      expect(assistant?.text).toBe(
-        `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} That's a serious setup. Original at ${realFile}.`,
-      );
-    } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
+    const entries = await readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey,
+      storePath,
+      limit: 10,
+    });
+    const user = entries.find((entry) => entry.role === "user");
+    const assistant = entries.find((entry) => entry.role === "assistant");
+    expect(user?.text).toBe(`user mentions ${fakeFile} verbatim`);
+    expect(assistant?.text).toBe(
+      `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} That's a serious setup. Original at ${realFile}.`,
+    );
   });
 });
