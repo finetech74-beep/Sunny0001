@@ -1,5 +1,5 @@
 {
-  "startupJsGzipBytes": 324626,
-  "reason": "task-suggestion card feature (PR #121259) on top of accumulated main drift; CI-measured QA-profile bytes",
-  "updatedAt": "2026-08-09"
+  "startupJsGzipBytes": 326657,
+  "reason": "chat header project lead-in (#121734); CI-measured merge-ref bytes",
+  "updatedAt": "2026-08-11"
 }
