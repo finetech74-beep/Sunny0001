@@ -1,6 +1,7 @@
 // Performs lightweight safe-regex checks for user-supplied patterns.
 import { expectDefined } from "@openclaw/normalization-core";
 import { pruneMapToMaxSize } from "../infra/map-size.js";
+import { alternativesMayOverlap, escapeRegExpLiteral } from "./safe-regex-alternation.js";
 type QuantifierRead = {
   consumed: number;
   minRepeat: number;
@@ -12,23 +13,36 @@ type TokenState = {
   hasAmbiguousAlternation: boolean;
   minLength: number;
   maxLength: number;
+  /** Source slice for simple tokens; used for sequential unbounded overlap. */
+  signature: string | null;
 };
 
 type ParseFrame = {
   lastToken: TokenState | null;
   containsRepetition: boolean;
+  containsAmbiguousAlternation: boolean;
   hasAlternation: boolean;
+  hasOverlappingAlternative: boolean;
+  alternativeSources: string[];
+  branchStart: number;
   branchMinLength: number;
   branchMaxLength: number;
   altMinLength: number | null;
   altMaxLength: number | null;
+  /**
+   * Signature of an unbounded-quantified simple token waiting for an adjacent
+   * sequential partner (a*a*). Cleared once non-adjacent material appears.
+   */
+  priorUnboundedSignature: string | null;
+  /** True after exactly one token was emitted following priorUnboundedSignature. */
+  sawTokenAfterPriorUnbounded: boolean;
 };
 
 type PatternToken =
-  | { kind: "simple-token" }
-  | { kind: "group-open" }
-  | { kind: "group-close" }
-  | { kind: "alternation" }
+  | { kind: "simple-token"; start: number; end: number }
+  | { kind: "group-open"; contentStart: number }
+  | { kind: "group-close"; start: number }
+  | { kind: "alternation"; start: number; end: number }
   | { kind: "quantifier"; quantifier: QuantifierRead };
 
 const SAFE_REGEX_CACHE_MAX = 256;
@@ -51,15 +65,21 @@ export type SafeRegexCompileResult =
 
 const safeRegexCache = new Map<string, SafeRegexCompileResult>();
 
-function createParseFrame(): ParseFrame {
+function createParseFrame(branchStart = 0): ParseFrame {
   return {
     lastToken: null,
     containsRepetition: false,
+    containsAmbiguousAlternation: false,
     hasAlternation: false,
+    hasOverlappingAlternative: false,
+    alternativeSources: [],
+    branchStart,
     branchMinLength: 0,
     branchMaxLength: 0,
     altMinLength: null,
     altMaxLength: null,
+    priorUnboundedSignature: null,
+    sawTokenAfterPriorUnbounded: false,
   };
 }
 
@@ -77,7 +97,21 @@ function multiplyLength(length: number, factor: number): number {
   return length * factor;
 }
 
-function recordAlternative(frame: ParseFrame): void {
+function recordAlternative(
+  frame: ParseFrame,
+  source: string,
+  branchEnd: number,
+  ignoreCase: boolean,
+): void {
+  const branchSource = source.slice(frame.branchStart, branchEnd);
+  if (
+    frame.alternativeSources.some((alternative) =>
+      alternativesMayOverlap(alternative, branchSource, ignoreCase),
+    )
+  ) {
+    frame.hasOverlappingAlternative = true;
+  }
+  frame.alternativeSources.push(branchSource);
   if (frame.altMinLength === null || frame.altMaxLength === null) {
     frame.altMinLength = frame.branchMinLength;
     frame.altMaxLength = frame.branchMaxLength;
@@ -85,6 +119,24 @@ function recordAlternative(frame: ParseFrame): void {
   }
   frame.altMinLength = Math.min(frame.altMinLength, frame.branchMinLength);
   frame.altMaxLength = Math.max(frame.altMaxLength, frame.branchMaxLength);
+}
+
+function readGroupContentStart(source: string, index: number): number {
+  if (source[index + 1] !== "?") {
+    return index + 1;
+  }
+  const marker = source[index + 2];
+  if (marker === ":" || marker === "=" || marker === "!") {
+    return index + 3;
+  }
+  if (marker !== "<") {
+    return index + 1;
+  }
+  if (source[index + 3] === "=" || source[index + 3] === "!") {
+    return index + 4;
+  }
+  const nameEnd = source.indexOf(">", index + 3);
+  return nameEnd === -1 ? index + 1 : nameEnd + 1;
 }
 
 function readQuantifier(source: string, index: number): QuantifierRead | null {
@@ -155,29 +207,48 @@ function tokenizePattern(source: string): PatternToken[] {
     }
 
     if (ch === "\\") {
+      const start = i;
       i += 1;
-      tokens.push({ kind: "simple-token" });
+      tokens.push({ kind: "simple-token", start, end: i + 1 });
       continue;
     }
 
     if (ch === "[") {
+      const start = i;
       inCharClass = true;
-      tokens.push({ kind: "simple-token" });
+      // Consume class body so end index is correct; still emit one simple token.
+      i += 1;
+      while (i < source.length && inCharClass) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === "]") {
+          inCharClass = false;
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: "simple-token", start, end: i });
+      i -= 1;
       continue;
     }
 
     if (ch === "(") {
-      tokens.push({ kind: "group-open" });
+      const contentStart = readGroupContentStart(source, i);
+      tokens.push({ kind: "group-open", contentStart });
+      i = contentStart - 1;
       continue;
     }
 
     if (ch === ")") {
-      tokens.push({ kind: "group-close" });
+      tokens.push({ kind: "group-close", start: i });
       continue;
     }
 
     if (ch === "|") {
-      tokens.push({ kind: "alternation" });
+      tokens.push({ kind: "alternation", start: i, end: i + 1 });
       continue;
     }
 
@@ -188,42 +259,95 @@ function tokenizePattern(source: string): PatternToken[] {
       continue;
     }
 
-    tokens.push({ kind: "simple-token" });
+    tokens.push({ kind: "simple-token", start: i, end: i + 1 });
   }
 
   return tokens;
 }
 
-function analyzeTokensForNestedRepetition(tokens: PatternToken[]): boolean {
+function sequentialUnboundedSignaturesOverlap(
+  left: string,
+  right: string,
+  ignoreCase: boolean,
+): boolean {
+  // Sequential a*a* is about twin adjacent atoms. Equal source slices always
+  // overlap. Distinct escapes/classes (e.g. \s vs \\) are not pure twins; other
+  // paths cover nested groups and ambiguous alternation.
+  if (left === right) {
+    return true;
+  }
+  if (left === "." || right === ".") {
+    return true;
+  }
+  // Single-char literals only (not escapes/classes): fold under `i` when set.
+  if (
+    left.length === 1 &&
+    right.length === 1 &&
+    left !== "\\" &&
+    right !== "\\" &&
+    !left.startsWith("[") &&
+    !right.startsWith("[")
+  ) {
+    if (ignoreCase) {
+      try {
+        return new RegExp(`^${escapeRegExpLiteral(left)}$`, "iu").test(right);
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+function analyzeTokensForNestedRepetition(
+  source: string,
+  tokens: PatternToken[],
+  ignoreCase: boolean,
+): boolean {
   const frames: ParseFrame[] = [createParseFrame()];
 
   const emitToken = (token: TokenState) => {
     const frame = expectDefined(frames[frames.length - 1], "frames entry at frames.length 1");
+    // Sequential a*a* only applies to adjacent simple tokens. A second emit after
+    // an unbounded quantifier means intervening material (e.g. \. between classes).
+    if (frame.priorUnboundedSignature !== null) {
+      if (frame.sawTokenAfterPriorUnbounded) {
+        frame.priorUnboundedSignature = null;
+        frame.sawTokenAfterPriorUnbounded = false;
+      } else {
+        frame.sawTokenAfterPriorUnbounded = true;
+      }
+    }
     frame.lastToken = token;
     if (token.containsRepetition) {
       frame.containsRepetition = true;
+    }
+    if (token.hasAmbiguousAlternation) {
+      frame.containsAmbiguousAlternation = true;
     }
     frame.branchMinLength = addLength(frame.branchMinLength, token.minLength);
     frame.branchMaxLength = addLength(frame.branchMaxLength, token.maxLength);
   };
 
-  const emitSimpleToken = () => {
+  const emitSimpleToken = (signature: string | null) => {
     emitToken({
       containsRepetition: false,
       hasAmbiguousAlternation: false,
       minLength: 1,
       maxLength: 1,
+      signature,
     });
   };
 
   for (const token of tokens) {
     if (token.kind === "simple-token") {
-      emitSimpleToken();
+      emitSimpleToken(source.slice(token.start, token.end));
       continue;
     }
 
     if (token.kind === "group-open") {
-      frames.push(createParseFrame());
+      frames.push(createParseFrame(token.contentStart));
       continue;
     }
 
@@ -231,7 +355,7 @@ function analyzeTokensForNestedRepetition(tokens: PatternToken[]): boolean {
       if (frames.length > 1) {
         const frame = frames.pop() as ParseFrame;
         if (frame.hasAlternation) {
-          recordAlternative(frame);
+          recordAlternative(frame, source, token.start, ignoreCase);
         }
         const groupMinLength = frame.hasAlternation
           ? (frame.altMinLength ?? 0)
@@ -241,13 +365,15 @@ function analyzeTokensForNestedRepetition(tokens: PatternToken[]): boolean {
           : frame.branchMaxLength;
         emitToken({
           containsRepetition: frame.containsRepetition,
+          // Only mark ambiguous when alternatives may actually overlap.
+          // Disjoint unequal lengths such as (a|bc)+ are safe and must remain
+          // accepted (compatibility with main; Claw P1 on schema ReDoS guards).
           hasAmbiguousAlternation:
-            frame.hasAlternation &&
-            frame.altMinLength !== null &&
-            frame.altMaxLength !== null &&
-            frame.altMinLength !== frame.altMaxLength,
+            frame.containsAmbiguousAlternation ||
+            (frame.hasAlternation && frame.hasOverlappingAlternative),
           minLength: groupMinLength,
           maxLength: groupMaxLength,
+          signature: null,
         });
       }
       continue;
@@ -256,10 +382,13 @@ function analyzeTokensForNestedRepetition(tokens: PatternToken[]): boolean {
     if (token.kind === "alternation") {
       const frame = expectDefined(frames[frames.length - 1], "frames entry at frames.length 1");
       frame.hasAlternation = true;
-      recordAlternative(frame);
+      recordAlternative(frame, source, token.start, ignoreCase);
+      frame.branchStart = token.end;
       frame.branchMinLength = 0;
       frame.branchMaxLength = 0;
       frame.lastToken = null;
+      frame.priorUnboundedSignature = null;
+      frame.sawTokenAfterPriorUnbounded = false;
       continue;
     }
 
@@ -274,6 +403,22 @@ function analyzeTokensForNestedRepetition(tokens: PatternToken[]): boolean {
     if (previousToken.hasAmbiguousAlternation && token.quantifier.maxRepeat === null) {
       return true;
     }
+    // Sequential unbounded overlap (a*a*$): only when the second unbounded simple
+    // token is adjacent (one emit after the prior unbounded quantifier). Patterns
+    // like [A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,} keep the separator between classes.
+    if (
+      token.quantifier.maxRepeat === null &&
+      previousToken.signature !== null &&
+      frame.priorUnboundedSignature !== null &&
+      frame.sawTokenAfterPriorUnbounded &&
+      sequentialUnboundedSignaturesOverlap(
+        frame.priorUnboundedSignature,
+        previousToken.signature,
+        ignoreCase,
+      )
+    ) {
+      return true;
+    }
 
     const previousMinLength = previousToken.minLength;
     const previousMaxLength = previousToken.maxLength;
@@ -284,6 +429,14 @@ function analyzeTokensForNestedRepetition(tokens: PatternToken[]): boolean {
         : multiplyLength(previousToken.maxLength, token.quantifier.maxRepeat);
     previousToken.containsRepetition = true;
     frame.containsRepetition = true;
+    if (token.quantifier.maxRepeat === null && previousToken.signature !== null) {
+      frame.priorUnboundedSignature = previousToken.signature;
+      frame.sawTokenAfterPriorUnbounded = false;
+    } else if (frame.sawTokenAfterPriorUnbounded) {
+      // Bounded quantifier on the adjacent token ends the sequential chain.
+      frame.priorUnboundedSignature = null;
+      frame.sawTokenAfterPriorUnbounded = false;
+    }
     frame.branchMinLength = frame.branchMinLength - previousMinLength + previousToken.minLength;
 
     const branchMaxBase =
@@ -319,13 +472,15 @@ export function testRegexWithBoundedInput(
   return testRegexFromStart(regex, input.slice(-maxWindow));
 }
 
-function hasNestedRepetition(source: string): boolean {
+function hasUnsafeRepetition(source: string, flags: string): boolean {
   // Conservative parser: tokenize first, then check if repeated tokens/groups are repeated again.
   // Non-goal: complete regex AST support; keep strict enough for config safety checks.
-  return analyzeTokensForNestedRepetition(tokenizePattern(source));
+  return analyzeTokensForNestedRepetition(source, tokenizePattern(source), flags.includes("i"));
 }
 
 export function compileSafeRegexDetailed(source: string, flags = ""): SafeRegexCompileResult {
+  // Shared contract: trim nonblank source for every caller (plugins/config/cron/SDK).
+  // Exec approvals that need raw source handle that on the exec path only.
   const trimmed = source.trim();
   if (!trimmed) {
     return { regex: null, source: trimmed, flags, reason: "empty" };
@@ -343,7 +498,7 @@ export function compileSafeRegexDetailed(source: string, flags = ""): SafeRegexC
   }
 
   let result: SafeRegexCompileResult;
-  if (hasNestedRepetition(trimmed)) {
+  if (hasUnsafeRepetition(trimmed, flags)) {
     result = { regex: null, source: trimmed, flags, reason: "unsafe-nested-repetition" };
   } else {
     try {
@@ -360,4 +515,47 @@ export function compileSafeRegexDetailed(source: string, flags = ""): SafeRegexC
 
 export function compileSafeRegex(source: string, flags = ""): RegExp | null {
   return compileSafeRegexDetailed(source, flags).regex;
+}
+
+/**
+ * Internal JSON Schema patternProperties compile path.
+ * Preserves exact source semantics (no trim); not a public SDK contract.
+ */
+export function compileJsonSchemaPatternRegex(source: string, flags = ""): RegExp | null {
+  return compileJsonSchemaPatternRegexDetailed(source, flags).regex;
+}
+
+/** Detailed variant for pre-validation guards (internal JSON Schema path only). */
+export function compileJsonSchemaPatternRegexDetailed(
+  source: string,
+  flags = "",
+): SafeRegexCompileResult {
+  // Exact source: do not trim (whitespace-significant schema patterns).
+  if (!source) {
+    return { regex: null, source, flags, reason: "empty" };
+  }
+  const cacheKey = `exact::${flags}::${source}`;
+  if (safeRegexCache.has(cacheKey)) {
+    return (
+      safeRegexCache.get(cacheKey) ?? {
+        regex: null,
+        source,
+        flags,
+        reason: "invalid-regex",
+      }
+    );
+  }
+  let result: SafeRegexCompileResult;
+  if (hasUnsafeRepetition(source, flags)) {
+    result = { regex: null, source, flags, reason: "unsafe-nested-repetition" };
+  } else {
+    try {
+      result = { regex: new RegExp(source, flags), source, flags, reason: null };
+    } catch {
+      result = { regex: null, source, flags, reason: "invalid-regex" };
+    }
+  }
+  safeRegexCache.set(cacheKey, result);
+  pruneMapToMaxSize(safeRegexCache, SAFE_REGEX_CACHE_MAX);
+  return result;
 }

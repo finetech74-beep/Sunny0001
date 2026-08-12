@@ -1775,6 +1775,143 @@ describe("schema validator", () => {
     });
   });
 
+  it("preserves whitespace-significant patternProperties through plugin validation", () => {
+    expectSuccessfulValidationValue({
+      input: {
+        cacheKey: "schema-validator.test.defaults.pattern-properties-space",
+        schema: {
+          type: "object",
+          patternProperties: {
+            "^x ": {
+              type: "object",
+              properties: {
+                mode: {
+                  type: "string",
+                  default: "space",
+                },
+              },
+              additionalProperties: false,
+            },
+          },
+          additionalProperties: {
+            type: "object",
+            properties: {
+              mode: {
+                type: "string",
+                default: "other",
+              },
+            },
+            additionalProperties: false,
+          },
+        },
+        value: {
+          "x y": {},
+          xy: {},
+        },
+        applyDefaults: true,
+      },
+      expectedValue: {
+        "x y": { mode: "space" },
+        // Trimmed "^x" would have injected "space" here.
+        xy: { mode: "other" },
+      },
+    });
+  });
+
+  it("rejects nested-repetition patternProperties before TypeBox validation", () => {
+    const value = { aaaaaaaaaaaaaaaaaaaaX: {} };
+    const started = Date.now();
+    const result = validateJsonSchemaValue({
+      cacheKey: "schema-validator.test.defaults.pattern-properties-redos",
+      schema: {
+        type: "object",
+        patternProperties: {
+          "(a+)+$": {
+            type: "object",
+            properties: {
+              mode: { type: "string", default: "applied" },
+            },
+            additionalProperties: true,
+          },
+        },
+        additionalProperties: true,
+      },
+      value,
+      applyDefaults: true,
+    });
+    const elapsedMs = Date.now() - started;
+    // Must fail closed without hanging on nested-repetition pattern compile.
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      throw new Error("expected validation failure for unsafe patternProperties");
+    }
+    expect(result.errors.some((error) => /unsafe patternProperties/i.test(error.message))).toBe(
+      true,
+    );
+  });
+
+  it("rejects nested-repetition patternProperties nested under schema-valued dependencies", () => {
+    const started = Date.now();
+    const result = validateJsonSchemaValue({
+      cacheKey: "schema-validator.test.defaults.dependencies-pattern-properties-redos",
+      schema: {
+        type: "object",
+        properties: {
+          mode: { type: "string" },
+        },
+        dependencies: {
+          mode: {
+            type: "object",
+            patternProperties: {
+              "(a+)+$": {
+                type: "object",
+                properties: {
+                  nested: { type: "string", default: "x" },
+                },
+                additionalProperties: true,
+              },
+            },
+            additionalProperties: true,
+          },
+        },
+        additionalProperties: true,
+      },
+      value: { mode: "on", aaaaaaaaaaaaaaaaaaaaX: {} },
+      applyDefaults: true,
+    });
+    const elapsedMs = Date.now() - started;
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      throw new Error("expected validation failure for unsafe dependencies.patternProperties");
+    }
+    expect(result.errors.some((error) => /unsafe patternProperties/i.test(error.message))).toBe(
+      true,
+    );
+  });
+
+  it("does not reject annotation literals that contain patternProperties shapes", () => {
+    const result = validateJsonSchemaValue({
+      cacheKey: "schema-validator.test.defaults.annotation-pattern-properties",
+      schema: {
+        type: "object",
+        properties: {
+          meta: {
+            type: "object",
+            // Annotation only: default/examples are not schema subtrees TypeBox compiles.
+            default: { patternProperties: { "(a+)+$": { type: "string" } } },
+            examples: [{ patternProperties: { "(a+)+$": { type: "string" } } }],
+          },
+        },
+        additionalProperties: false,
+      },
+      value: {},
+      applyDefaults: true,
+    });
+    expect(result.ok).toBe(true);
+  });
+
   it("does not clone values when default application has no defaults to inject", () => {
     const value = { mode: "manual" };
     const result = validateJsonSchemaValue({
