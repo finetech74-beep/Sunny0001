@@ -65,6 +65,17 @@ describe("safe regex", () => {
     expect(compileSafeRegexDetailed("a*b*$").reason).toBeNull();
   });
 
+  it("rejects adjacent sequential class quantifiers without a separator", () => {
+    expect(compileSafeRegexDetailed("[ \\t]*[ \\t]*").reason).toBe("unsafe-nested-repetition");
+  });
+
+  it("accepts sequential class quantifiers when a fixed separator sits between them", () => {
+    // Logging defaults use this JWT/token shape; non-adjacent {n,} must stay accepted.
+    expect(
+      compileSafeRegexDetailed(String.raw`[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`).reason,
+    ).toBeNull();
+  });
+
   it("preserves opposite-end anchored alternatives under group repeat", () => {
     // Current main accepts this; erasing ^/$ incorrectly treated both alts as foo.
     expect(compileSafeRegexDetailed("(^foo|foo$)+").reason).toBeNull();
