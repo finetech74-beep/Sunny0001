@@ -37,6 +37,7 @@ import { isTimeoutError } from "../failover-error.js";
 import { stripRuntimeContextCustomMessages } from "../internal-runtime-context.js";
 import type { AgentMessage } from "../runtime/index.js";
 import { repairToolUseResultPairing } from "../session-transcript-repair.js";
+import type { SessionBeforeCompactResult } from "../sessions/extensions/types.js";
 import type { ExtensionAPI, ExtensionContext, FileOperations } from "../sessions/index.js";
 import { extractToolCallsFromAssistant, extractToolResultId } from "../tool-call-id.js";
 import {
@@ -848,25 +849,15 @@ async function readWorkspaceContextForSummary(
   }
 }
 
-type CompactionFinalizeResult = {
-  compaction?: {
-    summary: string;
-    firstKeptEntryId?: string;
-    tokensBefore?: number;
-    details?: { readFiles: string[]; modifiedFiles: string[] };
-  };
-  cancel?: boolean;
-};
-
 // Shared by configured-provider and built-in LLM finalize paths so a
 // nonempty provider summary cannot skip strict identifier recovery.
 function applyStrictIdentifierPostCap(params: {
   qualityGuardEnabled: boolean;
   identifierPolicy: string;
   transcriptIdentifiers: string[];
-  finalized: CompactionFinalizeResult;
+  finalized: SessionBeforeCompactResult;
   sessionManager: unknown;
-}): CompactionFinalizeResult {
+}): SessionBeforeCompactResult {
   const {
     qualityGuardEnabled,
     identifierPolicy,
