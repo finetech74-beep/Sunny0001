@@ -12,6 +12,8 @@ type TokenState = {
   hasAmbiguousAlternation: boolean;
   minLength: number;
   maxLength: number;
+  /** Source slice for simple tokens; used for sequential unbounded overlap. */
+  signature: string | null;
 };
 
 type ParseFrame = {
@@ -26,10 +28,12 @@ type ParseFrame = {
   branchMaxLength: number;
   altMinLength: number | null;
   altMaxLength: number | null;
+  /** Signature of last unbounded-quantified simple token in this branch. */
+  priorUnboundedSignature: string | null;
 };
 
 type PatternToken =
-  | { kind: "simple-token" }
+  | { kind: "simple-token"; start: number; end: number }
   | { kind: "group-open"; contentStart: number }
   | { kind: "group-close"; start: number }
   | { kind: "alternation"; start: number; end: number }
@@ -68,6 +72,7 @@ function createParseFrame(branchStart = 0): ParseFrame {
     branchMaxLength: 0,
     altMinLength: null,
     altMaxLength: null,
+    priorUnboundedSignature: null,
   };
 }
 
@@ -127,14 +132,31 @@ function readScalarEscape(
   return null;
 }
 
-function readAlternativeLiteral(
-  source: string,
-): { kind: "broad" } | { kind: "literal"; value: string } {
+type AlternativeLiteral =
+  | { kind: "broad" }
+  | { kind: "literal"; value: string; startAnchor: boolean; endAnchor: boolean };
+
+function readAlternativeLiteral(source: string): AlternativeLiteral {
   let value = "";
+  let startAnchor = false;
+  let endAnchor = false;
   for (let index = 0; index < source.length; index += 1) {
     const ch = source[index];
-    if (ch === "^" || ch === "$") {
-      continue;
+    if (ch === "^") {
+      // Leading start anchor only when nothing else has been emitted yet.
+      if (value.length === 0 && !endAnchor) {
+        startAnchor = true;
+        continue;
+      }
+      return { kind: "broad" };
+    }
+    if (ch === "$") {
+      // Trailing end anchor only at end of alternative body.
+      if (index === source.length - 1) {
+        endAnchor = true;
+        continue;
+      }
+      return { kind: "broad" };
     }
     if (ch === "\\") {
       const scalar = readScalarEscape(source, index);
@@ -170,7 +192,9 @@ function readAlternativeLiteral(
     }
     value += ch;
   }
-  return value.length === 0 ? { kind: "broad" } : { kind: "literal", value };
+  return value.length === 0
+    ? { kind: "broad" }
+    : { kind: "literal", value, startAnchor, endAnchor };
 }
 
 function isSingleTokenAlternative(source: string): boolean {
@@ -236,6 +260,14 @@ function alternativesMayOverlap(left: string, right: string, ignoreCase: boolean
   const leftLit = readAlternativeLiteral(left);
   const rightLit = readAlternativeLiteral(right);
   if (leftLit.kind === "literal" && rightLit.kind === "literal") {
+    // Opposite-end anchors are structurally exclusive under group repeat:
+    // (^foo|foo$)+ is valid and accepted on main.
+    if (
+      (leftLit.startAnchor && !leftLit.endAnchor && rightLit.endAnchor && !rightLit.startAnchor) ||
+      (rightLit.startAnchor && !rightLit.endAnchor && leftLit.endAnchor && !leftLit.startAnchor)
+    ) {
+      return false;
+    }
     const a = leftLit.value;
     const b = rightLit.value;
     if (!ignoreCase) {
@@ -456,14 +488,31 @@ function tokenizePattern(source: string): PatternToken[] {
     }
 
     if (ch === "\\") {
+      const start = i;
       i += 1;
-      tokens.push({ kind: "simple-token" });
+      tokens.push({ kind: "simple-token", start, end: i + 1 });
       continue;
     }
 
     if (ch === "[") {
+      const start = i;
       inCharClass = true;
-      tokens.push({ kind: "simple-token" });
+      // Consume class body so end index is correct; still emit one simple token.
+      i += 1;
+      while (i < source.length && inCharClass) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === "]") {
+          inCharClass = false;
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      tokens.push({ kind: "simple-token", start, end: i });
+      i -= 1;
       continue;
     }
 
@@ -491,10 +540,43 @@ function tokenizePattern(source: string): PatternToken[] {
       continue;
     }
 
-    tokens.push({ kind: "simple-token" });
+    tokens.push({ kind: "simple-token", start: i, end: i + 1 });
   }
 
   return tokens;
+}
+
+function sequentialUnboundedSignaturesOverlap(
+  left: string,
+  right: string,
+  ignoreCase: boolean,
+): boolean {
+  // Simple tokens only: exact source slices (char, escape, or class).
+  // Equal signatures always overlap. Different single-char literals do not.
+  if (left === right) {
+    return true;
+  }
+  if (ignoreCase) {
+    try {
+      return new RegExp(`^${escapeRegExpLiteral(left)}$`, "iu").test(right);
+    } catch {
+      return true;
+    }
+  }
+  // Classes / dots / multi-char: fail closed (may overlap).
+  if (
+    left.length !== 1 ||
+    right.length !== 1 ||
+    left === "." ||
+    right === "." ||
+    left.startsWith("[") ||
+    right.startsWith("[") ||
+    left.startsWith("\\") ||
+    right.startsWith("\\")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function analyzeTokensForNestedRepetition(
@@ -517,18 +599,19 @@ function analyzeTokensForNestedRepetition(
     frame.branchMaxLength = addLength(frame.branchMaxLength, token.maxLength);
   };
 
-  const emitSimpleToken = () => {
+  const emitSimpleToken = (signature: string | null) => {
     emitToken({
       containsRepetition: false,
       hasAmbiguousAlternation: false,
       minLength: 1,
       maxLength: 1,
+      signature,
     });
   };
 
   for (const token of tokens) {
     if (token.kind === "simple-token") {
-      emitSimpleToken();
+      emitSimpleToken(source.slice(token.start, token.end));
       continue;
     }
 
@@ -559,6 +642,7 @@ function analyzeTokensForNestedRepetition(
             (frame.hasAlternation && frame.hasOverlappingAlternative),
           minLength: groupMinLength,
           maxLength: groupMaxLength,
+          signature: null,
         });
       }
       continue;
@@ -572,6 +656,7 @@ function analyzeTokensForNestedRepetition(
       frame.branchMinLength = 0;
       frame.branchMaxLength = 0;
       frame.lastToken = null;
+      frame.priorUnboundedSignature = null;
       continue;
     }
 
@@ -586,6 +671,21 @@ function analyzeTokensForNestedRepetition(
     if (previousToken.hasAmbiguousAlternation && token.quantifier.maxRepeat === null) {
       return true;
     }
+    // Sequential unbounded overlap (a*a*$): a later plain token replaces lastToken,
+    // so nested-only checks miss it. Reject when a prior unbounded simple token can
+    // match the same signature as this unbounded quantifier target.
+    if (
+      token.quantifier.maxRepeat === null &&
+      previousToken.signature !== null &&
+      frame.priorUnboundedSignature !== null &&
+      sequentialUnboundedSignaturesOverlap(
+        frame.priorUnboundedSignature,
+        previousToken.signature,
+        ignoreCase,
+      )
+    ) {
+      return true;
+    }
 
     const previousMinLength = previousToken.minLength;
     const previousMaxLength = previousToken.maxLength;
@@ -596,6 +696,9 @@ function analyzeTokensForNestedRepetition(
         : multiplyLength(previousToken.maxLength, token.quantifier.maxRepeat);
     previousToken.containsRepetition = true;
     frame.containsRepetition = true;
+    if (token.quantifier.maxRepeat === null && previousToken.signature !== null) {
+      frame.priorUnboundedSignature = previousToken.signature;
+    }
     frame.branchMinLength = frame.branchMinLength - previousMinLength + previousToken.minLength;
 
     const branchMaxBase =

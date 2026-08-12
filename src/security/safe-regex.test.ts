@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   compileSafeRegex,
   compileSafeRegexDetailed,
+  compileJsonSchemaPatternRegexDetailed,
   testRegexWithBoundedInput,
 } from "./safe-regex.js";
 
@@ -52,6 +53,22 @@ describe("safe regex", () => {
     // accept ^(I|i)+$ as disjoint.
     expect(compileSafeRegex("^(I|i)+$", "i")).toBeNull();
     expect(compileSafeRegexDetailed("^(I|i)+$", "i").reason).toBe("unsafe-nested-repetition");
+  });
+
+  it("rejects sequential unbounded overlapping repetitions (a*a*$)", () => {
+    expect(compileSafeRegexDetailed("a*a*$").reason).toBe("unsafe-nested-repetition");
+    expect(compileSafeRegexDetailed("a+a+").reason).toBe("unsafe-nested-repetition");
+    expect(compileJsonSchemaPatternRegexDetailed("a*a*$").reason).toBe("unsafe-nested-repetition");
+  });
+
+  it("still accepts sequential unbounded on different single-char literals (a*b*)", () => {
+    expect(compileSafeRegexDetailed("a*b*$").reason).toBeNull();
+  });
+
+  it("preserves opposite-end anchored alternatives under group repeat", () => {
+    // Current main accepts this; erasing ^/$ incorrectly treated both alts as foo.
+    expect(compileSafeRegexDetailed("(^foo|foo$)+").reason).toBeNull();
+    expect(compileSafeRegexDetailed("(^foo|foo$)+")?.regex).not.toBeNull();
   });
 
   it("compiles common safe filter regex", () => {
