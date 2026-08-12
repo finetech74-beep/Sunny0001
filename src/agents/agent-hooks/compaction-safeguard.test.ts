@@ -3220,6 +3220,70 @@ describe("compaction-safeguard recent-turn preservation", () => {
     expect(compaction.summary).toContain("latest ask status");
     expect(compaction.summary).toContain("latest assistant reply");
   });
+
+  it("recovers identifiers omitted by a configured provider summary", async () => {
+    mockSummarizeInStages.mockReset();
+    const providerSummarize = vi
+      .fn()
+      .mockResolvedValue(
+        [
+          "## Decisions",
+          "Keep current flow.",
+          "## Open TODOs",
+          "None.",
+          "## Constraints/Rules",
+          "Follow rules.",
+          "## Pending user asks",
+          "deploy service",
+          "## Exact identifiers",
+          "None.",
+        ].join("\n"),
+      );
+    registerCompactionProvider({
+      id: "lossy-provider",
+      label: "Lossy Provider",
+      summarize: providerSummarize,
+    });
+
+    const sessionManager = stubSessionManager();
+    setCompactionSafeguardRuntime(sessionManager, {
+      provider: "lossy-provider",
+      recentTurnsPreserve: 0,
+      qualityGuardEnabled: true,
+      identifierPolicy: "strict",
+    });
+
+    const { result, getApiKeyAndHeadersMock } = await runCompactionScenario({
+      sessionManager,
+      event: {
+        preparation: {
+          messagesToSummarize: [
+            {
+              role: "user",
+              content: "deploy with hash a1b2c3d4e5f6",
+              timestamp: 1,
+            },
+          ],
+          turnPrefixMessages: [],
+          firstKeptEntryId: "entry-1",
+          tokensBefore: 1_500,
+          fileOps: { read: [], edited: [], written: [] },
+          settings: { reserveTokens: 4_000 },
+          previousSummary: undefined,
+          isSplitTurn: false,
+        },
+        customInstructions: "",
+        signal: new AbortController().signal,
+      },
+      apiKey: null,
+    });
+
+    expect(getApiKeyAndHeadersMock).not.toHaveBeenCalled();
+    expect(mockSummarizeInStages).not.toHaveBeenCalled();
+    expect(result.cancel).not.toBe(true);
+    expect(result.compaction?.summary?.toLowerCase()).toContain("a1b2c3d4e5f6");
+    expect(result.compaction?.summary).toContain("## Exact identifiers (recovered)");
+  });
 });
 
 describe("compaction-safeguard extension model fallback", () => {

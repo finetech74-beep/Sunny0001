@@ -848,6 +848,69 @@ async function readWorkspaceContextForSummary(
   }
 }
 
+type CompactionFinalizeResult = {
+  compaction?: {
+    summary: string;
+    firstKeptEntryId?: string;
+    tokensBefore?: number;
+    details?: { readFiles: string[]; modifiedFiles: string[] };
+  };
+  cancel?: boolean;
+};
+
+// Shared by configured-provider and built-in LLM finalize paths so a
+// nonempty provider summary cannot skip strict identifier recovery.
+function applyStrictIdentifierPostCap(params: {
+  qualityGuardEnabled: boolean;
+  identifierPolicy: string;
+  transcriptIdentifiers: string[];
+  finalized: CompactionFinalizeResult;
+  sessionManager: unknown;
+}): CompactionFinalizeResult {
+  const {
+    qualityGuardEnabled,
+    identifierPolicy,
+    transcriptIdentifiers,
+    finalized,
+    sessionManager,
+  } = params;
+  if (
+    !qualityGuardEnabled ||
+    identifierPolicy !== "strict" ||
+    transcriptIdentifiers.length === 0 ||
+    !("compaction" in finalized) ||
+    !finalized.compaction
+  ) {
+    return finalized;
+  }
+  const summary = finalized.compaction.summary;
+  const postCapLost = computeLostIdentifiers(transcriptIdentifiers, summary);
+  if (postCapLost.length === 0) {
+    return finalized;
+  }
+  const recoveryBlock = postCapLost.map((id) => `- ${id}`).join("\n");
+  const recovered = `${summary}\n\n## Exact identifiers (recovered)\n${recoveryBlock}`;
+  if (recovered.length <= MAX_COMPACTION_SUMMARY_CHARS) {
+    log.warn(
+      `Compaction safeguard: final capping removed ${postCapLost.length} identifier(s); re-appending.`,
+    );
+    return {
+      compaction: {
+        ...finalized.compaction,
+        summary: recovered,
+      },
+    };
+  }
+  log.warn(
+    `Compaction safeguard: final capping removed ${postCapLost.length} identifier(s); recovery would exceed cap, cancelling compaction.`,
+  );
+  setCompactionSafeguardCancelReason(
+    sessionManager,
+    `Strict compaction cancelled: ${postCapLost.length} required identifier(s) lost after capping and recovery block exceeds size limit.`,
+  );
+  return { cancel: true };
+}
+
 /** Registers compaction hooks that summarize, preserve recent turns, and audit output quality. */
 export default function compactionSafeguardExtension(api: ExtensionAPI): void {
   api.on("session_before_compact", async (event, ctx) => {
@@ -955,6 +1018,12 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
       },
     });
 
+    const transcriptIdentifiers = extractIdentifiersFromMessages([
+      ...baseMessagesToSummarize,
+      ...turnPrefixMessages,
+    ]);
+    const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
+
     if (providerId) {
       const compactionProvider: CompactionProvider | undefined = getCompactionProvider(providerId);
       if (compactionProvider) {
@@ -972,11 +1041,18 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
               messages: baseMessagesToSummarize,
               recentTurnsPreserve,
             });
-            return await finalizeSummary(providerResult, {
+            const finalized = await finalizeSummary(providerResult, {
               splitTurnSection: preparation.isSplitTurn
                 ? formatSplitTurnContextSection(turnPrefixMessages)
                 : "",
               preservedTurnsSection: formatPreservedTurnsSection(preservedMessages),
+            });
+            return applyStrictIdentifierPostCap({
+              qualityGuardEnabled,
+              identifierPolicy,
+              transcriptIdentifiers,
+              finalized,
+              sessionManager: ctx.sessionManager,
             });
           }
           log.warn(
@@ -1040,7 +1116,6 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
         thinkingLevel,
         streamFn,
       };
-      const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
       const qualityGuardMaxRetries = resolveQualityGuardMaxRetries(runtime?.qualityGuardMaxRetries);
 
       const maxHistoryShare = runtime?.maxHistoryShare ?? 0.5;
@@ -1126,10 +1201,6 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
         .filter(Boolean)
         .join("\n");
       const identifiers = extractOpaqueIdentifiers(identifierSeedText);
-      const transcriptIdentifiers = extractIdentifiersFromMessages([
-        ...baseMessagesToSummarize,
-        ...turnPrefixMessages,
-      ]);
 
       // Use adaptive chunk ratio based on message sizes, reserving headroom for
       // the summarization prompt, system prompt, previous summary, and reasoning budget
@@ -1256,47 +1327,13 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
         preservedTurnsSection: preservedTurnsSectionLocal,
       });
 
-      // Validate identifiers survived final capping. The quality guard loop
-      // checks the uncapped summary; capping can remove identifiers at the
-      // truncation boundary. Honor qualityGuard.enabled so users who opt out
-      // of audit retries do not still hit strict post-cap mutation/cancel.
-      // In strict mode, re-append lost identifiers only when the recovered
-      // summary stays within the cap budget.
-      if (
-        qualityGuardEnabled &&
-        identifierPolicy === "strict" &&
-        transcriptIdentifiers.length > 0 &&
-        "compaction" in finalized &&
-        finalized.compaction
-      ) {
-        let summary = finalized.compaction.summary;
-        const postCapLost = computeLostIdentifiers(transcriptIdentifiers, summary);
-        if (postCapLost.length > 0) {
-          const recoveryBlock = postCapLost.map((id) => `- ${id}`).join("\n");
-          const recovered = `${summary}\n\n## Exact identifiers (recovered)\n${recoveryBlock}`;
-          if (recovered.length <= MAX_COMPACTION_SUMMARY_CHARS) {
-            log.warn(
-              `Compaction safeguard: final capping removed ${postCapLost.length} identifier(s); re-appending.`,
-            );
-            summary = recovered;
-            return {
-              compaction: {
-                ...finalized.compaction,
-                summary,
-              },
-            };
-          }
-          log.warn(
-            `Compaction safeguard: final capping removed ${postCapLost.length} identifier(s); recovery would exceed cap, cancelling compaction.`,
-          );
-          setCompactionSafeguardCancelReason(
-            ctx.sessionManager,
-            `Strict compaction cancelled: ${postCapLost.length} required identifier(s) lost after capping and recovery block exceeds size limit.`,
-          );
-          return { cancel: true };
-        }
-      }
-      return finalized;
+      return applyStrictIdentifierPostCap({
+        qualityGuardEnabled,
+        identifierPolicy,
+        transcriptIdentifiers,
+        finalized,
+        sessionManager: ctx.sessionManager,
+      });
     } catch (error) {
       // Caller cancellation is terminal, not a safeguard failure. Preserve the
       // original abort so the runner can classify it without a false data-loss warning.
