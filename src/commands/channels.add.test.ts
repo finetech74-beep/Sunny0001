@@ -538,25 +538,31 @@ describe("channelsAddCommand", () => {
       env: { BUZZ_PRIVATE_KEY: "" },
       missing: ["BUZZ_PRIVATE_KEY"],
     },
-  ])("rejects $channel --use-env when declared env vars are missing", async (testCase) => {
-    for (const [name, value] of Object.entries(testCase.env)) {
-      vi.stubEnv(name, value);
-    }
-    await registerBundledSetupPlugin(testCase.channel);
-    configMocks.readConfigFileSnapshot.mockResolvedValue({ ...baseConfigSnapshot });
+  ])(
+    "rejects $channel --use-env when declared env vars are missing",
+    async (testCase) => {
+      for (const [name, value] of Object.entries(testCase.env)) {
+        vi.stubEnv(name, value);
+      }
+      await registerBundledSetupPlugin(testCase.channel);
+      configMocks.readConfigFileSnapshot.mockResolvedValue({ ...baseConfigSnapshot });
 
-    await channelsAddCommand(
-      { channel: testCase.channel, useEnv: true, ...testCase.options },
-      runtime,
-      { hasFlags: true },
-    );
+      await channelsAddCommand(
+        { channel: testCase.channel, useEnv: true, ...testCase.options },
+        runtime,
+        { hasFlags: true },
+      );
 
-    for (const missing of testCase.missing) {
-      expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining(missing));
-    }
-    expect(runtime.exit).toHaveBeenCalledWith(1);
-    expect(configMocks.writeConfigFile).not.toHaveBeenCalled();
-  });
+      for (const missing of testCase.missing) {
+        expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining(missing));
+      }
+      expect(runtime.exit).toHaveBeenCalledWith(1);
+      expect(configMocks.writeConfigFile).not.toHaveBeenCalled();
+    },
+    // Cold importActual of bundled channel setup (telegram) regularly exceeds the
+    // default 120s under CI load; measured ~80-130s for telegram alone.
+    180_000,
+  );
 
   it.each([
     {
