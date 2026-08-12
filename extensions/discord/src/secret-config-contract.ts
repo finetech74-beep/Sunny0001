@@ -49,6 +49,18 @@ export const secretTargetRegistryEntries: SecretTargetRegistryEntry[] = [
     providerIdPathSegmentIndex: 6,
   },
   {
+    id: "channels.discord.accounts.*.voice.tts.personas.*.providers.*.apiKey",
+    targetType: "channels.discord.accounts.*.voice.tts.personas.*.providers.*.apiKey",
+    configFile: "openclaw.json",
+    pathPattern: "channels.discord.accounts.*.voice.tts.personas.*.providers.*.apiKey",
+    secretShape: "secret_input",
+    expectedResolvedValue: "string",
+    includeInPlan: true,
+    includeInConfigure: true,
+    includeInAudit: true,
+    providerIdPathSegmentIndex: 9,
+  },
+  {
     id: "channels.discord.pluralkit.token",
     targetType: "channels.discord.pluralkit.token",
     configFile: "openclaw.json",
@@ -81,6 +93,18 @@ export const secretTargetRegistryEntries: SecretTargetRegistryEntry[] = [
     includeInConfigure: true,
     includeInAudit: true,
     providerIdPathSegmentIndex: 4,
+  },
+  {
+    id: "channels.discord.voice.tts.personas.*.providers.*.apiKey",
+    targetType: "channels.discord.voice.tts.personas.*.providers.*.apiKey",
+    configFile: "openclaw.json",
+    pathPattern: "channels.discord.voice.tts.personas.*.providers.*.apiKey",
+    secretShape: "secret_input",
+    expectedResolvedValue: "string",
+    includeInPlan: true,
+    includeInConfigure: true,
+    includeInAudit: true,
+    providerIdPathSegmentIndex: 7,
   },
 ];
 
