@@ -37,6 +37,7 @@ import { isTimeoutError } from "../failover-error.js";
 import { stripRuntimeContextCustomMessages } from "../internal-runtime-context.js";
 import type { AgentMessage } from "../runtime/index.js";
 import { repairToolUseResultPairing } from "../session-transcript-repair.js";
+import type { SessionBeforeCompactResult } from "../sessions/extensions/types.js";
 import type { ExtensionAPI, ExtensionContext, FileOperations } from "../sessions/index.js";
 import { extractToolCallsFromAssistant, extractToolResultId } from "../tool-call-id.js";
 import {
@@ -49,6 +50,9 @@ import {
   auditSummaryQuality,
   buildCompactionStructureInstructions,
   buildStructuredFallbackSummary,
+  computeLostIdentifiers,
+  extractIdentifiersFromMessages,
+  extractMessageTextForIdentifiers,
   extractOpaqueIdentifiers,
   wrapUntrustedInstructionBlock,
 } from "./compaction-safeguard-quality.js";
@@ -845,6 +849,59 @@ async function readWorkspaceContextForSummary(
   }
 }
 
+// Shared by configured-provider and built-in LLM finalize paths so a
+// nonempty provider summary cannot skip strict identifier recovery.
+function applyStrictIdentifierPostCap(params: {
+  qualityGuardEnabled: boolean;
+  identifierPolicy: string;
+  transcriptIdentifiers: string[];
+  finalized: SessionBeforeCompactResult;
+  sessionManager: unknown;
+}): SessionBeforeCompactResult {
+  const {
+    qualityGuardEnabled,
+    identifierPolicy,
+    transcriptIdentifiers,
+    finalized,
+    sessionManager,
+  } = params;
+  if (
+    !qualityGuardEnabled ||
+    identifierPolicy !== "strict" ||
+    transcriptIdentifiers.length === 0 ||
+    !("compaction" in finalized) ||
+    !finalized.compaction
+  ) {
+    return finalized;
+  }
+  const summary = finalized.compaction.summary;
+  const postCapLost = computeLostIdentifiers(transcriptIdentifiers, summary);
+  if (postCapLost.length === 0) {
+    return finalized;
+  }
+  const recoveryBlock = postCapLost.map((id) => `- ${id}`).join("\n");
+  const recovered = `${summary}\n\n## Exact identifiers (recovered)\n${recoveryBlock}`;
+  if (recovered.length <= MAX_COMPACTION_SUMMARY_CHARS) {
+    log.warn(
+      `Compaction safeguard: final capping removed ${postCapLost.length} identifier(s); re-appending.`,
+    );
+    return {
+      compaction: {
+        ...finalized.compaction,
+        summary: recovered,
+      },
+    };
+  }
+  log.warn(
+    `Compaction safeguard: final capping removed ${postCapLost.length} identifier(s); recovery would exceed cap, cancelling compaction.`,
+  );
+  setCompactionSafeguardCancelReason(
+    sessionManager,
+    `Strict compaction cancelled: ${postCapLost.length} required identifier(s) lost after capping and recovery block exceeds size limit.`,
+  );
+  return { cancel: true };
+}
+
 /** Registers compaction hooks that summarize, preserve recent turns, and audit output quality. */
 export default function compactionSafeguardExtension(api: ExtensionAPI): void {
   api.on("session_before_compact", async (event, ctx) => {
@@ -952,6 +1009,12 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
       },
     });
 
+    const transcriptIdentifiers = extractIdentifiersFromMessages([
+      ...baseMessagesToSummarize,
+      ...turnPrefixMessages,
+    ]);
+    const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
+
     if (providerId) {
       const compactionProvider: CompactionProvider | undefined = getCompactionProvider(providerId);
       if (compactionProvider) {
@@ -969,11 +1032,18 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
               messages: baseMessagesToSummarize,
               recentTurnsPreserve,
             });
-            return await finalizeSummary(providerResult, {
+            const finalized = await finalizeSummary(providerResult, {
               splitTurnSection: preparation.isSplitTurn
                 ? formatSplitTurnContextSection(turnPrefixMessages)
                 : "",
               preservedTurnsSection: formatPreservedTurnsSection(preservedMessages),
+            });
+            return applyStrictIdentifierPostCap({
+              qualityGuardEnabled,
+              identifierPolicy,
+              transcriptIdentifiers,
+              finalized,
+              sessionManager: ctx.sessionManager,
             });
           }
           log.warn(
@@ -1037,7 +1107,6 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
         thinkingLevel,
         streamFn,
       };
-      const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
       const qualityGuardMaxRetries = resolveQualityGuardMaxRetries(runtime?.qualityGuardMaxRetries);
 
       const maxHistoryShare = runtime?.maxHistoryShare ?? 0.5;
@@ -1115,9 +1184,14 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
       const preservedTurnsSectionLocal = formatPreservedTurnsSection(preservedRecentMessages);
       const allMessages = [...messagesToSummarize, ...turnPrefixMessages];
       const latestUserAsk = extractLatestUserAsk(allMessages);
-      const identifiers = extractOpaqueIdentifiers(
-        allMessages.slice(-10).map(extractMessageText).filter(Boolean).join("\n"),
-      );
+      // Collect identifiers from ALL messages before pruning so identifiers
+      // in dropped messages are still validated against the summary.
+      const identifierSeedText = [...baseMessagesToSummarize, ...turnPrefixMessages]
+        .slice(-10)
+        .map((message) => extractMessageText(message))
+        .filter(Boolean)
+        .join("\n");
+      const identifiers = extractOpaqueIdentifiers(identifierSeedText);
 
       // Use adaptive chunk ratio based on message sizes, reserving headroom for
       // the summarization prompt, system prompt, previous summary, and reasoning budget
@@ -1202,7 +1276,18 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
           latestAsk: latestUserAsk,
           identifierPolicy,
         });
-        if (quality.ok || attempt >= totalAttempts - 1) {
+        const lostIdentifiers =
+          identifierPolicy === "strict"
+            ? computeLostIdentifiers(transcriptIdentifiers, summaryWithPreservedTurns)
+            : [];
+        const identifierSurvivalFailed =
+          identifierPolicy === "strict" ? lostIdentifiers.length > 0 : lostIdentifiers.length > 2;
+        if ((quality.ok && !identifierSurvivalFailed) || attempt >= totalAttempts - 1) {
+          if (lostIdentifiers.length > 0) {
+            log.info(
+              `Compaction safeguard: ${lostIdentifiers.length} identifier(s) lost from transcript.`,
+            );
+          }
           break;
         }
         const reasons = quality.reasons.join(", ");
@@ -1210,9 +1295,17 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
           identifierPolicy === "strict"
             ? "Fix all issues and include every required section with exact identifiers preserved."
             : "Fix all issues and include every required section while following the configured identifier policy.";
+        let feedbackText = !quality.ok
+          ? `Previous summary failed quality checks (${reasons}).`
+          : "";
+        if (identifierSurvivalFailed) {
+          const lostList = lostIdentifiers.slice(0, 5).join(", ");
+          const hint = `These identifiers from the original transcript were lost and must be preserved in ## Exact identifiers: ${lostList}`;
+          feedbackText = feedbackText ? `${feedbackText}\n${hint}` : hint;
+        }
         const qualityFeedbackReasons = wrapUntrustedInstructionBlock(
           "Quality check feedback",
-          `Previous summary failed quality checks (${reasons}).`,
+          feedbackText,
         );
         currentInstructions = qualityFeedbackReasons
           ? `${structuredInstructions}\n\n${qualityFeedbackInstruction}\n\n${qualityFeedbackReasons}`
@@ -1220,9 +1313,17 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
       }
 
       // Cap history before suffixes so diagnostics and workspace rules survive.
-      return await finalizeSummary(lastHistorySummary || lastSuccessfulSummary || "", {
+      const finalized = await finalizeSummary(lastHistorySummary || lastSuccessfulSummary || "", {
         splitTurnSection: lastSplitTurnSection,
         preservedTurnsSection: preservedTurnsSectionLocal,
+      });
+
+      return applyStrictIdentifierPostCap({
+        qualityGuardEnabled,
+        identifierPolicy,
+        transcriptIdentifiers,
+        finalized,
+        sessionManager: ctx.sessionManager,
       });
     } catch (error) {
       // Caller cancellation is terminal, not a safeguard failure. Preserve the
@@ -1259,6 +1360,9 @@ const testing = {
   resolveRecentTurnsPreserve,
   resolveQualityGuardMaxRetries,
   extractOpaqueIdentifiers,
+  extractMessageTextForIdentifiers,
+  extractIdentifiersFromMessages,
+  computeLostIdentifiers,
   auditSummaryQuality,
   capCompactionSummary,
   capCompactionSummaryPreservingSuffix,
