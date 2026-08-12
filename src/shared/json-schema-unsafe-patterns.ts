@@ -6,6 +6,7 @@ import { compileJsonSchemaPatternRegexDetailed } from "../security/safe-regex.js
 const schemaMapKeywords = new Set([
   "$defs",
   "definitions",
+  "dependencies", // schema-valued entries only; property-name arrays are skipped below
   "dependentSchemas",
   "patternProperties",
   "properties",
@@ -55,24 +56,11 @@ export function findUnsafePatternProperty(schema: unknown, path = "$"): string |
       continue;
     }
     for (const [entryKey, entry] of Object.entries(value as Record<string, unknown>)) {
-      const nested = findUnsafePatternProperty(entry, `${path}.${key}.${entryKey}`);
-      if (nested) {
-        return nested;
-      }
-    }
-  }
-  if (
-    record.dependencies &&
-    typeof record.dependencies === "object" &&
-    !Array.isArray(record.dependencies)
-  ) {
-    for (const [depKey, depValue] of Object.entries(
-      record.dependencies as Record<string, unknown>,
-    )) {
-      if (Array.isArray(depValue)) {
+      // dependencies may map to property-name arrays; only schema objects nest patterns.
+      if (Array.isArray(entry) || typeof entry !== "object" || entry === null) {
         continue;
       }
-      const nested = findUnsafePatternProperty(depValue, `${path}.dependencies.${depKey}`);
+      const nested = findUnsafePatternProperty(entry, `${path}.${key}.${entryKey}`);
       if (nested) {
         return nested;
       }

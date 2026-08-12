@@ -17,6 +17,25 @@ describe("createMcpJsonSchemaValidator patternProperties preflight", () => {
     ).toThrow(/unsafe patternProperties pattern rejected/);
   });
 
+  it("rejects nested-repetition patternProperties under schema-valued dependencies", () => {
+    const factory = createMcpJsonSchemaValidator();
+    expect(() =>
+      factory.getValidator({
+        $schema: DRAFT,
+        type: "object",
+        properties: { mode: { type: "string" } },
+        dependencies: {
+          mode: {
+            type: "object",
+            patternProperties: {
+              "(a+)+$": { type: "string" },
+            },
+          },
+        },
+      }),
+    ).toThrow(/unsafe patternProperties pattern rejected/);
+  });
+
   it("still compiles safe draft-2020-12 schemas", () => {
     const factory = createMcpJsonSchemaValidator();
     const validate = factory.getValidator<{ name: string }>({

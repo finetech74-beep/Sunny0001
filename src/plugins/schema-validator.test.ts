@@ -1851,6 +1851,46 @@ describe("schema validator", () => {
     );
   });
 
+  it("rejects nested-repetition patternProperties nested under schema-valued dependencies", () => {
+    const started = Date.now();
+    const result = validateJsonSchemaValue({
+      cacheKey: "schema-validator.test.defaults.dependencies-pattern-properties-redos",
+      schema: {
+        type: "object",
+        properties: {
+          mode: { type: "string" },
+        },
+        dependencies: {
+          mode: {
+            type: "object",
+            patternProperties: {
+              "(a+)+$": {
+                type: "object",
+                properties: {
+                  nested: { type: "string", default: "x" },
+                },
+                additionalProperties: true,
+              },
+            },
+            additionalProperties: true,
+          },
+        },
+        additionalProperties: true,
+      },
+      value: { mode: "on", aaaaaaaaaaaaaaaaaaaaX: {} },
+      applyDefaults: true,
+    });
+    const elapsedMs = Date.now() - started;
+    expect(elapsedMs).toBeLessThan(2_000);
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      throw new Error("expected validation failure for unsafe dependencies.patternProperties");
+    }
+    expect(result.errors.some((error) => /unsafe patternProperties/i.test(error.message))).toBe(
+      true,
+    );
+  });
+
   it("does not reject annotation literals that contain patternProperties shapes", () => {
     const result = validateJsonSchemaValue({
       cacheKey: "schema-validator.test.defaults.annotation-pattern-properties",
