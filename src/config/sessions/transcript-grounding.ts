@@ -51,7 +51,7 @@ function managedRootRegExpSource(root: string): string {
   // Filesystem-equivalent `./` and `segment/../` aliases can appear between
   // root components. Match those spellings before normalized containment and
   // the file probe evaluate the authored candidate.
-  const separator = "/+(?:(?:\\./+)|(?:[\\w.-]+/+\\.\\./+))*";
+  const separator = "/+(?:(?:\\./+)|(?:(?!(?:\\.{1,2})/+)[^/\\r\\n\"'<>]+/+\\.\\./+))*";
   return root.split("/").map(escapeRegExp).join(separator);
 }
 

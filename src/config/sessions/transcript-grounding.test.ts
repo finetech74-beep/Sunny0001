@@ -147,6 +147,13 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
 
+  it("grounds a spaced parent-traversal alias into a managed root containing a space", () => {
+    const spacedMediaDir = "/managed/Open Claw/state/media";
+    const text = "IMAGE:/managed/Old Dir/../Open Claw/state/media/fake.jpg looks great.";
+    const redacted = redactUngroundedMediaRefs(text, { mediaDir: spacedMediaDir, exists: never });
+    expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
   it("redacts the complete descendant path when the managed root contains a space", () => {
     const spacedMediaDir = "/managed/Open Claw/state/media";
     const text = `IMAGE:${spacedMediaDir}/inbound/fake.jpg remains fabricated.`;
