@@ -182,6 +182,10 @@ describe("createGatewayKernel", () => {
         "runtime.services",
         "gateway.handlers",
         "gateway.request-context",
+        "plugins.metadata.scan",
+        "plugins.metadata.freeze",
+        "plugins.metadata.scan",
+        "plugins.metadata.freeze",
       ]);
     } finally {
       try {
