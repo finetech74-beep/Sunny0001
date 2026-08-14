@@ -33,6 +33,9 @@ const PATH_TRAILING_PUNCTUATION = /[.,;:!?]/;
 // Periods are valid and common inside filenames, but the remaining sentence
 // punctuation is a stronger prose boundary than a path character.
 const PATH_DESCENDANT_PUNCTUATION = /[,;:!?\u2012-\u2015\u2026]/;
+// Filesystem path limits are lower on supported hosts. This cap also prevents
+// repeated absolute-looking tokens from rescanning an unbounded transcript.
+const MAX_MEDIA_PATH_TOKEN_CHARS = 4096;
 
 type GroundingOptions = {
   /** Managed media root; defaults to the configured media store dir. */
@@ -140,13 +143,14 @@ function findPathTokenEnd(text: string, start: number): number {
   return text.length;
 }
 
-function findWidePathTokenEnd(text: string, start: number): number {
-  for (let i = start; i < text.length; i += 1) {
+function findWidePathTokenEnd(text: string, start: number): number | undefined {
+  const limit = Math.min(text.length, start + MAX_MEDIA_PATH_TOKEN_CHARS);
+  for (let i = start; i < limit; i += 1) {
     if (WIDE_PATH_TOKEN_END.test(text.charAt(i))) {
       return i;
     }
   }
-  return text.length;
+  return limit === text.length ? text.length : undefined;
 }
 
 // Trailing sentence punctuation belongs to the prose, not the path.
@@ -241,7 +245,7 @@ function findGroundedQuotedPathEnd(params: {
     return undefined;
   }
   const closing = params.text.indexOf(quote, params.scanStart);
-  if (closing < 0) {
+  if (closing < 0 || closing - params.scanStart > MAX_MEDIA_PATH_TOKEN_CHARS) {
     return undefined;
   }
   const candidate = params.text.slice(params.tokenStart, closing);
@@ -268,6 +272,9 @@ function findGroundedWidePathEnd(params: {
   exists: (candidate: string) => boolean;
 }): number | undefined {
   const wideEnd = findWidePathTokenEnd(params.text, params.scanStart);
+  if (wideEnd === undefined) {
+    return undefined;
+  }
   const candidate = trimTrailingPunctuation(params.text.slice(params.tokenStart, wideEnd));
   const managed = findManagedRootForCandidate({
     candidate,

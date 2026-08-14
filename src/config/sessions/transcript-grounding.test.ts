@@ -45,6 +45,11 @@ describe("redactUngroundedMediaRefs", () => {
     },
   );
 
+  it("does not let repeated absolute-looking tokens trigger unbounded wide scans", () => {
+    const text = Array.from({ length: 2_000 }, (_, index) => `:/outside-${index},`).join("");
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
+  });
+
   it("never touches absolute paths outside the managed media dir", () => {
     const text = "The bug is in /Users/alex/git/openclaw/src/missing-file.ts and /tmp/foo.log.";
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
