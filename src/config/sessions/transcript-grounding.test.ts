@@ -69,6 +69,18 @@ describe("redactUngroundedMediaRefs", () => {
     ).toBe(text);
   });
 
+  it("does not ground a nonexistent filename merely because its prefix exists", () => {
+    const realPrefix = `${mediaDir}/inbound/real.jpg`;
+    const fabricated = `${realPrefix}.fake`;
+    const text = `IMAGE:${fabricated}`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir,
+        exists: (candidate) => candidate === realPrefix,
+      }),
+    ).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}`);
+  });
+
   it("does not let repeated absolute-looking tokens trigger unbounded wide scans", () => {
     const text = Array.from({ length: 2_000 }, (_, index) => `:/outside-${index},`).join("");
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);

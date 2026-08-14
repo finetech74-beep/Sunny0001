@@ -33,7 +33,7 @@ const PATH_TRAILING_PUNCTUATION = /[.,;:!?]/;
 // Periods are valid and common inside filenames, but the remaining sentence
 // punctuation is a stronger prose boundary than a path character.
 const PATH_DESCENDANT_PUNCTUATION = /[,;:!?\u2012-\u2015\u2026]/;
-const PATH_WRAPPER_OR_PROSE_BOUNDARY = /[)\]}*.,;:!?\u2012-\u2015\u2026]/;
+const PATH_WRAPPER_OR_PROSE_BOUNDARY = /[)\]}*,;:!?\u2012-\u2015\u2026]/;
 // Filesystem path limits are lower on supported hosts. This cap also prevents
 // repeated absolute-looking tokens from rescanning an unbounded transcript.
 const MAX_MEDIA_PATH_TOKEN_CHARS = 4096;
@@ -138,7 +138,7 @@ function findPathTokenEnd(text: string, start: number): number {
     const char = text.charAt(i);
     const next = text.charAt(i + 1);
     const periodEndsSentence =
-      char === "." && /\.[a-z0-9]{1,10}$/i.test(text.slice(start, i)) && /[A-Z]/.test(next);
+      char === "." && /\p{Lu}/u.test(next) && text.slice(i + 2, limit).search(PATH_TOKEN_END) >= 0;
     if (PATH_TOKEN_END.test(char) || PATH_DESCENDANT_PUNCTUATION.test(char) || periodEndsSentence) {
       return i;
     }
