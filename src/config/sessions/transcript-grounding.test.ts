@@ -234,6 +234,24 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
 
+  it.each([
+    [
+      "literal quotes",
+      'IMAGE:"/Old Dir/../managed/state/media/fake.jpg"',
+      `IMAGE:"${UNGROUNDED_MEDIA_PLACEHOLDER}"`,
+    ],
+    [
+      "escaped quotes",
+      String.raw`IMAGE:\"/Old Dir/../managed/state/media/fake.jpg\"`,
+      String.raw`IMAGE:\"${UNGROUNDED_MEDIA_PLACEHOLDER}\"`,
+    ],
+  ])(
+    "redacts a complete %s spaced alias that normalizes into the managed root",
+    (_name, text, expected) => {
+      expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(expected);
+    },
+  );
+
   it("redacts the complete descendant path when the managed root contains a space", () => {
     const spacedMediaDir = "/managed/Open Claw/state/media";
     const text = `IMAGE:${spacedMediaDir}/inbound/fake.jpg remains fabricated.`;

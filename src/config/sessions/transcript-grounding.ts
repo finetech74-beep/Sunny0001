@@ -168,6 +168,20 @@ function enclosingQuoteAt(text: string, tokenStart: number): string | undefined 
   return preceding === '"' || preceding === "'" || preceding === "`" ? preceding : undefined;
 }
 
+function pathEndBeforeEscapedQuoteWrapper(
+  text: string,
+  tokenStart: number,
+  tokenEnd: number,
+): number {
+  const quote = enclosingQuoteAt(text, tokenStart);
+  return quote &&
+    text.charAt(tokenStart - 2) === "\\" &&
+    text.charAt(tokenEnd - 1) === "\\" &&
+    text.charAt(tokenEnd) === quote
+    ? tokenEnd - 1
+    : tokenEnd;
+}
+
 function toggledCasePath(value: string): string | undefined {
   const base = path.basename(value);
   const letterIndex = base.search(/[a-z]/i);
@@ -385,7 +399,8 @@ function redactNormalizedAbsoluteCandidates(params: {
     // This candidate window has already been classified. Advancing prevents
     // repeated absolute-looking fragments from rescanning the same suffix.
     absoluteStartPattern.lastIndex = Math.max(absoluteStartPattern.lastIndex, scannedEnd);
-    const scannedToken = params.text.slice(tokenStart, scannedEnd);
+    const pathEnd = pathEndBeforeEscapedQuoteWrapper(params.text, tokenStart, scannedEnd);
+    const scannedToken = params.text.slice(tokenStart, pathEnd);
     const token = trimTrailingPunctuation(scannedToken);
     const tokenEnd = tokenStart + token.length;
     const managed = findManagedRootForCandidate({
@@ -510,8 +525,9 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
         rootPattern.lastIndex = groundedWideEnd;
         continue;
       }
-      const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, rootEnd);
-      const scannedToken = result.slice(tokenStart, tokenEnd);
+      const scannedEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, rootEnd);
+      const pathEnd = pathEndBeforeEscapedQuoteWrapper(result, tokenStart, scannedEnd);
+      const scannedToken = result.slice(tokenStart, pathEnd);
       const token = trimTrailingPunctuation(scannedToken);
       const normalizedToken = normalizeSeparators(token);
       // A token can start with the managed-media root yet use ".." to resolve
