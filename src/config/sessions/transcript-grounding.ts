@@ -125,9 +125,15 @@ function isPathTokenStart(text: string, index: number): boolean {
   return !/[\w./-]/.test(text.charAt(index - 1));
 }
 
-function findPathTokenEnd(text: string, start: number): number {
+function findPathTokenEnd(text: string, start: number, enclosingQuote?: string): number {
   for (let i = start; i < text.length; i += 1) {
     const char = text.charAt(i);
+    if (enclosingQuote) {
+      if (char === enclosingQuote) {
+        return i;
+      }
+      continue;
+    }
     if (PATH_TOKEN_END.test(char) || PATH_DESCENDANT_PUNCTUATION.test(char)) {
       return i;
     }
@@ -138,6 +144,11 @@ function findPathTokenEnd(text: string, start: number): number {
 // Trailing sentence punctuation belongs to the prose, not the path.
 function trimTrailingPunctuation(token: string): string {
   return token.replace(/[.,;:!?]+$/, "");
+}
+
+function enclosingQuoteAt(text: string, tokenStart: number): string | undefined {
+  const preceding = text.charAt(tokenStart - 1);
+  return preceding === '"' || preceding === "'" || preceding === "`" ? preceding : undefined;
 }
 
 function isWindowsStylePath(value: string): boolean {
@@ -189,8 +200,10 @@ function redactNormalizedAbsoluteCandidates(params: {
     if (tokenStart < cursor || !isPathTokenStart(searchText, tokenStart)) {
       continue;
     }
-    const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length);
-    const token = trimTrailingPunctuation(params.text.slice(tokenStart, scannedEnd));
+    const enclosingQuote = enclosingQuoteAt(searchText, tokenStart);
+    const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length, enclosingQuote);
+    const scannedToken = params.text.slice(tokenStart, scannedEnd);
+    const token = enclosingQuote ? scannedToken : trimTrailingPunctuation(scannedToken);
     const tokenEnd = tokenStart + token.length;
     const managed = findManagedRootForCandidate({
       candidate: token,
@@ -287,8 +300,12 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       // Delimiters inside the configured root (for example a state dir with a
       // space) are already part of the matched prefix. Scan only the suffix so
       // redaction cannot split the root and leave a fabricated path fragment.
-      const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, rootEnd);
-      const token = trimTrailingPunctuation(result.slice(tokenStart, tokenEnd));
+      const enclosingQuote = enclosingQuoteAt(searchText, tokenStart);
+      const tokenEnd = exactRootToken
+        ? rootEnd
+        : findPathTokenEnd(searchText, rootEnd, enclosingQuote);
+      const scannedToken = result.slice(tokenStart, tokenEnd);
+      const token = enclosingQuote ? scannedToken : trimTrailingPunctuation(scannedToken);
       const normalizedToken = normalizeSeparators(token);
       // A token can start with the managed-media root yet use ".." to resolve
       // OUTSIDE it (e.g. "<mediaDir>/../../etc/passwd"). exists() would then

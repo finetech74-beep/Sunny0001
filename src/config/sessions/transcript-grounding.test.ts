@@ -146,6 +146,25 @@ describe("redactUngroundedMediaRefs", () => {
     ).toBe(text);
   });
 
+  it("keeps a quoted grounded descendant whose filename contains a space", () => {
+    const real = `${mediaDir}/inbound/my photo.jpg`;
+    const text = `See "${real}" here.`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir,
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(text);
+  });
+
+  it("redacts a complete quoted descendant whose filename contains a space", () => {
+    const fake = `${mediaDir}/inbound/fake photo.jpg`;
+    const text = `See "${fake}" here.`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
+      `See "${UNGROUNDED_MEDIA_PLACEHOLDER}" here.`,
+    );
+  });
+
   it("treats a symlink at the referenced path as ungrounded", () => {
     const tempDir = tempDirs.make("grounding-symlink-");
     const realFile = path.join(tempDir, "real.jpg");
