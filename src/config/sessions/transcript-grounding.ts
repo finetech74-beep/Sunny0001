@@ -35,6 +35,8 @@ type GroundingOptions = {
   mediaDir?: string;
   /** Grounding probe (regular-file check), injectable for tests. */
   exists?: (candidate: string) => boolean;
+  /** Filesystem case semantics; injectable for cross-platform tests. */
+  caseInsensitivePaths?: boolean;
 };
 
 function escapeRegExp(value: string): string {
@@ -146,13 +148,19 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
   }
   const exists =
     options.exists ?? ((candidate: string) => isGroundedRegularFile(candidate, mediaRootReal));
+  const hostCaseInsensitive =
+    options.caseInsensitivePaths ?? (process.platform === "darwin" || process.platform === "win32");
   let result = text;
   for (const root of managedMediaRoots(mediaDir, mediaRootReal)) {
     // Match against the separator-normalized copy; slice tokens from the
     // original so redaction and fs probes see the authored spelling.
     const searchText = normalizeSeparators(result);
     const windowsStyleRoot = /^[a-z]:\//i.test(root) || root.startsWith("//");
-    const rootPattern = new RegExp(escapeRegExp(root), windowsStyleRoot ? "gi" : "g");
+    const caseInsensitive = windowsStyleRoot || hostCaseInsensitive;
+    // Default macOS and Windows filesystems resolve path casing
+    // case-insensitively. Root matching and containment must agree so casing
+    // can neither bypass grounding nor push a real file outside its root.
+    const rootPattern = new RegExp(escapeRegExp(root), caseInsensitive ? "gi" : "g");
     let match: RegExpExecArray | null;
     let rebuilt = "";
     let cursor = 0;
@@ -186,7 +194,9 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       // trusting the probe; an escaping token is redacted like any ungrounded one.
       // The managed root itself is a directory, never a usable attachment,
       // even if an injected probe claims otherwise.
-      const contained = !exactRootToken && isPathInside(root, normalizedToken);
+      const containmentRoot = caseInsensitive ? root.toLowerCase() : root;
+      const containmentToken = caseInsensitive ? normalizedToken.toLowerCase() : normalizedToken;
+      const contained = !exactRootToken && isPathInside(containmentRoot, containmentToken);
       if (contained && exists(token)) {
         continue;
       }

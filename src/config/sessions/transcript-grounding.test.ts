@@ -152,6 +152,29 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
 
+  it("matches POSIX managed paths case-insensitively", () => {
+    const posixDir = "/Users/Bot/state/media";
+    const text = "IMAGE:/users/bot/STATE/media/fake.png looks great.";
+    const redacted = redactUngroundedMediaRefs(text, {
+      mediaDir: posixDir,
+      exists: never,
+      caseInsensitivePaths: true,
+    });
+    expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
+  it("keeps a case-varied grounded POSIX path on case-insensitive filesystems", () => {
+    const posixDir = "/Users/Bot/state/media";
+    const real = "/users/bot/STATE/media/real.png";
+    const text = `IMAGE:${real} looks great.`;
+    const redacted = redactUngroundedMediaRefs(text, {
+      mediaDir: posixDir,
+      exists: (candidate) => candidate === real,
+      caseInsensitivePaths: true,
+    });
+    expect(redacted).toBe(text);
+  });
+
   it("matches a forward-slash spelling of a backslash media dir", () => {
     const winDir = "C:\\Users\\bot\\media";
     const text = "Saved C:/Users/bot/media/fake.png just now.";
