@@ -47,10 +47,11 @@ function escapeRegExp(value: string): string {
 }
 
 function managedRootRegExpSource(root: string): string {
-  // A filesystem-equivalent `./` segment (or redundant separator) can appear
-  // between any root component. Match that spelling before containment and
+  // Filesystem-equivalent `./` and `segment/../` aliases can appear between
+  // root components. Match those spellings before normalized containment and
   // the file probe evaluate the authored candidate.
-  return root.split("/").map(escapeRegExp).join("/+(?:\\./)*");
+  const separator = "/+(?:(?:\\./+)|(?:[\\w.-]+/+\\.\\./+))*";
+  return root.split("/").map(escapeRegExp).join(separator);
 }
 
 function isProsePunctuationBoundary(text: string, index: number): boolean {
@@ -125,15 +126,9 @@ function isPathTokenStart(text: string, index: number): boolean {
   return !/[\w./-]/.test(text.charAt(index - 1));
 }
 
-function findPathTokenEnd(text: string, start: number, enclosingQuote?: string): number {
+function findPathTokenEnd(text: string, start: number): number {
   for (let i = start; i < text.length; i += 1) {
     const char = text.charAt(i);
-    if (enclosingQuote) {
-      if (char === enclosingQuote) {
-        return i;
-      }
-      continue;
-    }
     if (PATH_TOKEN_END.test(char) || PATH_DESCENDANT_PUNCTUATION.test(char)) {
       return i;
     }
@@ -151,8 +146,44 @@ function enclosingQuoteAt(text: string, tokenStart: number): string | undefined 
   return preceding === '"' || preceding === "'" || preceding === "`" ? preceding : undefined;
 }
 
-function isWindowsStylePath(value: string): boolean {
-  return /^[a-z]:\//i.test(value) || value.startsWith("//");
+function toggledCasePath(value: string): string | undefined {
+  const base = path.basename(value);
+  const letterIndex = base.search(/[a-z]/i);
+  if (letterIndex < 0) {
+    return undefined;
+  }
+  const letter = base.charAt(letterIndex);
+  const toggled = letter === letter.toLowerCase() ? letter.toUpperCase() : letter.toLowerCase();
+  return path.join(
+    path.dirname(value),
+    `${base.slice(0, letterIndex)}${toggled}${base.slice(letterIndex + 1)}`,
+  );
+}
+
+// Case sensitivity is a volume/directory property, not an OS invariant.
+// Probe the nearest existing ancestor without mutating the filesystem.
+function detectCaseInsensitiveFilesystem(mediaDir: string, mediaRootReal: string | null): boolean {
+  let current = mediaRootReal ?? path.resolve(mediaDir);
+  for (;;) {
+    try {
+      const currentReal = realpathSync(current);
+      const toggled = toggledCasePath(current);
+      if (toggled) {
+        try {
+          return realpathSync(toggled) === currentReal;
+        } catch {
+          return false;
+        }
+      }
+    } catch {
+      // Missing leaf: inspect its parent, which owns the leaf name semantics.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return false;
+    }
+    current = parent;
+  }
 }
 
 function normalizePathForContainment(value: string): string {
@@ -167,7 +198,7 @@ function findManagedRootForCandidate(params: {
   const normalizedCandidate = normalizePathForContainment(params.candidate);
   for (const root of params.roots) {
     const normalizedRoot = normalizePathForContainment(root);
-    const caseInsensitive = isWindowsStylePath(root) || params.hostCaseInsensitive;
+    const caseInsensitive = params.hostCaseInsensitive;
     const containmentRoot = caseInsensitive ? normalizedRoot.toLowerCase() : normalizedRoot;
     const containmentCandidate = caseInsensitive
       ? normalizedCandidate.toLowerCase()
@@ -177,6 +208,39 @@ function findManagedRootForCandidate(params: {
     }
   }
   return undefined;
+}
+
+function findQuotedPathEnd(params: {
+  text: string;
+  tokenStart: number;
+  scanStart: number;
+  roots: string[];
+  hostCaseInsensitive: boolean;
+  exists: (candidate: string) => boolean;
+}): number | undefined {
+  const quote = enclosingQuoteAt(params.text, params.tokenStart);
+  if (!quote) {
+    return undefined;
+  }
+  const closing = params.text.indexOf(quote, params.scanStart);
+  if (closing < 0) {
+    return undefined;
+  }
+  const candidate = params.text.slice(params.tokenStart, closing);
+  const managed = findManagedRootForCandidate({
+    candidate,
+    roots: params.roots,
+    hostCaseInsensitive: params.hostCaseInsensitive,
+  });
+  if (!managed) {
+    return undefined;
+  }
+  // A quoted existing path is unambiguous. For a fabricated path, a terminal
+  // extension distinguishes a spaced filename from quoted prose such as
+  // "missing.jpg not found"; otherwise fall back to whitespace tokenization.
+  return managed.exactRoot || params.exists(candidate) || /\.[a-z0-9]{1,10}$/i.test(candidate)
+    ? closing
+    : undefined;
 }
 
 // Literal root matching is necessary for managed roots containing spaces, but
@@ -200,10 +264,17 @@ function redactNormalizedAbsoluteCandidates(params: {
     if (tokenStart < cursor || !isPathTokenStart(searchText, tokenStart)) {
       continue;
     }
-    const enclosingQuote = enclosingQuoteAt(searchText, tokenStart);
-    const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length, enclosingQuote);
+    const quotedEnd = findQuotedPathEnd({
+      text: params.text,
+      tokenStart,
+      scanStart: tokenStart + match[0].length,
+      roots: params.roots,
+      hostCaseInsensitive: params.hostCaseInsensitive,
+      exists: params.exists,
+    });
+    const scannedEnd = quotedEnd ?? findPathTokenEnd(searchText, tokenStart + match[0].length);
     const scannedToken = params.text.slice(tokenStart, scannedEnd);
-    const token = enclosingQuote ? scannedToken : trimTrailingPunctuation(scannedToken);
+    const token = quotedEnd === undefined ? trimTrailingPunctuation(scannedToken) : scannedToken;
     const tokenEnd = tokenStart + token.length;
     const managed = findManagedRootForCandidate({
       candidate: token,
@@ -260,7 +331,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
   const exists =
     options.exists ?? ((candidate: string) => isGroundedRegularFile(candidate, mediaRootReal));
   const hostCaseInsensitive =
-    options.caseInsensitivePaths ?? (process.platform === "darwin" || process.platform === "win32");
+    options.caseInsensitivePaths ?? detectCaseInsensitiveFilesystem(mediaDir, mediaRootReal);
   const roots = managedMediaRoots(mediaDir, mediaRootReal);
   let result = redactNormalizedAbsoluteCandidates({
     text,
@@ -272,10 +343,9 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
     // Match against the separator-normalized copy; slice tokens from the
     // original so redaction and fs probes see the authored spelling.
     const searchText = normalizeSeparators(result);
-    const caseInsensitive = isWindowsStylePath(root) || hostCaseInsensitive;
-    // Default macOS and Windows filesystems resolve path casing
-    // case-insensitively. Root matching and containment must agree so casing
-    // can neither bypass grounding nor push a real file outside its root.
+    const caseInsensitive = hostCaseInsensitive;
+    // Root matching and containment must use the detected volume semantics so
+    // casing can neither bypass grounding nor cross a case-sensitive boundary.
     const rootPattern = new RegExp(managedRootRegExpSource(root), caseInsensitive ? "gi" : "g");
     let match: RegExpExecArray | null;
     let rebuilt = "";
@@ -300,12 +370,19 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       // Delimiters inside the configured root (for example a state dir with a
       // space) are already part of the matched prefix. Scan only the suffix so
       // redaction cannot split the root and leave a fabricated path fragment.
-      const enclosingQuote = enclosingQuoteAt(searchText, tokenStart);
+      const quotedEnd = findQuotedPathEnd({
+        text: result,
+        tokenStart,
+        scanStart: rootEnd,
+        roots,
+        hostCaseInsensitive,
+        exists,
+      });
       const tokenEnd = exactRootToken
         ? rootEnd
-        : findPathTokenEnd(searchText, rootEnd, enclosingQuote);
+        : (quotedEnd ?? findPathTokenEnd(searchText, rootEnd));
       const scannedToken = result.slice(tokenStart, tokenEnd);
-      const token = enclosingQuote ? scannedToken : trimTrailingPunctuation(scannedToken);
+      const token = quotedEnd === undefined ? trimTrailingPunctuation(scannedToken) : scannedToken;
       const normalizedToken = normalizeSeparators(token);
       // A token can start with the managed-media root yet use ".." to resolve
       // OUTSIDE it (e.g. "<mediaDir>/../../etc/passwd"). exists() would then

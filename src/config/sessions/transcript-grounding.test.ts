@@ -126,6 +126,13 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
 
+  it("grounds parent-traversal aliases into a managed root containing a space", () => {
+    const spacedMediaDir = "/managed/Open Claw/state/media";
+    const text = "IMAGE:/managed/tmp/../Open Claw/state/media/fake.jpg looks great.";
+    const redacted = redactUngroundedMediaRefs(text, { mediaDir: spacedMediaDir, exists: never });
+    expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
   it("redacts the complete descendant path when the managed root contains a space", () => {
     const spacedMediaDir = "/managed/Open Claw/state/media";
     const text = `IMAGE:${spacedMediaDir}/inbound/fake.jpg remains fabricated.`;
@@ -165,6 +172,22 @@ describe("redactUngroundedMediaRefs", () => {
     );
   });
 
+  it("preserves quoted prose after a missing managed path", () => {
+    const fake = `${mediaDir}/inbound/missing.jpg`;
+    const text = `The error was "${fake} not found".`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
+      `The error was "${UNGROUNDED_MEDIA_PLACEHOLDER} not found".`,
+    );
+  });
+
+  it("does not let an unmatched quote consume prose after a missing managed path", () => {
+    const fake = `${mediaDir}/inbound/missing.jpg`;
+    const text = `The error was "${fake} not found`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
+      `The error was "${UNGROUNDED_MEDIA_PLACEHOLDER} not found`,
+    );
+  });
+
   it("treats a symlink at the referenced path as ungrounded", () => {
     const tempDir = tempDirs.make("grounding-symlink-");
     const realFile = path.join(tempDir, "real.jpg");
@@ -189,7 +212,11 @@ describe("redactUngroundedMediaRefs", () => {
   it("matches Windows-spelled managed paths case-insensitively", () => {
     const winDir = "C:\\Users\\Bot\\state\\media";
     const text = "IMAGE:c:\\users\\bot\\STATE\\media\\fake.png looks great.";
-    const redacted = redactUngroundedMediaRefs(text, { mediaDir: winDir, exists: never });
+    const redacted = redactUngroundedMediaRefs(text, {
+      mediaDir: winDir,
+      exists: never,
+      caseInsensitivePaths: true,
+    });
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
 
@@ -214,6 +241,18 @@ describe("redactUngroundedMediaRefs", () => {
       caseInsensitivePaths: true,
     });
     expect(redacted).toBe(text);
+  });
+
+  it("does not fold path casing on a case-sensitive filesystem", () => {
+    const posixDir = "/Volumes/CaseSensitive/OpenClaw/media";
+    const text = "IMAGE:/volumes/casesensitive/openclaw/media/fake.png looks great.";
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: posixDir,
+        exists: never,
+        caseInsensitivePaths: false,
+      }),
+    ).toBe(text);
   });
 
   it("matches a forward-slash spelling of a backslash media dir", () => {
