@@ -11,7 +11,7 @@
 // the path token and keep the surrounding prose; paths outside the managed
 // media dir (code paths, host paths) are out of scope so ordinary technical
 // conversation is never touched.
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import path from "node:path";
 import { isPathInside } from "../../infra/path-guards.js";
 import { resolveMediaStoreDir } from "../../media/store-paths.js";
@@ -24,6 +24,7 @@ const UNGROUNDED_MEDIA_PLACEHOLDER = "[unverified media reference removed]";
 // commonly delimited in model output: whitespace, quotes, brackets, and the
 // backtick of inline code spans.
 const PATH_TOKEN_END = /[\s"'`<>)\]}]/;
+const WIDE_PATH_TOKEN_END = /[\s"'`<>]/;
 
 // Sentence punctuation terminates an exact root token but remains outside the
 // replacement. Descendant tokens consume it first, then trim it below, which
@@ -139,6 +140,15 @@ function findPathTokenEnd(text: string, start: number): number {
   return text.length;
 }
 
+function findWidePathTokenEnd(text: string, start: number): number {
+  for (let i = start; i < text.length; i += 1) {
+    if (WIDE_PATH_TOKEN_END.test(text.charAt(i))) {
+      return i;
+    }
+  }
+  return text.length;
+}
+
 // Trailing sentence punctuation belongs to the prose, not the path.
 function trimTrailingPunctuation(token: string): string {
   return token.replace(/[.,;:!?]+$/, "");
@@ -169,11 +179,16 @@ function detectCaseInsensitiveFilesystem(mediaDir: string, mediaRootReal: string
   let current = mediaRootReal ?? path.resolve(mediaDir);
   for (;;) {
     try {
-      const currentReal = realpathSync(current);
+      realpathSync(current);
       const toggled = toggledCasePath(current);
       if (toggled) {
         try {
-          return realpathSync(toggled) === currentReal;
+          const currentIdentity = statSync(current);
+          const toggledIdentity = statSync(toggled);
+          return (
+            currentIdentity.dev === toggledIdentity.dev &&
+            currentIdentity.ino === toggledIdentity.ino
+          );
         } catch {
           return false;
         }
@@ -244,6 +259,24 @@ function findGroundedQuotedPathEnd(params: {
   return !managed.exactRoot && params.exists(candidate) ? closing : undefined;
 }
 
+function findGroundedWidePathEnd(params: {
+  text: string;
+  tokenStart: number;
+  scanStart: number;
+  roots: string[];
+  hostCaseInsensitive: boolean;
+  exists: (candidate: string) => boolean;
+}): number | undefined {
+  const wideEnd = findWidePathTokenEnd(params.text, params.scanStart);
+  const candidate = trimTrailingPunctuation(params.text.slice(params.tokenStart, wideEnd));
+  const managed = findManagedRootForCandidate({
+    candidate,
+    roots: params.roots,
+    hostCaseInsensitive: params.hostCaseInsensitive,
+  });
+  return managed && !managed.exactRoot && params.exists(candidate) ? wideEnd : undefined;
+}
+
 // Literal root matching is necessary for managed roots containing spaces, but
 // normalized aliases can hide that spelling behind `..`. Scan unquoted
 // absolute tokens separately, normalize them, then apply the same containment
@@ -275,6 +308,18 @@ function redactNormalizedAbsoluteCandidates(params: {
     });
     if (groundedQuotedEnd !== undefined) {
       absoluteStartPattern.lastIndex = groundedQuotedEnd + 1;
+      continue;
+    }
+    const groundedWideEnd = findGroundedWidePathEnd({
+      text: params.text,
+      tokenStart,
+      scanStart: tokenStart + match[0].length,
+      roots: params.roots,
+      hostCaseInsensitive: params.hostCaseInsensitive,
+      exists: params.exists,
+    });
+    if (groundedWideEnd !== undefined) {
+      absoluteStartPattern.lastIndex = groundedWideEnd;
       continue;
     }
     const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length);
@@ -385,6 +430,18 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       });
       if (groundedQuotedEnd !== undefined) {
         rootPattern.lastIndex = groundedQuotedEnd + 1;
+        continue;
+      }
+      const groundedWideEnd = findGroundedWidePathEnd({
+        text: result,
+        tokenStart,
+        scanStart: rootEnd,
+        roots,
+        hostCaseInsensitive,
+        exists,
+      });
+      if (groundedWideEnd !== undefined) {
+        rootPattern.lastIndex = groundedWideEnd;
         continue;
       }
       const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, rootEnd);

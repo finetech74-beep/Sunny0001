@@ -31,6 +31,20 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redacted).toBe(text);
   });
 
+  it.each(["photo(1).jpg", "photo[1].jpg", "photo{1}.jpg", "photo—final.jpg"])(
+    "keeps a grounded filename containing punctuation: %s",
+    (filename) => {
+      const real = `${mediaDir}/inbound/${filename}`;
+      const text = `IMAGE:${real}`;
+      expect(
+        redactUngroundedMediaRefs(text, {
+          mediaDir,
+          exists: (candidate) => candidate === real,
+        }),
+      ).toBe(text);
+    },
+  );
+
   it("never touches absolute paths outside the managed media dir", () => {
     const text = "The bug is in /Users/alex/git/openclaw/src/missing-file.ts and /tmp/foo.log.";
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
