@@ -104,6 +104,26 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
   });
 
+  it("redacts the complete descendant path when the managed root contains a space", () => {
+    const spacedMediaDir = "/managed/Open Claw/state/media";
+    const text = `IMAGE:${spacedMediaDir}/inbound/fake.jpg remains fabricated.`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir: spacedMediaDir, exists: never })).toBe(
+      `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} remains fabricated.`,
+    );
+  });
+
+  it("keeps a grounded descendant when the managed root contains a space", () => {
+    const spacedMediaDir = "/managed/Open Claw/state/media";
+    const real = `${spacedMediaDir}/inbound/real.jpg`;
+    const text = `See ${real} here.`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: spacedMediaDir,
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(text);
+  });
+
   it("treats a symlink at the referenced path as ungrounded", () => {
     const tempDir = tempDirs.make("grounding-symlink-");
     const realFile = path.join(tempDir, "real.jpg");

@@ -173,7 +173,10 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       if (afterRoot !== "/" && !exactRootToken) {
         continue;
       }
-      const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, tokenStart);
+      // Delimiters inside the configured root (for example a state dir with a
+      // space) are already part of the matched prefix. Scan only the suffix so
+      // redaction cannot split the root and leave a fabricated path fragment.
+      const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, rootEnd);
       const token = trimTrailingPunctuation(result.slice(tokenStart, tokenEnd));
       const normalizedToken = normalizeSeparators(token);
       // A token can start with the managed-media root yet use ".." to resolve
