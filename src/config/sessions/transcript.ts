@@ -1,5 +1,7 @@
 // Session transcript facade resolves transcript files, appends mirror messages, and reads tails.
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import { extractToolResultMediaArtifact } from "../../agents/embedded-agent-tool-media.js";
 import type { AgentMessage } from "../../agents/runtime/index.js";
 import type { SessionManager } from "../../agents/sessions/session-manager.js";
 import { redactTranscriptMessage } from "../../agents/transcript-redact.js";
@@ -121,6 +123,7 @@ export type SessionRecentConversationText = {
 
 type ReadRecentSessionConversationTextOptions = {
   beforeTimestampMs?: number;
+  groundedMediaPaths?: ReadonlySet<string>;
   limit?: number;
   minTimestampMs?: number;
   role?: "user" | "assistant";
@@ -132,6 +135,13 @@ type ReadRecentSessionConversationTextParams = ReadRecentSessionConversationText
   sessionKey: string;
   storePath?: string;
 };
+
+const RECENT_TRANSCRIPT_PAGE_SIZE = 250;
+// Provenance may cross one page boundary, but a corrupt/tool-only turn must not
+// make a small recent-context read scan an unbounded transcript. Paths outside
+// this tail fail closed and are redacted.
+const MAX_MEDIA_PROVENANCE_MESSAGES = 1_000;
+const NO_GROUNDED_MEDIA_PATHS = new Set<string>();
 
 class SessionTranscriptAgentScopeMismatchError extends Error {
   readonly code = "SESSION_TRANSCRIPT_AGENT_SCOPE_MISMATCH";
@@ -195,24 +205,12 @@ type SessionConversationTranscriptTarget = {
   sqliteScope?: SqliteSessionFileMarker;
 };
 
-function parseRecentConversationText(
-  line: string,
+function parseRecentConversationEvent(
+  event: unknown,
   options: ReadRecentSessionConversationTextOptions = {},
 ): SessionRecentConversationText | undefined {
-  const parsed = JSON.parse(line) as {
-    id?: unknown;
-    message?: unknown;
-  };
-  const message = parsed.message as
-    | {
-        role?: unknown;
-        timestamp?: unknown;
-        provenance?: unknown;
-        provider?: unknown;
-        model?: unknown;
-        __openclaw?: unknown;
-      }
-    | undefined;
+  const parsed = isRecord(event) ? event : undefined;
+  const message = isRecord(parsed?.message) ? parsed.message : undefined;
   if (
     !message ||
     (message.role !== "user" && message.role !== "assistant") ||
@@ -238,7 +236,9 @@ function parseRecentConversationText(
       ? extractAssistantPhaseText(message)
       : (upstreamUserText ?? extractFirstTextBlock(message)?.trim());
   const text =
-    message.role === "assistant" && rawText ? redactUngroundedMediaRefs(rawText) : rawText;
+    message.role === "assistant" && rawText
+      ? redactUngroundedMediaRefs(rawText, { allowedPaths: options.groundedMediaPaths })
+      : rawText;
   if (!text) {
     return undefined;
   }
@@ -247,7 +247,7 @@ function parseRecentConversationText(
       ? (message.provenance as { sourceChannel?: unknown })
       : undefined;
   return {
-    ...(typeof parsed.id === "string" && parsed.id ? { id: parsed.id } : {}),
+    ...(typeof parsed?.id === "string" && parsed.id ? { id: parsed.id } : {}),
     role: message.role,
     text,
     ...(normalizeTranscriptTimestamp(message.timestamp) !== undefined
@@ -259,38 +259,95 @@ function parseRecentConversationText(
   };
 }
 
+function readTranscriptEventMessage(event: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(event) || event.type !== "message" || !isRecord(event.message)) {
+    return undefined;
+  }
+  return event.message;
+}
+
+function appendTurnGroundedMediaPaths(
+  message: Record<string, unknown>,
+  groundedMediaPaths: Set<string>,
+): void {
+  if (message.role !== "toolResult") {
+    return;
+  }
+  for (const mediaUrl of extractToolResultMediaArtifact(message)?.mediaUrls ?? []) {
+    const normalized = mediaUrl.trim();
+    if (normalized) {
+      groundedMediaPaths.add(normalized);
+    }
+  }
+}
+
 async function readRecentUserAssistantTextFromSqliteTranscript(
   scope: SqliteSessionFileMarker,
   options: ReadRecentSessionConversationTextOptions = {},
 ): Promise<SessionRecentConversationText[]> {
   const limit = normalizeRecentTranscriptLimit(options.limit);
-  const pageSize = 250;
   try {
     const readScope = {
       agentId: scope.agentId,
       sessionId: scope.sessionId,
       storePath: scope.storePath,
     };
-    const recent: SessionRecentConversationText[] = [];
-    for (let offset = 0; recent.length < limit; offset += pageSize) {
+    if (limit === 0) {
+      return [];
+    }
+    const selectedEvents: unknown[] = [];
+    let qualifyingMessages = 0;
+    let reachedOldestTurnBoundary = false;
+    for (
+      let offset = 0;
+      !reachedOldestTurnBoundary && offset < MAX_MEDIA_PROVENANCE_MESSAGES;
+      offset += RECENT_TRANSCRIPT_PAGE_SIZE
+    ) {
       const page = readSessionTranscriptMessageEventPage(readScope, {
-        maxMessages: pageSize,
+        maxMessages: RECENT_TRANSCRIPT_PAGE_SIZE,
         offset,
       });
       if (page.events.length === 0) {
         break;
       }
+      selectedEvents.unshift(...page.events.map((event) => event.event));
       for (const event of page.events.toReversed()) {
-        const entry = parseRecentConversationText(JSON.stringify(event.event), options);
+        const entry = parseRecentConversationEvent(event.event, {
+          ...options,
+          groundedMediaPaths: NO_GROUNDED_MEDIA_PATHS,
+        });
         if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
-          recent.push(entry);
-          if (recent.length >= limit) {
-            break;
-          }
+          qualifyingMessages += 1;
+        }
+        if (
+          qualifyingMessages >= limit &&
+          readTranscriptEventMessage(event.event)?.role === "user"
+        ) {
+          reachedOldestTurnBoundary = true;
+          break;
         }
       }
     }
-    return recent.toReversed();
+    const groundedMediaPaths = new Set<string>();
+    const recent: SessionRecentConversationText[] = [];
+    for (const event of selectedEvents) {
+      const message = readTranscriptEventMessage(event);
+      // These rows already belong to the active branch. A user message starts
+      // the next turn, so earlier or sibling media cannot authorize its reply.
+      if (message?.role === "user") {
+        groundedMediaPaths.clear();
+      } else if (message) {
+        appendTurnGroundedMediaPaths(message, groundedMediaPaths);
+      }
+      const entry = parseRecentConversationEvent(event, {
+        ...options,
+        groundedMediaPaths,
+      });
+      if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
+        recent.push(entry);
+      }
+    }
+    return recent.slice(-limit);
   } catch (error) {
     if (isSessionTranscriptProjectionUnavailableError(error)) {
       return [];

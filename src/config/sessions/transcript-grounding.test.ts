@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
-import { persistSessionTranscriptTurn, replaceSessionEntry } from "./session-accessor.js";
+import {
+  appendTranscriptEvent,
+  loadTranscriptEvents,
+  persistSessionTranscriptTurn,
+  replaceSessionEntry,
+} from "./session-accessor.js";
+import { resolveSqliteTargetFromSessionStorePath } from "./session-sqlite-target.js";
+import { waitForSessionTranscriptIndexReconcile } from "./session-transcript-reconcile.js";
 import { redactUngroundedMediaRefs } from "./transcript-grounding.js";
 import { readRecentUserAssistantTextForSession } from "./transcript.js";
 
@@ -10,6 +17,7 @@ import { readRecentUserAssistantTextForSession } from "./transcript.js";
 const UNGROUNDED_MEDIA_PLACEHOLDER = "[unverified media reference removed]";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+const allowed = (...paths: string[]) => new Set(paths);
 
 describe("redactUngroundedMediaRefs", () => {
   const mediaDir = "/managed/state/media";
@@ -26,9 +34,20 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `See ${real} for the original.`;
     const redacted = redactUngroundedMediaRefs(text, {
       mediaDir,
+      allowedPaths: allowed(real),
       exists: (candidate) => candidate === real,
     });
     expect(redacted).toBe(text);
+  });
+
+  it("redacts an existing managed-media path without current-turn provenance", () => {
+    const real = `${mediaDir}/inbound/other-session.jpg`;
+    expect(
+      redactUngroundedMediaRefs(`See ${real}.`, {
+        mediaDir,
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(`See ${UNGROUNDED_MEDIA_PLACEHOLDER}.`);
   });
 
   it.each(["photo(1).jpg", "photo[1].jpg", "photo{1}.jpg", "photo—final.jpg"])(
@@ -39,6 +58,7 @@ describe("redactUngroundedMediaRefs", () => {
       expect(
         redactUngroundedMediaRefs(text, {
           mediaDir,
+          allowedPaths: allowed(real),
           exists: (candidate) => candidate === real,
         }),
       ).toBe(text);
@@ -53,6 +73,7 @@ describe("redactUngroundedMediaRefs", () => {
     expect(
       redactUngroundedMediaRefs(render(real), {
         mediaDir,
+        allowedPaths: allowed(real),
         exists: (candidate) => candidate === real,
       }),
     ).toBe(expected(real));
@@ -64,6 +85,7 @@ describe("redactUngroundedMediaRefs", () => {
     expect(
       redactUngroundedMediaRefs(text, {
         mediaDir,
+        allowedPaths: allowed(real),
         exists: (candidate) => candidate === real,
       }),
     ).toBe(text);
@@ -76,6 +98,7 @@ describe("redactUngroundedMediaRefs", () => {
     expect(
       redactUngroundedMediaRefs(text, {
         mediaDir,
+        allowedPaths: allowed(realPrefix),
         exists: (candidate) => candidate === realPrefix,
       }),
     ).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}`);
@@ -134,16 +157,22 @@ describe("redactUngroundedMediaRefs", () => {
     fs.writeFileSync(realFile, "jpeg-bytes");
     const text = `dir ${dirRef} file ${realFile}`;
     // No injected probe: exercises the default regular-file check.
-    expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(
-      `dir ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`,
-    );
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: tempDir,
+        allowedPaths: allowed(dirRef, realFile),
+      }),
+    ).toBe(`dir ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`);
   });
 
   it("treats the managed media root itself as an ungrounded directory", () => {
     const tempDir = tempDirs.make("grounding-root-dir-");
-    expect(redactUngroundedMediaRefs(`IMAGE:${tempDir}.`, { mediaDir: tempDir })).toBe(
-      `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}.`,
-    );
+    expect(
+      redactUngroundedMediaRefs(`IMAGE:${tempDir}.`, {
+        mediaDir: tempDir,
+        allowedPaths: allowed(tempDir),
+      }),
+    ).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}.`);
   });
 
   it.each([
@@ -154,9 +183,13 @@ describe("redactUngroundedMediaRefs", () => {
     ["before sentence punctuation", ". next"],
   ])("redacts the exact managed-media root %s and preserves delimiter bytes", (_name, suffix) => {
     const text = `IMAGE:${mediaDir}${suffix}`;
-    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: () => true })).toBe(
-      `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}${suffix}`,
-    );
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir,
+        allowedPaths: allowed(mediaDir),
+        exists: () => true,
+      }),
+    ).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER}${suffix}`);
   });
 
   it("keeps a grounded descendant while redacting an exact root in the same text", () => {
@@ -165,6 +198,7 @@ describe("redactUngroundedMediaRefs", () => {
     expect(
       redactUngroundedMediaRefs(text, {
         mediaDir,
+        allowedPaths: allowed(real),
         exists: (candidate) => candidate === real,
       }),
     ).toBe(`root ${UNGROUNDED_MEDIA_PLACEHOLDER}, file ${real}`);
@@ -215,6 +249,7 @@ describe("redactUngroundedMediaRefs", () => {
     expect(
       redactUngroundedMediaRefs(text, {
         mediaDir: spacedMediaDir,
+        allowedPaths: allowed(real),
         exists: (candidate) => candidate === real,
       }),
     ).toBe(text);
@@ -226,6 +261,7 @@ describe("redactUngroundedMediaRefs", () => {
     expect(
       redactUngroundedMediaRefs(text, {
         mediaDir,
+        allowedPaths: allowed(real),
         exists: (candidate) => candidate === real,
       }),
     ).toBe(text);
@@ -284,9 +320,12 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `link ${linkRef} file ${realFile}`;
     // No injected probe: the default check must lstat so a symlink cannot
     // launder a fabricated ref via its target.
-    expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(
-      `link ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`,
-    );
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: tempDir,
+        allowedPaths: allowed(linkRef, realFile),
+      }),
+    ).toBe(`link ${UNGROUNDED_MEDIA_PLACEHOLDER} file ${realFile}`);
   });
 
   it("redacts Windows-spelled managed paths with backslash separators", () => {
@@ -324,6 +363,7 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `IMAGE:${real} looks great.`;
     const redacted = redactUngroundedMediaRefs(text, {
       mediaDir: posixDir,
+      allowedPaths: allowed(real),
       exists: (candidate) => candidate === real,
       caseInsensitivePaths: true,
     });
@@ -355,6 +395,7 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `See ${real} here.`;
     const redacted = redactUngroundedMediaRefs(text, {
       mediaDir: winDir,
+      allowedPaths: allowed(real),
       exists: (candidate) => candidate === real,
     });
     expect(redacted).toBe(text);
@@ -366,7 +407,11 @@ describe("redactUngroundedMediaRefs", () => {
     // must still redact it so a fabricated ref cannot launder itself.
     const escaping = `${mediaDir}/../../etc/passwd`;
     const text = `leak ${escaping} end`;
-    const redacted = redactUngroundedMediaRefs(text, { mediaDir, exists: () => true });
+    const redacted = redactUngroundedMediaRefs(text, {
+      mediaDir,
+      allowedPaths: allowed(escaping),
+      exists: () => true,
+    });
     expect(redacted).toBe(`leak ${UNGROUNDED_MEDIA_PLACEHOLDER} end`);
   });
 
@@ -381,9 +426,9 @@ describe("redactUngroundedMediaRefs", () => {
     // default probe would keep it, so containment must redact.
     const escaping = `${dir}/../secret.jpg`;
     const text = `see ${escaping} here`;
-    expect(redactUngroundedMediaRefs(text, { mediaDir: dir })).toBe(
-      `see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`,
-    );
+    expect(
+      redactUngroundedMediaRefs(text, { mediaDir: dir, allowedPaths: allowed(escaping) }),
+    ).toBe(`see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`);
   });
 
   it("redacts a ref whose intermediate directory symlink escapes the media root", () => {
@@ -400,9 +445,9 @@ describe("redactUngroundedMediaRefs", () => {
     fs.symlinkSync(outsideDir, path.join(dir, "evil"));
     const escaping = path.join(dir, "evil", "secret.jpg");
     const text = `see ${escaping} here`;
-    expect(redactUngroundedMediaRefs(text, { mediaDir: dir })).toBe(
-      `see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`,
-    );
+    expect(
+      redactUngroundedMediaRefs(text, { mediaDir: dir, allowedPaths: allowed(escaping) }),
+    ).toBe(`see ${UNGROUNDED_MEDIA_PLACEHOLDER} here`);
   });
 
   it("grounds a real file under the media root via the default realpath probe", () => {
@@ -414,7 +459,12 @@ describe("redactUngroundedMediaRefs", () => {
     // regular file under the real media root grounded (parent realpath equals
     // the root realpath, including the macOS /var -> /private/var twin).
     const text = `pic ${realFile} done`;
-    expect(redactUngroundedMediaRefs(text, { mediaDir: tempDir })).toBe(text);
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: tempDir,
+        allowedPaths: allowed(realFile),
+      }),
+    ).toBe(text);
   });
 
   it("redacts missing refs written with a symlinked media root's canonical path", () => {
@@ -438,6 +488,7 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `pic ${contained} done`;
     const redacted = redactUngroundedMediaRefs(text, {
       mediaDir,
+      allowedPaths: allowed(real),
       exists: (candidate) => candidate === contained || candidate === real,
     });
     expect(redacted).toBe(text);
@@ -448,6 +499,7 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `first ${mediaDir}/a.jpg then ${real} then ${mediaDir}/b.jpg`;
     const redacted = redactUngroundedMediaRefs(text, {
       mediaDir,
+      allowedPaths: allowed(real),
       exists: (candidate) => candidate === real,
     });
     expect(redacted).toBe(
@@ -504,8 +556,19 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
           },
           {
             message: {
-              role: "assistant",
+              role: "toolResult",
+              toolCallId: "image-1",
+              toolName: "image",
+              isError: false,
               timestamp: 2,
+              content: [{ type: "text", text: "Loaded image." }],
+              details: { media: { mediaUrls: [realFile] } },
+            },
+          },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 3,
               content: [
                 {
                   type: "text",
@@ -518,6 +581,11 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
       },
     );
 
+    const persistedBeforeRead = await loadTranscriptEvents({
+      agentId: "main",
+      sessionId,
+      storePath,
+    });
     const entries = await readRecentUserAssistantTextForSession({
       agentId: "main",
       sessionKey,
@@ -530,5 +598,269 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
     expect(assistant?.text).toBe(
       `IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} That's a serious setup. Original at ${realFile}.`,
     );
+    expect(await loadTranscriptEvents({ agentId: "main", sessionId, storePath })).toStrictEqual(
+      persistedBeforeRead,
+    );
+  });
+
+  it("does not let a later tool result ground an earlier assistant path", async () => {
+    const tempDir = tempDirs.make("transcript-later-media-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaFile = path.join(tempDir, "media", "generated", "later.jpg");
+    fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+    fs.writeFileSync(mediaFile, "jpeg-bytes");
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const sessionKey = "agent:main:later-media";
+    const sessionId = "later-media-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 1, content: "make an image" } },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 2,
+              content: [{ type: "text", text: `Early ${mediaFile}` }],
+            },
+          },
+          {
+            message: {
+              role: "toolResult",
+              toolCallId: "image-1",
+              toolName: "image_generate",
+              isError: false,
+              timestamp: 3,
+              content: [{ type: "text", text: "Generated image." }],
+              details: { media: { mediaUrls: [mediaFile] } },
+            },
+          },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 4,
+              content: [{ type: "text", text: `Final ${mediaFile}` }],
+            },
+          },
+        ],
+      },
+    );
+
+    const assistants = (
+      await readRecentUserAssistantTextForSession({
+        agentId: "main",
+        sessionKey,
+        storePath,
+        limit: 10,
+        role: "assistant",
+      })
+    ).map((entry) => entry.text);
+    expect(assistants).toEqual([`Early ${UNGROUNDED_MEDIA_PLACEHOLDER}`, `Final ${mediaFile}`]);
+  });
+
+  it("resets media provenance at the next user turn", async () => {
+    const tempDir = tempDirs.make("transcript-turn-reset-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaFile = path.join(tempDir, "media", "generated", "first-turn.jpg");
+    fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+    fs.writeFileSync(mediaFile, "jpeg-bytes");
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const sessionKey = "agent:main:turn-reset";
+    const sessionId = "turn-reset-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 1, content: "first turn" } },
+          {
+            message: {
+              role: "toolResult",
+              toolCallId: "image-1",
+              toolName: "image_generate",
+              isError: false,
+              timestamp: 2,
+              content: [{ type: "text", text: "Generated image." }],
+              details: { media: { mediaUrls: [mediaFile] } },
+            },
+          },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 3,
+              content: [{ type: "text", text: `First ${mediaFile}` }],
+            },
+          },
+          { message: { role: "user", timestamp: 4, content: "second turn" } },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 5,
+              content: [{ type: "text", text: `Second ${mediaFile}` }],
+            },
+          },
+        ],
+      },
+    );
+
+    const assistants = (
+      await readRecentUserAssistantTextForSession({
+        agentId: "main",
+        sessionKey,
+        storePath,
+        limit: 10,
+        role: "assistant",
+      })
+    ).map((entry) => entry.text);
+    expect(assistants).toEqual([`First ${mediaFile}`, `Second ${UNGROUNDED_MEDIA_PLACEHOLDER}`]);
+  });
+
+  it("does not borrow media provenance from another session", async () => {
+    const tempDir = tempDirs.make("transcript-session-scope-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaFile = path.join(tempDir, "media", "generated", "other-session.jpg");
+    fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+    fs.writeFileSync(mediaFile, "jpeg-bytes");
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const otherKey = "agent:main:other";
+    const targetKey = "agent:main:target";
+    await replaceSessionEntry(
+      { sessionKey: otherKey, storePath },
+      { sessionId: "other-session", chatType: "direct", updatedAt: 1 },
+    );
+    await replaceSessionEntry(
+      { sessionKey: targetKey, storePath },
+      { sessionId: "target-session", chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId: "other-session", sessionKey: otherKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 1, content: "other" } },
+          {
+            message: {
+              role: "toolResult",
+              toolCallId: "image-1",
+              toolName: "image_generate",
+              isError: false,
+              timestamp: 2,
+              content: [{ type: "text", text: "Generated image." }],
+              details: { media: { mediaUrls: [mediaFile] } },
+            },
+          },
+        ],
+      },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId: "target-session", sessionKey: targetKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 3, content: "target" } },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 4,
+              content: [{ type: "text", text: `Claim ${mediaFile}` }],
+            },
+          },
+        ],
+      },
+    );
+
+    const entries = await readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey: targetKey,
+      storePath,
+      limit: 10,
+      role: "assistant",
+    });
+    expect(entries.map((entry) => entry.text)).toEqual([`Claim ${UNGROUNDED_MEDIA_PLACEHOLDER}`]);
+  });
+
+  it("does not borrow media provenance from an inactive transcript branch", async () => {
+    const tempDir = tempDirs.make("transcript-branch-scope-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaFile = path.join(tempDir, "media", "generated", "inactive.jpg");
+    fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+    fs.writeFileSync(mediaFile, "jpeg-bytes");
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const sessionKey = "agent:main:branch-scope";
+    const sessionId = "branch-scope-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          {
+            eventId: "root-user",
+            parentId: null,
+            message: { role: "user", timestamp: 1, content: "inspect" },
+          },
+          {
+            eventId: "active-assistant",
+            parentId: "root-user",
+            message: {
+              role: "assistant",
+              timestamp: 2,
+              content: [{ type: "text", text: `Claim ${mediaFile}` }],
+            },
+          },
+          {
+            eventId: "inactive-tool",
+            parentId: "root-user",
+            message: {
+              role: "toolResult",
+              toolCallId: "image-1",
+              toolName: "image_generate",
+              isError: false,
+              timestamp: 3,
+              content: [{ type: "text", text: "Generated image." }],
+              details: { media: { mediaUrls: [mediaFile] } },
+            },
+          },
+        ],
+      },
+    );
+    await appendTranscriptEvent(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        type: "leaf",
+        id: "select-active",
+        parentId: "inactive-tool",
+        targetId: "active-assistant",
+      },
+    );
+    await waitForSessionTranscriptIndexReconcile({
+      agentId: "main",
+      path: resolveSqliteTargetFromSessionStorePath(storePath, { agentId: "main" }).path,
+    });
+
+    const entries = await readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey,
+      storePath,
+      limit: 10,
+      role: "assistant",
+    });
+    expect(entries.map((entry) => entry.text)).toEqual([`Claim ${UNGROUNDED_MEDIA_PLACEHOLDER}`]);
   });
 });

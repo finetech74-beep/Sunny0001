@@ -42,6 +42,8 @@ const MAX_GROUNDED_PREFIX_PROBES = 32;
 type GroundingOptions = {
   /** Managed media root; defaults to the configured media store dir. */
   mediaDir?: string;
+  /** Exact media paths observed in the current persisted user turn. */
+  allowedPaths?: ReadonlySet<string>;
   /** Grounding probe (regular-file check), injectable for tests. */
   exists?: (candidate: string) => boolean;
   /** Filesystem case semantics; injectable for cross-platform tests. */
@@ -218,6 +220,32 @@ function normalizePathForContainment(value: string): string {
     : normalized.replace(/\/+$/, "");
 }
 
+function isAllowedMediaPath(params: {
+  candidate: string;
+  allowedPaths: ReadonlySet<string>;
+  hostCaseInsensitive: boolean;
+}): boolean {
+  const candidate = normalizePathForContainment(params.candidate);
+  for (const allowedPath of params.allowedPaths) {
+    const allowed = normalizePathForContainment(allowedPath);
+    if (
+      params.hostCaseInsensitive
+        ? candidate.toLowerCase() === allowed.toLowerCase()
+        : candidate === allowed
+    ) {
+      return true;
+    }
+    try {
+      if (realpathSync(params.candidate) === realpathSync(allowedPath)) {
+        return true;
+      }
+    } catch {
+      // Missing or cross-platform-spelled paths use normalized identity only.
+    }
+  }
+  return false;
+}
+
 function findManagedRootForCandidate(params: {
   candidate: string;
   roots: string[];
@@ -263,7 +291,8 @@ function findGroundedQuotedPathEnd(params: {
   if (!managed) {
     return undefined;
   }
-  // Only an existing regular file makes the entire quoted span unambiguous.
+  // Only a turn-authorized existing regular file makes the entire quoted span
+  // unambiguous.
   // Missing paths fall back to conservative tokenization: that removes the
   // absolute reference without guessing where a spaced filename ends.
   return !managed.exactRoot && params.exists(candidate) ? closing : undefined;
@@ -387,9 +416,10 @@ function redactNormalizedAbsoluteCandidates(params: {
 }
 
 /**
- * Redacts absolute managed-media paths in assistant-authored text that do not
- * resolve to a real file. Returns the input unchanged (same reference) when
- * nothing needs redacting so callers can cheaply detect no-ops.
+ * Redacts absolute managed-media paths in assistant-authored text unless the
+ * current persisted user turn observed that exact path and it still resolves
+ * to a contained regular file. Returns the input unchanged (same reference)
+ * when nothing needs redacting so callers can cheaply detect no-ops.
  */
 export function redactUngroundedMediaRefs(text: string, options: GroundingOptions = {}): string {
   if (!text.includes("/") && !text.includes("\\")) {
@@ -415,12 +445,15 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
     options.exists ?? ((candidate: string) => isGroundedRegularFile(candidate, mediaRootReal));
   const hostCaseInsensitive =
     options.caseInsensitivePaths ?? detectCaseInsensitiveFilesystem(mediaDir, mediaRootReal);
+  const allowedPaths = options.allowedPaths ?? new Set<string>();
+  const grounded = (candidate: string) =>
+    isAllowedMediaPath({ candidate, allowedPaths, hostCaseInsensitive }) && exists(candidate);
   const roots = managedMediaRoots(mediaDir, mediaRootReal);
   let result = redactNormalizedAbsoluteCandidates({
     text,
     roots,
     hostCaseInsensitive,
-    exists,
+    exists: grounded,
   });
   for (const root of roots) {
     // Match against the separator-normalized copy; slice tokens from the
@@ -459,7 +492,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
         scanStart: rootEnd,
         roots,
         hostCaseInsensitive,
-        exists,
+        exists: grounded,
       });
       if (groundedQuotedEnd !== undefined) {
         rootPattern.lastIndex = groundedQuotedEnd + 1;
@@ -471,7 +504,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
         scanStart: rootEnd,
         roots,
         hostCaseInsensitive,
-        exists,
+        exists: grounded,
       });
       if (groundedWideEnd !== undefined) {
         rootPattern.lastIndex = groundedWideEnd;
@@ -491,7 +524,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       const containmentRoot = caseInsensitive ? root.toLowerCase() : root;
       const containmentToken = caseInsensitive ? normalizedToken.toLowerCase() : normalizedToken;
       const contained = !exactRootToken && isPathInside(containmentRoot, containmentToken);
-      if (contained && exists(token)) {
+      if (contained && grounded(token)) {
         continue;
       }
       rebuilt += result.slice(cursor, tokenStart) + UNGROUNDED_MEDIA_PLACEHOLDER;
