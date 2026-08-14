@@ -621,6 +621,108 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
     );
   });
 
+  it("paginates past the provenance window for timestamped role reads", async () => {
+    const tempDir = tempDirs.make("transcript-pagination-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const sessionKey = "agent:main:pagination";
+    const sessionId = "pagination-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 1, content: "old question" } },
+          { message: { role: "assistant", timestamp: 2, content: "old answer" } },
+          ...Array.from({ length: 1_001 }, (_, index) => ({
+            message: {
+              role: "user" as const,
+              timestamp: 10_000 + index,
+              content: `newer question ${index}`,
+            },
+          })),
+        ],
+      },
+    );
+
+    const entries = await readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey,
+      storePath,
+      beforeTimestampMs: 3,
+      limit: 1,
+      role: "assistant",
+    });
+    expect(entries.map((entry) => entry.text)).toEqual(["old answer"]);
+  });
+
+  it("redacts media provenance beyond the bounded lookup window", async () => {
+    const tempDir = tempDirs.make("transcript-provenance-window-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaFile = path.join(tempDir, "media", "generated", "old.jpg");
+    fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+    fs.writeFileSync(mediaFile, "jpeg-bytes");
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const sessionKey = "agent:main:provenance-window";
+    const sessionId = "provenance-window-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 1, content: "make an image" } },
+          {
+            message: {
+              role: "toolResult",
+              toolCallId: "image-old",
+              toolName: "image_generate",
+              isError: false,
+              timestamp: 2,
+              content: [{ type: "text", text: "Generated image." }],
+              details: { media: { mediaUrls: [mediaFile] } },
+            },
+          },
+          ...Array.from({ length: 1_001 }, (_, index) => ({
+            message: {
+              role: "toolResult" as const,
+              toolCallId: `unrelated-${index}`,
+              toolName: "noop",
+              isError: false,
+              timestamp: 10 + index,
+              content: [{ type: "text" as const, text: "No media." }],
+            },
+          })),
+          {
+            message: {
+              role: "assistant",
+              timestamp: 20_000,
+              content: [{ type: "text", text: `Claim ${mediaFile}` }],
+            },
+          },
+        ],
+      },
+    );
+
+    const entries = await readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey,
+      storePath,
+      limit: 1,
+      role: "assistant",
+    });
+    expect(entries.map((entry) => entry.text)).toEqual([`Claim ${UNGROUNDED_MEDIA_PLACEHOLDER}`]);
+  });
+
   it("does not let a later tool result ground an earlier assistant path", async () => {
     const tempDir = tempDirs.make("transcript-later-media-");
     process.env.OPENCLAW_STATE_DIR = tempDir;

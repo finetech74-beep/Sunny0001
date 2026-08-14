@@ -266,20 +266,29 @@ function readTranscriptEventMessage(event: unknown): Record<string, unknown> | u
   return event.message;
 }
 
-function appendTurnGroundedMediaPaths(
-  message: Record<string, unknown>,
-  groundedMediaPaths: Set<string>,
-): void {
+function readTurnGroundedMediaPaths(message: Record<string, unknown>): string[] {
   if (message.role !== "toolResult") {
-    return;
+    return [];
   }
+  const groundedMediaPaths: string[] = [];
   for (const mediaUrl of extractToolResultMediaArtifact(message)?.mediaUrls ?? []) {
     const normalized = mediaUrl.trim();
     if (normalized) {
-      groundedMediaPaths.add(normalized);
+      groundedMediaPaths.push(normalized);
     }
   }
+  return groundedMediaPaths;
 }
+
+type RecentConversationSlot = {
+  entry?: SessionRecentConversationText;
+};
+
+type PendingGroundedAssistant = {
+  event: unknown;
+  mediaStartIndex: number;
+  slot: RecentConversationSlot;
+};
 
 async function readRecentUserAssistantTextFromSqliteTranscript(
   scope: SqliteSessionFileMarker,
@@ -295,14 +304,25 @@ async function readRecentUserAssistantTextFromSqliteTranscript(
     if (limit === 0) {
       return [];
     }
-    const selectedEvents: unknown[] = [];
-    let qualifyingMessages = 0;
-    let reachedOldestTurnBoundary = false;
-    for (
-      let offset = 0;
-      !reachedOldestTurnBoundary && offset < MAX_MEDIA_PROVENANCE_MESSAGES;
-      offset += RECENT_TRANSCRIPT_PAGE_SIZE
-    ) {
+    const slots: RecentConversationSlot[] = [];
+    const pendingAssistants: PendingGroundedAssistant[] = [];
+    let turnMediaPaths: string[] = [];
+    let provenanceMessagesScanned = 0;
+
+    const finalizePendingAssistants = () => {
+      for (const pending of pendingAssistants) {
+        pending.slot.entry = parseRecentConversationEvent(pending.event, {
+          ...options,
+          groundedMediaPaths: new Set(turnMediaPaths.slice(pending.mediaStartIndex)),
+        });
+      }
+      pendingAssistants.length = 0;
+      turnMediaPaths = [];
+      provenanceMessagesScanned = 0;
+    };
+
+    let offset = 0;
+    while (slots.length < limit || pendingAssistants.length > 0) {
       const page = readSessionTranscriptMessageEventPage(readScope, {
         maxMessages: RECENT_TRANSCRIPT_PAGE_SIZE,
         offset,
@@ -310,44 +330,59 @@ async function readRecentUserAssistantTextFromSqliteTranscript(
       if (page.events.length === 0) {
         break;
       }
-      selectedEvents.unshift(...page.events.map((event) => event.event));
+      offset += page.events.length;
       for (const event of page.events.toReversed()) {
-        const entry = parseRecentConversationEvent(event.event, {
-          ...options,
-          groundedMediaPaths: NO_GROUNDED_MEDIA_PATHS,
-        });
-        if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
-          qualifyingMessages += 1;
+        const message = readTranscriptEventMessage(event.event);
+        if (!message) {
+          continue;
         }
-        if (
-          qualifyingMessages >= limit &&
-          readTranscriptEventMessage(event.event)?.role === "user"
-        ) {
-          reachedOldestTurnBoundary = true;
+
+        if (message.role === "user") {
+          // User messages delimit turns. Finalize newer assistants before the
+          // boundary so media from an older turn can never authorize them.
+          finalizePendingAssistants();
+          const entry = parseRecentConversationEvent(event.event, options);
+          if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
+            slots.push({ entry });
+          }
+        } else {
+          if (pendingAssistants.length > 0) {
+            provenanceMessagesScanned += 1;
+            turnMediaPaths.push(...readTurnGroundedMediaPaths(message));
+            if (provenanceMessagesScanned >= MAX_MEDIA_PROVENANCE_MESSAGES) {
+              // Result pagination is unbounded by this safety window. Only
+              // provenance lookup stops here; older paths fail closed.
+              finalizePendingAssistants();
+            }
+          }
+
+          if (message.role === "assistant" && slots.length < limit) {
+            const entry = parseRecentConversationEvent(event.event, {
+              ...options,
+              groundedMediaPaths: NO_GROUNDED_MEDIA_PATHS,
+            });
+            if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
+              const slot: RecentConversationSlot = {};
+              slots.push(slot);
+              pendingAssistants.push({
+                event: event.event,
+                mediaStartIndex: turnMediaPaths.length,
+                slot,
+              });
+            }
+          }
+        }
+
+        if (slots.length >= limit && pendingAssistants.length === 0) {
           break;
         }
       }
     }
-    const groundedMediaPaths = new Set<string>();
-    const recent: SessionRecentConversationText[] = [];
-    for (const event of selectedEvents) {
-      const message = readTranscriptEventMessage(event);
-      // These rows already belong to the active branch. A user message starts
-      // the next turn, so earlier or sibling media cannot authorize its reply.
-      if (message?.role === "user") {
-        groundedMediaPaths.clear();
-      } else if (message) {
-        appendTurnGroundedMediaPaths(message, groundedMediaPaths);
-      }
-      const entry = parseRecentConversationEvent(event, {
-        ...options,
-        groundedMediaPaths,
-      });
-      if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
-        recent.push(entry);
-      }
-    }
-    return recent.slice(-limit);
+    finalizePendingAssistants();
+    return slots
+      .flatMap((slot) => (slot.entry ? [slot.entry] : []))
+      .slice(0, limit)
+      .toReversed();
   } catch (error) {
     if (isSessionTranscriptProjectionUnavailableError(error)) {
       return [];
