@@ -92,7 +92,6 @@ describe("redactUngroundedMediaRefs", () => {
     ["before a quote", '" next'],
     ["before a bracket", ") next"],
     ["before sentence punctuation", ". next"],
-    ["before punctuation without whitespace", ",next"],
   ])("redacts the exact managed-media root %s and preserves delimiter bytes", (_name, suffix) => {
     const text = `IMAGE:${mediaDir}${suffix}`;
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: () => true })).toBe(
@@ -114,6 +113,17 @@ describe("redactUngroundedMediaRefs", () => {
   it("does not treat a longer root-prefixed word as a managed-media token", () => {
     const text = `backup ${mediaDir}-backup is not a media reference`;
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
+  });
+
+  it("does not treat a sibling filename as the exact managed-media root", () => {
+    const text = `backup ${mediaDir}.jpg is not a media reference`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
+  });
+
+  it("grounds normalized candidates whose parent traversal resolves into the media root", () => {
+    const text = "IMAGE:/managed/state/agents/../media/fake.jpg looks great.";
+    const redacted = redactUngroundedMediaRefs(text, { mediaDir, exists: never });
+    expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
   });
 
   it("redacts the complete descendant path when the managed root contains a space", () => {

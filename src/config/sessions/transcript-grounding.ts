@@ -53,6 +53,14 @@ function managedRootRegExpSource(root: string): string {
   return root.split("/").map(escapeRegExp).join("/+(?:\\./)*");
 }
 
+function isProsePunctuationBoundary(text: string, index: number): boolean {
+  if (!PATH_TRAILING_PUNCTUATION.test(text.charAt(index))) {
+    return false;
+  }
+  const next = text.charAt(index + 1);
+  return next === "" || PATH_TOKEN_END.test(next);
+}
+
 // Grounded means "usable attachment": mirror the media store contract
 // (openMediaStore opens root-scoped with symlinks:"reject" and returns a
 // realPath), so a directory, special file, or symlink at the path is redacted.
@@ -132,6 +140,85 @@ function trimTrailingPunctuation(token: string): string {
   return token.replace(/[.,;:!?]+$/, "");
 }
 
+function isWindowsStylePath(value: string): boolean {
+  return /^[a-z]:\//i.test(value) || value.startsWith("//");
+}
+
+function normalizePathForContainment(value: string): string {
+  return path.posix.normalize(normalizeSeparators(value));
+}
+
+function findManagedRootForCandidate(params: {
+  candidate: string;
+  roots: string[];
+  hostCaseInsensitive: boolean;
+}): { exactRoot: boolean } | undefined {
+  const normalizedCandidate = normalizePathForContainment(params.candidate);
+  for (const root of params.roots) {
+    const normalizedRoot = normalizePathForContainment(root);
+    const caseInsensitive = isWindowsStylePath(root) || params.hostCaseInsensitive;
+    const containmentRoot = caseInsensitive ? normalizedRoot.toLowerCase() : normalizedRoot;
+    const containmentCandidate = caseInsensitive
+      ? normalizedCandidate.toLowerCase()
+      : normalizedCandidate;
+    if (isPathInside(containmentRoot, containmentCandidate)) {
+      return { exactRoot: containmentCandidate === containmentRoot };
+    }
+  }
+  return undefined;
+}
+
+// Literal root matching is necessary for managed roots containing spaces, but
+// normalized aliases can hide that spelling behind `..`. Scan unquoted
+// absolute tokens separately, normalize them, then apply the same containment
+// and regular-file policy.
+function redactNormalizedAbsoluteCandidates(params: {
+  text: string;
+  roots: string[];
+  hostCaseInsensitive: boolean;
+  exists: (candidate: string) => boolean;
+}): string {
+  const searchText = normalizeSeparators(params.text);
+  const absoluteStartPattern = /(?<![\w./-])(?:[a-z]:\/+|\/+)/gi;
+  let match: RegExpExecArray | null;
+  let rebuilt = "";
+  let cursor = 0;
+  let changed = false;
+  while ((match = absoluteStartPattern.exec(searchText)) !== null) {
+    const tokenStart = match.index;
+    if (tokenStart < cursor || !isPathTokenStart(searchText, tokenStart)) {
+      continue;
+    }
+    const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length);
+    const token = trimTrailingPunctuation(params.text.slice(tokenStart, scannedEnd));
+    const tokenEnd = tokenStart + token.length;
+    const managed = findManagedRootForCandidate({
+      candidate: token,
+      roots: params.roots,
+      hostCaseInsensitive: params.hostCaseInsensitive,
+    });
+    if (!managed) {
+      continue;
+    }
+    // `/media.jpg` is a sibling filename, not the media root followed by
+    // punctuation. Exact-root punctuation needs a visible prose boundary.
+    if (
+      managed.exactRoot &&
+      PATH_TRAILING_PUNCTUATION.test(searchText.charAt(tokenEnd)) &&
+      !isProsePunctuationBoundary(searchText, tokenEnd)
+    ) {
+      continue;
+    }
+    if (!managed.exactRoot && params.exists(token)) {
+      continue;
+    }
+    rebuilt += params.text.slice(cursor, tokenStart) + UNGROUNDED_MEDIA_PLACEHOLDER;
+    cursor = tokenEnd;
+    changed = true;
+  }
+  return changed ? rebuilt + params.text.slice(cursor) : params.text;
+}
+
 /**
  * Redacts absolute managed-media paths in assistant-authored text that do not
  * resolve to a real file. Returns the input unchanged (same reference) when
@@ -161,13 +248,18 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
     options.exists ?? ((candidate: string) => isGroundedRegularFile(candidate, mediaRootReal));
   const hostCaseInsensitive =
     options.caseInsensitivePaths ?? (process.platform === "darwin" || process.platform === "win32");
-  let result = text;
-  for (const root of managedMediaRoots(mediaDir, mediaRootReal)) {
+  const roots = managedMediaRoots(mediaDir, mediaRootReal);
+  let result = redactNormalizedAbsoluteCandidates({
+    text,
+    roots,
+    hostCaseInsensitive,
+    exists,
+  });
+  for (const root of roots) {
     // Match against the separator-normalized copy; slice tokens from the
     // original so redaction and fs probes see the authored spelling.
     const searchText = normalizeSeparators(result);
-    const windowsStyleRoot = /^[a-z]:\//i.test(root) || root.startsWith("//");
-    const caseInsensitive = windowsStyleRoot || hostCaseInsensitive;
+    const caseInsensitive = isWindowsStylePath(root) || hostCaseInsensitive;
     // Default macOS and Windows filesystems resolve path casing
     // case-insensitively. Root matching and containment must agree so casing
     // can neither bypass grounding nor push a real file outside its root.
@@ -186,7 +278,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       const exactRootToken =
         afterRoot === "" ||
         PATH_TOKEN_END.test(afterRoot) ||
-        PATH_TRAILING_PUNCTUATION.test(afterRoot);
+        isProsePunctuationBoundary(searchText, rootEnd);
       // A managed root is a token only when it is exact or starts a descendant.
       // Do not redact longer path/word prefixes such as "media-backup".
       if (afterRoot !== "/" && !exactRootToken) {
