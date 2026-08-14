@@ -102,6 +102,17 @@ function normalizeSeparators(value: string): string {
   return value.replaceAll("\\", "/");
 }
 
+// Windows extended-length paths retain ordinary drive/UNC identity after the
+// namespace prefix. Strip only those two filesystem forms for matching; keep
+// the authored spelling for the actual file probe.
+function normalizeWindowsNamespacePrefix(value: string): string {
+  const normalized = normalizeSeparators(value);
+  if (/^\/\/\?\/unc\//i.test(normalized)) {
+    return `//${normalized.slice("//?/UNC/".length)}`;
+  }
+  return /^\/\/\?\/[a-z]:\//i.test(normalized) ? normalized.slice("//?/".length) : normalized;
+}
+
 // Managed paths can use either the configured root spelling or its canonical
 // realpath (including macOS's /var -> /private/var twin). Match all aliases so
 // a symlinked state/config root cannot move fabricated refs outside the scan.
@@ -228,10 +239,14 @@ function detectCaseInsensitiveFilesystem(mediaDir: string, mediaRootReal: string
 }
 
 function normalizePathForContainment(value: string): string {
-  const normalized = path.posix.normalize(normalizeSeparators(value));
+  const normalized = path.posix.normalize(normalizeWindowsNamespacePrefix(value));
   return normalized === "/" || /^[a-z]:\/$/i.test(normalized)
     ? normalized
     : normalized.replace(/\/+$/, "");
+}
+
+function isNormalizedPathInside(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
 function isAllowedMediaPath(params: {
@@ -273,7 +288,7 @@ function findManagedRootForCandidate(params: {
     const containmentCandidate = caseInsensitive
       ? normalizedCandidate.toLowerCase()
       : normalizedCandidate;
-    if (isPathInside(containmentRoot, containmentCandidate)) {
+    if (isNormalizedPathInside(containmentRoot, containmentCandidate)) {
       return { exactRoot: containmentCandidate === containmentRoot };
     }
   }
@@ -330,7 +345,11 @@ function findGroundedWidePathEnd(params: {
     index > params.scanStart && candidateEnds.length <= MAX_GROUNDED_PREFIX_PROBES;
     index -= 1
   ) {
-    if (PATH_WRAPPER_OR_PROSE_BOUNDARY.test(params.text.charAt(index))) {
+    const noSpaceSentenceBoundary =
+      params.text.charAt(index) === "." &&
+      /\p{Lu}/u.test(params.text.charAt(index + 1)) &&
+      /\p{Ll}/u.test(params.text.charAt(index + 2));
+    if (PATH_WRAPPER_OR_PROSE_BOUNDARY.test(params.text.charAt(index)) || noSpaceSentenceBoundary) {
       candidateEnds.push(index);
     }
   }
@@ -361,7 +380,7 @@ function redactNormalizedAbsoluteCandidates(params: {
   exists: (candidate: string) => boolean;
 }): string {
   const searchText = normalizeSeparators(params.text);
-  const absoluteStartPattern = /(?<![\w./-])(?:[a-z]:\/+|\/+)/gi;
+  const absoluteStartPattern = /(?<![\w./-])(?:\/\/\?\/(?:unc\/|[a-z]:\/+)|[a-z]:\/+|\/+)/gi;
   let match: RegExpExecArray | null;
   let rebuilt = "";
   let cursor = 0;

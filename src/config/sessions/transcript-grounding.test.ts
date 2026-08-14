@@ -91,6 +91,18 @@ describe("redactUngroundedMediaRefs", () => {
     ).toBe(text);
   });
 
+  it("keeps a grounded path before a no-space sentence at end of text", () => {
+    const real = `${mediaDir}/inbound/photo.jpg`;
+    const text = `${real}.Next`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir,
+        allowedPaths: allowed(real),
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(text);
+  });
+
   it("does not ground a nonexistent filename merely because its prefix exists", () => {
     const realPrefix = `${mediaDir}/inbound/real.jpg`;
     const fabricated = `${realPrefix}.fake`;
@@ -351,6 +363,32 @@ describe("redactUngroundedMediaRefs", () => {
     const text = "IMAGE:C:\\Users\\bot\\state\\media\\fake.png looks great.";
     const redacted = redactUngroundedMediaRefs(text, { mediaDir: winDir, exists: never });
     expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
+  it("redacts a Windows extended-length alias of the managed root", () => {
+    const winDir = String.raw`C:\Users\bot\state\media`;
+    const text = String.raw`IMAGE:\\?\C:\Users\bot\state\media\fake.png looks great.`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: winDir,
+        exists: never,
+        caseInsensitivePaths: true,
+      }),
+    ).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
+  it("keeps a grounded Windows extended-length managed path", () => {
+    const winDir = String.raw`C:\Users\bot\state\media`;
+    const real = String.raw`\\?\C:\Users\bot\state\media\real.png`;
+    const text = `IMAGE:${real}`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir: winDir,
+        allowedPaths: allowed(real),
+        exists: (candidate) => candidate === real,
+        caseInsensitivePaths: true,
+      }),
+    ).toBe(text);
   });
 
   it("matches Windows-spelled managed paths case-insensitively", () => {
