@@ -33,9 +33,11 @@ const PATH_TRAILING_PUNCTUATION = /[.,;:!?]/;
 // Periods are valid and common inside filenames, but the remaining sentence
 // punctuation is a stronger prose boundary than a path character.
 const PATH_DESCENDANT_PUNCTUATION = /[,;:!?\u2012-\u2015\u2026]/;
+const PATH_WRAPPER_OR_PROSE_BOUNDARY = /[)\]}*.,;:!?\u2012-\u2015\u2026]/;
 // Filesystem path limits are lower on supported hosts. This cap also prevents
 // repeated absolute-looking tokens from rescanning an unbounded transcript.
 const MAX_MEDIA_PATH_TOKEN_CHARS = 4096;
+const MAX_GROUNDED_PREFIX_PROBES = 32;
 
 type GroundingOptions = {
   /** Managed media root; defaults to the configured media store dir. */
@@ -210,7 +212,10 @@ function detectCaseInsensitiveFilesystem(mediaDir: string, mediaRootReal: string
 }
 
 function normalizePathForContainment(value: string): string {
-  return path.posix.normalize(normalizeSeparators(value));
+  const normalized = path.posix.normalize(normalizeSeparators(value));
+  return normalized === "/" || /^[a-z]:\/$/i.test(normalized)
+    ? normalized
+    : normalized.replace(/\/+$/, "");
 }
 
 function findManagedRootForCandidate(params: {
@@ -276,13 +281,30 @@ function findGroundedWidePathEnd(params: {
   if (wideEnd === undefined) {
     return undefined;
   }
-  const candidate = trimTrailingPunctuation(params.text.slice(params.tokenStart, wideEnd));
-  const managed = findManagedRootForCandidate({
-    candidate,
-    roots: params.roots,
-    hostCaseInsensitive: params.hostCaseInsensitive,
-  });
-  return managed && !managed.exactRoot && params.exists(candidate) ? wideEnd : undefined;
+  const candidateEnds = [wideEnd];
+  for (
+    let index = wideEnd - 1;
+    index > params.scanStart && candidateEnds.length <= MAX_GROUNDED_PREFIX_PROBES;
+    index -= 1
+  ) {
+    if (PATH_WRAPPER_OR_PROSE_BOUNDARY.test(params.text.charAt(index))) {
+      candidateEnds.push(index);
+    }
+  }
+  for (const candidateEnd of candidateEnds) {
+    const rawCandidate = params.text.slice(params.tokenStart, candidateEnd);
+    const candidate =
+      candidateEnd === wideEnd ? trimTrailingPunctuation(rawCandidate) : rawCandidate;
+    const managed = findManagedRootForCandidate({
+      candidate,
+      roots: params.roots,
+      hostCaseInsensitive: params.hostCaseInsensitive,
+    });
+    if (managed && !managed.exactRoot && params.exists(candidate)) {
+      return params.tokenStart + candidate.length;
+    }
+  }
+  return undefined;
 }
 
 // Literal root matching is necessary for managed roots containing spaces, but

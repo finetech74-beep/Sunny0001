@@ -45,6 +45,30 @@ describe("redactUngroundedMediaRefs", () => {
     },
   );
 
+  it.each([
+    ["parentheses", (real: string) => `See (${real})`, (real: string) => `See (${real})`],
+    ["bold Markdown", (real: string) => `See **${real}**`, (real: string) => `See **${real}**`],
+  ])("keeps a grounded path wrapped in %s", (_name, render, expected) => {
+    const real = `${mediaDir}/inbound/photo(1).jpg`;
+    expect(
+      redactUngroundedMediaRefs(render(real), {
+        mediaDir,
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(expected(real));
+  });
+
+  it("keeps a grounded extensionless path before a no-space sentence", () => {
+    const real = `${mediaDir}/inbound/photo`;
+    const text = `${real}.Next sentence`;
+    expect(
+      redactUngroundedMediaRefs(text, {
+        mediaDir,
+        exists: (candidate) => candidate === real,
+      }),
+    ).toBe(text);
+  });
+
   it("does not let repeated absolute-looking tokens trigger unbounded wide scans", () => {
     const text = Array.from({ length: 2_000 }, (_, index) => `:/outside-${index},`).join("");
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(text);
