@@ -29,6 +29,9 @@ const PATH_TOKEN_END = /[\s"'`<>)\]}]/;
 // replacement. Descendant tokens consume it first, then trim it below, which
 // preserves the same authored bytes for both token shapes.
 const PATH_TRAILING_PUNCTUATION = /[.,;:!?]/;
+// Periods are valid and common inside filenames, but the remaining sentence
+// punctuation is a stronger prose boundary than a path character.
+const PATH_DESCENDANT_PUNCTUATION = /[,;:!?]/;
 
 type GroundingOptions = {
   /** Managed media root; defaults to the configured media store dir. */
@@ -41,6 +44,13 @@ type GroundingOptions = {
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function managedRootRegExpSource(root: string): string {
+  // A filesystem-equivalent `./` segment (or redundant separator) can appear
+  // between any root component. Match that spelling before containment and
+  // the file probe evaluate the authored candidate.
+  return root.split("/").map(escapeRegExp).join("/+(?:\\./)*");
 }
 
 // Grounded means "usable attachment": mirror the media store contract
@@ -109,7 +119,8 @@ function isPathTokenStart(text: string, index: number): boolean {
 
 function findPathTokenEnd(text: string, start: number): number {
   for (let i = start; i < text.length; i += 1) {
-    if (PATH_TOKEN_END.test(text.charAt(i))) {
+    const char = text.charAt(i);
+    if (PATH_TOKEN_END.test(char) || PATH_DESCENDANT_PUNCTUATION.test(char)) {
       return i;
     }
   }
@@ -160,7 +171,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
     // Default macOS and Windows filesystems resolve path casing
     // case-insensitively. Root matching and containment must agree so casing
     // can neither bypass grounding nor push a real file outside its root.
-    const rootPattern = new RegExp(escapeRegExp(root), caseInsensitive ? "gi" : "g");
+    const rootPattern = new RegExp(managedRootRegExpSource(root), caseInsensitive ? "gi" : "g");
     let match: RegExpExecArray | null;
     let rebuilt = "";
     let cursor = 0;
@@ -170,7 +181,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       if (tokenStart < cursor || !isPathTokenStart(searchText, tokenStart)) {
         continue;
       }
-      const rootEnd = tokenStart + root.length;
+      const rootEnd = tokenStart + match[0].length;
       const afterRoot = searchText.charAt(rootEnd);
       const exactRootToken =
         afterRoot === "" ||

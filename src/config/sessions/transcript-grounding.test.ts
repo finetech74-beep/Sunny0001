@@ -54,6 +54,18 @@ describe("redactUngroundedMediaRefs", () => {
     expect(redacted).toBe(`I attached ${UNGROUNDED_MEDIA_PLACEHOLDER}.`);
   });
 
+  it("preserves punctuation-delimited prose after a descendant path", () => {
+    const text = `See ${mediaDir}/fake.jpg,then continue`;
+    const redacted = redactUngroundedMediaRefs(text, { mediaDir, exists: never });
+    expect(redacted).toBe(`See ${UNGROUNDED_MEDIA_PLACEHOLDER},then continue`);
+  });
+
+  it("grounds a path with filesystem-equivalent dot segments inside the managed root", () => {
+    const text = "IMAGE:/managed/state/./media/fake.jpg looks great.";
+    const redacted = redactUngroundedMediaRefs(text, { mediaDir, exists: never });
+    expect(redacted).toBe(`IMAGE:${UNGROUNDED_MEDIA_PLACEHOLDER} looks great.`);
+  });
+
   it("treats a directory at the referenced path as ungrounded", () => {
     const tempDir = tempDirs.make("grounding-probe-");
     const dirRef = path.join(tempDir, "fake-dir.jpg");
