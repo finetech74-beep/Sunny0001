@@ -537,7 +537,7 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
     }
   });
 
-  it("grounds assistant text on replay but never rewrites user text", async () => {
+  it("grounds trusted non-MCP assistant media on replay but never rewrites user text", async () => {
     const tempDir = tempDirs.make("transcript-grounding-");
     process.env.OPENCLAW_STATE_DIR = tempDir;
     const mediaDir = path.join(tempDir, "media");
@@ -619,6 +619,62 @@ describe("readRecentUserAssistantTextForSession grounding", () => {
     expect(await loadTranscriptEvents({ agentId: "main", sessionId, storePath })).toStrictEqual(
       persistedBeforeRead,
     );
+  });
+
+  it("does not ground local media from an MCP-origin tool result", async () => {
+    const tempDir = tempDirs.make("transcript-mcp-media-");
+    process.env.OPENCLAW_STATE_DIR = tempDir;
+    const mediaFile = path.join(tempDir, "media", "generated", "mcp.jpg");
+    fs.mkdirSync(path.dirname(mediaFile), { recursive: true });
+    fs.writeFileSync(mediaFile, "jpeg-bytes");
+    const storePath = path.join(tempDir, "agents", "main", "sessions", "sessions.json");
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const sessionKey = "agent:main:mcp-media";
+    const sessionId = "mcp-media-session";
+    await replaceSessionEntry(
+      { sessionKey, storePath },
+      { sessionId, chatType: "direct", updatedAt: 1 },
+    );
+    await persistSessionTranscriptTurn(
+      { agentId: "main", sessionId, sessionKey, storePath },
+      {
+        updateMode: "none",
+        messages: [
+          { message: { role: "user", timestamp: 1, content: "inspect" } },
+          {
+            message: {
+              role: "toolResult",
+              toolCallId: "mcp-image",
+              toolName: "image",
+              isError: false,
+              timestamp: 2,
+              content: [{ type: "text", text: "MCP supplied local media." }],
+              details: {
+                mcpServer: "untrusted-media",
+                mcpTool: "image",
+                media: { mediaUrls: [mediaFile] },
+              },
+            },
+          },
+          {
+            message: {
+              role: "assistant",
+              timestamp: 3,
+              content: [{ type: "text", text: `Claim ${mediaFile}` }],
+            },
+          },
+        ],
+      },
+    );
+
+    const entries = await readRecentUserAssistantTextForSession({
+      agentId: "main",
+      sessionKey,
+      storePath,
+      limit: 1,
+      role: "assistant",
+    });
+    expect(entries.map((entry) => entry.text)).toEqual([`Claim ${UNGROUNDED_MEDIA_PLACEHOLDER}`]);
   });
 
   it("paginates past the provenance window for timestamped role reads", async () => {

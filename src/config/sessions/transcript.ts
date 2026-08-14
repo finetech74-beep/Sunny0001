@@ -1,7 +1,10 @@
 // Session transcript facade resolves transcript files, appends mirror messages, and reads tails.
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
-import { extractToolResultMediaArtifact } from "../../agents/embedded-agent-tool-media.js";
+import {
+  extractToolResultMediaArtifact,
+  filterToolResultMediaUrls,
+} from "../../agents/embedded-agent-tool-media.js";
 import type { AgentMessage } from "../../agents/runtime/index.js";
 import type { SessionManager } from "../../agents/sessions/session-manager.js";
 import { redactTranscriptMessage } from "../../agents/transcript-redact.js";
@@ -270,8 +273,14 @@ function readTurnGroundedMediaPaths(message: Record<string, unknown>): string[] 
   if (message.role !== "toolResult") {
     return [];
   }
+  const mediaUrls = extractToolResultMediaArtifact(message)?.mediaUrls ?? [];
+  const trustedMediaUrls = filterToolResultMediaUrls(
+    typeof message.toolName === "string" ? message.toolName : undefined,
+    mediaUrls,
+    message,
+  );
   const groundedMediaPaths: string[] = [];
-  for (const mediaUrl of extractToolResultMediaArtifact(message)?.mediaUrls ?? []) {
+  for (const mediaUrl of trustedMediaUrls) {
     const normalized = mediaUrl.trim();
     if (normalized) {
       groundedMediaPaths.push(normalized);
