@@ -131,7 +131,8 @@ function isPathTokenStart(text: string, index: number): boolean {
 }
 
 function findPathTokenEnd(text: string, start: number): number {
-  for (let i = start; i < text.length; i += 1) {
+  const limit = Math.min(text.length, start + MAX_MEDIA_PATH_TOKEN_CHARS);
+  for (let i = start; i < limit; i += 1) {
     const char = text.charAt(i);
     const next = text.charAt(i + 1);
     const periodEndsSentence =
@@ -140,7 +141,7 @@ function findPathTokenEnd(text: string, start: number): number {
       return i;
     }
   }
-  return text.length;
+  return limit;
 }
 
 function findWidePathTokenEnd(text: string, start: number): number | undefined {
@@ -330,6 +331,9 @@ function redactNormalizedAbsoluteCandidates(params: {
       continue;
     }
     const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length);
+    // This candidate window has already been classified. Advancing prevents
+    // repeated absolute-looking fragments from rescanning the same suffix.
+    absoluteStartPattern.lastIndex = Math.max(absoluteStartPattern.lastIndex, scannedEnd);
     const scannedToken = params.text.slice(tokenStart, scannedEnd);
     const token = trimTrailingPunctuation(scannedToken);
     const tokenEnd = tokenStart + token.length;
