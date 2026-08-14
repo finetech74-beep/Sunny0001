@@ -164,11 +164,11 @@ describe("redactUngroundedMediaRefs", () => {
     ).toBe(text);
   });
 
-  it("redacts a complete quoted descendant whose filename contains a space", () => {
+  it("removes the absolute prefix from a missing quoted path without guessing across spaces", () => {
     const fake = `${mediaDir}/inbound/fake photo.jpg`;
     const text = `See "${fake}" here.`;
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
-      `See "${UNGROUNDED_MEDIA_PLACEHOLDER}" here.`,
+      `See "${UNGROUNDED_MEDIA_PLACEHOLDER} photo.jpg" here.`,
     );
   });
 
@@ -177,6 +177,26 @@ describe("redactUngroundedMediaRefs", () => {
     const text = `The error was "${fake} not found".`;
     expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
       `The error was "${UNGROUNDED_MEDIA_PLACEHOLDER} not found".`,
+    );
+  });
+
+  it("preserves quoted prose even when it ends with another filename", () => {
+    const fake = `${mediaDir}/inbound/missing.jpg`;
+    const text = `The error was "${fake} was renamed to old.png".`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
+      `The error was "${UNGROUNDED_MEDIA_PLACEHOLDER} was renamed to old.png".`,
+    );
+  });
+
+  it.each([
+    ["an em dash", "—this image is missing"],
+    ["an en dash", "–this image is missing"],
+    ["a no-space sentence", ".That's missing"],
+  ])("preserves prose after a descendant separated by %s", (_name, suffix) => {
+    const fake = `${mediaDir}/inbound/fake.jpg`;
+    const text = `${fake}${suffix}`;
+    expect(redactUngroundedMediaRefs(text, { mediaDir, exists: never })).toBe(
+      `${UNGROUNDED_MEDIA_PLACEHOLDER}${suffix}`,
     );
   });
 

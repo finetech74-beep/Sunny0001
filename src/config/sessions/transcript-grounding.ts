@@ -31,7 +31,7 @@ const PATH_TOKEN_END = /[\s"'`<>)\]}]/;
 const PATH_TRAILING_PUNCTUATION = /[.,;:!?]/;
 // Periods are valid and common inside filenames, but the remaining sentence
 // punctuation is a stronger prose boundary than a path character.
-const PATH_DESCENDANT_PUNCTUATION = /[,;:!?]/;
+const PATH_DESCENDANT_PUNCTUATION = /[,;:!?\u2012-\u2015\u2026]/;
 
 type GroundingOptions = {
   /** Managed media root; defaults to the configured media store dir. */
@@ -129,7 +129,10 @@ function isPathTokenStart(text: string, index: number): boolean {
 function findPathTokenEnd(text: string, start: number): number {
   for (let i = start; i < text.length; i += 1) {
     const char = text.charAt(i);
-    if (PATH_TOKEN_END.test(char) || PATH_DESCENDANT_PUNCTUATION.test(char)) {
+    const next = text.charAt(i + 1);
+    const periodEndsSentence =
+      char === "." && /\.[a-z0-9]{1,10}$/i.test(text.slice(start, i)) && /[A-Z]/.test(next);
+    if (PATH_TOKEN_END.test(char) || PATH_DESCENDANT_PUNCTUATION.test(char) || periodEndsSentence) {
       return i;
     }
   }
@@ -210,7 +213,7 @@ function findManagedRootForCandidate(params: {
   return undefined;
 }
 
-function findQuotedPathEnd(params: {
+function findGroundedQuotedPathEnd(params: {
   text: string;
   tokenStart: number;
   scanStart: number;
@@ -235,12 +238,10 @@ function findQuotedPathEnd(params: {
   if (!managed) {
     return undefined;
   }
-  // A quoted existing path is unambiguous. For a fabricated path, a terminal
-  // extension distinguishes a spaced filename from quoted prose such as
-  // "missing.jpg not found"; otherwise fall back to whitespace tokenization.
-  return managed.exactRoot || params.exists(candidate) || /\.[a-z0-9]{1,10}$/i.test(candidate)
-    ? closing
-    : undefined;
+  // Only an existing regular file makes the entire quoted span unambiguous.
+  // Missing paths fall back to conservative tokenization: that removes the
+  // absolute reference without guessing where a spaced filename ends.
+  return !managed.exactRoot && params.exists(candidate) ? closing : undefined;
 }
 
 // Literal root matching is necessary for managed roots containing spaces, but
@@ -264,7 +265,7 @@ function redactNormalizedAbsoluteCandidates(params: {
     if (tokenStart < cursor || !isPathTokenStart(searchText, tokenStart)) {
       continue;
     }
-    const quotedEnd = findQuotedPathEnd({
+    const groundedQuotedEnd = findGroundedQuotedPathEnd({
       text: params.text,
       tokenStart,
       scanStart: tokenStart + match[0].length,
@@ -272,9 +273,13 @@ function redactNormalizedAbsoluteCandidates(params: {
       hostCaseInsensitive: params.hostCaseInsensitive,
       exists: params.exists,
     });
-    const scannedEnd = quotedEnd ?? findPathTokenEnd(searchText, tokenStart + match[0].length);
+    if (groundedQuotedEnd !== undefined) {
+      absoluteStartPattern.lastIndex = groundedQuotedEnd + 1;
+      continue;
+    }
+    const scannedEnd = findPathTokenEnd(searchText, tokenStart + match[0].length);
     const scannedToken = params.text.slice(tokenStart, scannedEnd);
-    const token = quotedEnd === undefined ? trimTrailingPunctuation(scannedToken) : scannedToken;
+    const token = trimTrailingPunctuation(scannedToken);
     const tokenEnd = tokenStart + token.length;
     const managed = findManagedRootForCandidate({
       candidate: token,
@@ -370,7 +375,7 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
       // Delimiters inside the configured root (for example a state dir with a
       // space) are already part of the matched prefix. Scan only the suffix so
       // redaction cannot split the root and leave a fabricated path fragment.
-      const quotedEnd = findQuotedPathEnd({
+      const groundedQuotedEnd = findGroundedQuotedPathEnd({
         text: result,
         tokenStart,
         scanStart: rootEnd,
@@ -378,11 +383,13 @@ export function redactUngroundedMediaRefs(text: string, options: GroundingOption
         hostCaseInsensitive,
         exists,
       });
-      const tokenEnd = exactRootToken
-        ? rootEnd
-        : (quotedEnd ?? findPathTokenEnd(searchText, rootEnd));
+      if (groundedQuotedEnd !== undefined) {
+        rootPattern.lastIndex = groundedQuotedEnd + 1;
+        continue;
+      }
+      const tokenEnd = exactRootToken ? rootEnd : findPathTokenEnd(searchText, rootEnd);
       const scannedToken = result.slice(tokenStart, tokenEnd);
-      const token = quotedEnd === undefined ? trimTrailingPunctuation(scannedToken) : scannedToken;
+      const token = trimTrailingPunctuation(scannedToken);
       const normalizedToken = normalizeSeparators(token);
       // A token can start with the managed-media root yet use ".." to resolve
       // OUTSIDE it (e.g. "<mediaDir>/../../etc/passwd"). exists() would then
