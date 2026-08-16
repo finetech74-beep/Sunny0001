@@ -22,13 +22,20 @@ import { SessionManager } from "./session-manager.js";
 import { SettingsManager } from "./settings-manager.js";
 
 const tempRoots: string[] = [];
+// Preserve any ambient provider key so this file's placeholder never leaks:
+// a later test in the same worker must see the same env it started with.
+const originalOpenAiApiKey = process.env.OPENAI_API_KEY;
 beforeEach(() => {
   // The local SSE upstream ignores auth; a placeholder key satisfies the
   // transport's provider-key gate so the request actually reaches baseUrl.
   process.env.OPENAI_API_KEY = "sk-fake-local";
 });
 afterEach(() => {
-  delete process.env.OPENAI_API_KEY;
+  if (originalOpenAiApiKey === undefined) {
+    delete process.env.OPENAI_API_KEY;
+  } else {
+    process.env.OPENAI_API_KEY = originalOpenAiApiKey;
+  }
 });
 afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
