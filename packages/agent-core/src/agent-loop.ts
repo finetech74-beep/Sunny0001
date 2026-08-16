@@ -1401,10 +1401,19 @@ function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): b
 // error-batch guard, or three interruptions in a row would misreport the run
 // as "ended in errors". Real executions in the same batch still count.
 function isSteeringSkippedFinalized(finalized: FinalizedToolCallOutcome): boolean {
-  const details = finalized.result.details as
-    | { status?: string; deniedReason?: string }
-    | undefined;
-  return details?.status === "skipped" && details?.deniedReason === "steering";
+  const details = finalized.result.details;
+  if (typeof details !== "object" || details === null) {
+    return false;
+  }
+  // Steering interruptions complete the unstarted tail as synthetic error
+  // results produced by createErrorToolResult with `deniedReason: "steering"`;
+  // the `in` checks narrow the read to that marker without casting.
+  return (
+    "status" in details &&
+    "deniedReason" in details &&
+    details.status === "skipped" &&
+    details.deniedReason === "steering"
+  );
 }
 
 function allErrorOfBatch(finalizedCalls: FinalizedToolCallOutcome[]): boolean {

@@ -5,6 +5,7 @@ import {
   WORKER_LOOP_GUARD_PROTOCOL_FEATURE,
 } from "../../../packages/gateway-protocol/src/schema/worker-admission.js";
 import { createDeferred } from "../../../test/helpers/promise.js";
+import type { SessionPlacementTurnParams } from "../../agents/session-placement-admission.js";
 import { makeAgentAssistantMessage } from "../../agents/test-helpers/agent-message-fixtures.js";
 import { upsertSessionEntryCore } from "../../config/sessions/session-accessor.js";
 import type { SpawnResult } from "../../process/exec.js";
@@ -644,24 +645,27 @@ describe("worker turn launcher local placement", () => {
       startTunnel: vi.fn(async () => tunnel),
     };
     const provider = createWorkerSessionTurnPlacementProvider({ environments, placements });
-    const omittedTurn = turn("run-loop-guard-omitted-agent");
-    // `turn.agentId` is optional; the placement is the authoritative agent identity.
-    delete omittedTurn.agentId;
-    omittedTurn.config = {
-      agents: {
-        defaults: {
-          models: {
-            "openai/gpt-test": { agentRuntime: { id: "openclaw" } },
+    // Annotated as SessionPlacementTurnParams so `agentId` is optional and can
+    // be deleted: `turn.agentId` may be omitted, and the placement is the
+    // authoritative agent identity.
+    const omittedTurn: SessionPlacementTurnParams = {
+      ...turn("run-loop-guard-omitted-agent"),
+      config: {
+        agents: {
+          defaults: {
+            models: {
+              "openai/gpt-test": { agentRuntime: { id: "openclaw" } },
+            },
+          },
+          entries: {
+            main: {
+              tools: { loopDetection: { enabled: false } },
+            },
           },
         },
-        list: [
-          {
-            id: "main",
-            tools: { loopDetection: { enabled: false } },
-          },
-        ],
       },
     };
+    delete omittedTurn.agentId;
 
     await provider.executeTurn(
       {

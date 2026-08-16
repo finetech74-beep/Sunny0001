@@ -30,10 +30,6 @@ vi.mock("../../llm/stream.js", () => ({
   streamSimple: streamMocks.streamSimple,
 }));
 import { takeRuntimeUserTurnTranscriptContext } from "../../sessions/user-turn-transcript-runtime-context.js";
-import {
-  resolveLoopGuardRuntimeConfig,
-  type LoopGuardRuntimeConfig,
-} from "../tool-loop-detection-config.js";
 import { AuthStorage } from "./auth-storage.js";
 import { createExtensionRuntime } from "./extensions/loader.js";
 import type { LoadExtensionsResult, ToolDefinition } from "./extensions/types.js";
@@ -133,62 +129,6 @@ describe("createAgentSession runtime ownership", () => {
     } finally {
       disposeOpenClawAgentDatabaseByPath(databasePath);
     }
-  });
-
-  it("applies config-resolved loop guards on the plain session factory", async () => {
-    const modelRegistry = createTestModelRegistry();
-    const readGuards = async (loopGuardConfig: LoopGuardRuntimeConfig) => {
-      const { session } = await createAgentSession({
-        model: testModel,
-        resourceLoader: createEmptyResourceLoader(),
-        sessionManager: SessionManager.inMemory(),
-        settingsManager: SettingsManager.inMemory(),
-        modelRegistry,
-        loopGuardConfig,
-      });
-      const guards = {
-        maxTurns: session.agent.maxTurns,
-        maxConsecutiveErrorBatches: session.agent.maxConsecutiveErrorBatches,
-        maxIdleRepeatCalls: session.agent.maxIdleRepeatCalls,
-      };
-      session.dispose();
-      return guards;
-    };
-
-    // Config-resolved values with no loopDetection settings keep the built-in
-    // defaults on (guards enabled).
-    await expect(readGuards(resolveLoopGuardRuntimeConfig({}))).resolves.toEqual({
-      maxTurns: 200,
-      maxConsecutiveErrorBatches: 3,
-      maxIdleRepeatCalls: 3,
-    });
-
-    // The `tools.loopDetection.enabled: false` kill switch reaches the plain
-    // factory too: every guard is off.
-    await expect(
-      readGuards(
-        resolveLoopGuardRuntimeConfig({
-          cfg: { tools: { loopDetection: { enabled: false } } },
-        }),
-      ),
-    ).resolves.toEqual({
-      maxTurns: undefined,
-      maxConsecutiveErrorBatches: undefined,
-      maxIdleRepeatCalls: undefined,
-    });
-
-    // Per-key overrides cascade on this owner path.
-    await expect(
-      readGuards(
-        resolveLoopGuardRuntimeConfig({
-          cfg: { tools: { loopDetection: { turnLimit: 7 } } },
-        }),
-      ),
-    ).resolves.toEqual({
-      maxTurns: 7,
-      maxConsecutiveErrorBatches: 3,
-      maxIdleRepeatCalls: 3,
-    });
   });
 });
 

@@ -236,6 +236,5 @@ describe("prepareEmbeddedAttemptClientTools", () => {
       maxConsecutiveErrorBatches: 2,
       maxIdleRepeatCalls: 5,
     });
-
   });
 });
