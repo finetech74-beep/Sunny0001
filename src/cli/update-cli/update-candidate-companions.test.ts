@@ -168,4 +168,29 @@ describe("assessUpdateCandidateCompanions", () => {
       expect.objectContaining({ status: "unknown", reason: "metadata probe failed: aborted" }),
     ]);
   });
+
+  it("shares one advisory deadline across a beta probe and fallback", async () => {
+    vi.useFakeTimers();
+    resolveNpmSpecMetadata
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(() => resolve({ ok: false, error: "npm error ETARGET" }), 14_000);
+          }),
+      )
+      .mockImplementationOnce(
+        ({ signal }) =>
+          new Promise<never>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          }),
+      );
+
+    const result = assess({ channel: "beta" });
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    await expect(result).resolves.toEqual([
+      expect.objectContaining({ status: "unknown", reason: "metadata probe failed: aborted" }),
+    ]);
+    expect(resolveNpmSpecMetadata).toHaveBeenCalledTimes(2);
+  });
 });

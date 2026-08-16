@@ -66,15 +66,19 @@ function resolveInstallSpecs(params: {
 
 async function resolveMetadata(params: {
   spec: string;
-  timeoutMs: number;
+  deadlineMs: number;
   env: NodeJS.ProcessEnv;
 }) {
+  const timeoutMs = Math.max(0, params.deadlineMs - Date.now());
+  if (timeoutMs === 0) {
+    throw new Error("advisory deadline exceeded");
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await resolveNpmSpecMetadata({
       spec: params.spec,
-      timeoutMs: params.timeoutMs,
+      timeoutMs,
       signal: controller.signal,
       env: params.env,
     });
@@ -115,11 +119,12 @@ async function assessCompanion(params: {
       reason: "official npm spec is not registry-resolvable",
     };
   }
-  let result = await resolveMetadata({ ...params, spec: specs.installSpec });
+  const deadlineMs = Date.now() + params.timeoutMs;
+  let result = await resolveMetadata({ ...params, spec: specs.installSpec, deadlineMs });
   let fallbackReason: string | undefined;
   if (!result.ok && specs.fallbackSpec) {
     fallbackReason = `${specs.installSpec} ${isUnavailable(result.error) ? "was unavailable" : "check failed"}; checked ${specs.fallbackSpec}`;
-    result = await resolveMetadata({ ...params, spec: specs.fallbackSpec });
+    result = await resolveMetadata({ ...params, spec: specs.fallbackSpec, deadlineMs });
   }
   if (!result.ok) {
     return {
