@@ -1,4 +1,7 @@
-import { supportsWorkerExecutionContextLaunch } from "./admission.js";
+import {
+  supportsWorkerExecutionContextLaunch,
+  supportsWorkerLoopGuardLaunch,
+} from "./admission.js";
 import { DEVICE_WORKER_PROVIDER_ID } from "./device-provider.js";
 import {
   isUnavailableEnvironment,
@@ -18,8 +21,12 @@ function supportsCurrentWorkerLaunch(
   environment: ReturnType<WorkerEnvironmentService["get"]>,
 ): boolean {
   // A persisted bundle hash can still match a worker with an older launch shape.
-  // Require the admitted receipt so restart recovery never revives that contract.
-  return supportsWorkerExecutionContextLaunch(environment?.bootstrapReceipt);
+  // Require the admitted receipt for both the execution carrier and the loop-guard
+  // capability so restart recovery never revives a contract the launcher would reject.
+  return (
+    supportsWorkerExecutionContextLaunch(environment?.bootstrapReceipt) &&
+    supportsWorkerLoopGuardLaunch(environment?.bootstrapReceipt)
+  );
 }
 
 function sameActiveEnvironment(

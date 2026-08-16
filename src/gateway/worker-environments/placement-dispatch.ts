@@ -1,5 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { supportsWorkerExecutionContextLaunch } from "./admission.js";
+import {
+  supportsWorkerExecutionContextLaunch,
+  supportsWorkerLoopGuardLaunch,
+} from "./admission.js";
 import * as device from "./device-provider.js";
 import {
   createPlacementFailureActions,
@@ -90,10 +93,11 @@ function requireProvisionedEnvironment(
     (environment.state !== "ready" && environment.state !== "idle") ||
     environment.environmentId !== expectedEnvironmentId ||
     !environment.bootstrapReceipt ||
-    !supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt)
+    !supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt) ||
+    !supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt)
   ) {
     throw new Error(
-      `Worker environment is not dispatchable with the current execution-context contract: ${environment.state}`,
+      `Worker environment is not dispatchable with the current execution-context or loop-guard contract: ${environment.state}`,
     );
   }
   return {

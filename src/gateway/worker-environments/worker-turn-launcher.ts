@@ -217,9 +217,13 @@ async function executeWorkerTurn(params: {
   // sessions to honor the same guards as native loops. Every bundle admitted
   // to launch is loop-guard capable (fenced at entry), so the serialized
   // field is always safe to emit.
+  // Resolve the operator's guard state against the admitted placement agent:
+  // `turn.agentId` is optional, so a per-agent `tools.loopDetection` override
+  // (including the `enabled: false` kill switch) would be silently dropped when
+  // the turn omits it. The placement is the authoritative identity for the launch.
   const loopGuardConfig = resolveLoopGuardRuntimeConfig({
     cfg: turn.config,
-    agentId: turn.agentId,
+    agentId: placement.agentId,
   });
   const launchPlan = await fitLaunchDescriptorWithRuntimeIdentity({
     runtimeIdentity,
