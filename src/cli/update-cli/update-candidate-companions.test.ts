@@ -3,6 +3,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../../config/types.plugins.js";
 import * as installSourceUtils from "../../infra/install-source-utils.js";
 import { assessUpdateCandidateCompanions } from "./update-candidate-companions.js";
+import { testing as updateCommandPluginsTesting } from "./update-command-plugins.test-support.js";
 
 const TARGET = "2026.8.1-beta.2";
 const configuredCodex = {
@@ -192,5 +193,14 @@ describe("assessUpdateCandidateCompanions", () => {
       expect.objectContaining({ status: "unknown", reason: "metadata probe failed: aborted" }),
     ]);
     expect(resolveNpmSpecMetadata).toHaveBeenCalledTimes(2);
+  });
+
+  it("shares the configured release-bound runtime policy with post-update sync", () => {
+    expect(
+      updateCommandPluginsTesting.resolveVersionBoundToCorePluginIds({
+        ...configuredCodex,
+        acp: { enabled: true },
+      }),
+    ).toEqual(new Set(["codex"]));
   });
 });

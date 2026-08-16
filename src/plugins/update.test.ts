@@ -1035,6 +1035,32 @@ describe("updateNpmInstalledPlugins", () => {
     },
   );
 
+  it.each([
+    { channel: "stable" as const, expectedSpec: "@openclaw/codex@2026.5.3" },
+    { channel: "beta" as const, expectedSpec: "@openclaw/codex@beta" },
+  ])(
+    "uses the same $channel release-bound Codex spec as update preflight",
+    async ({ channel, expectedSpec }) => {
+      const registryVersion = channel === "stable" ? "2026.5.3" : "2026.5.3-beta.1";
+      const { config } = createNpmUpdateFixture({
+        pluginId: "codex",
+        packageName: "@openclaw/codex",
+        installedVersion: "2026.5.2",
+        registryVersion,
+        installerVersion: registryVersion,
+        installerResolvedSpec: `@openclaw/codex@${registryVersion}`,
+      });
+
+      await updatePlugin(config, "codex", {
+        officialPluginUpdateChannel: channel,
+        coreVersion: "2026.5.3",
+        versionBoundToCorePluginIds: new Set(["codex"]),
+      });
+
+      expect(npmInstallCall()?.spec).toBe(expectedSpec);
+    },
+  );
+
   it("retains the default fallback for a targeted official beta update", async () => {
     installPluginFromNpmSpecMock
       .mockResolvedValueOnce({

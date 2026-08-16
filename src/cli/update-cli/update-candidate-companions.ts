@@ -49,6 +49,7 @@ function resolveInstallSpecs(params: {
       updateChannel: params.channel,
       officialPackageName: packageName,
       coreVersion: params.targetVersion,
+      versionBoundToCore: true,
     });
     return specs.installSpec
       ? { installSpec: specs.installSpec, fallbackSpec: specs.fallbackSpec }

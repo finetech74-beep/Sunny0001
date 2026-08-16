@@ -64,6 +64,7 @@ import {
   type UpdateCommandOptions,
 } from "./shared.js";
 import { suppressDeprecations } from "./suppress-deprecations.js";
+import type { UpdateCandidateCompanion } from "./update-candidate-companions.js";
 import { maybeRepairLegacyConfigForUpdateChannel } from "./update-command-config.js";
 import { printUpdateDryRun } from "./update-command-dry-run.js";
 import { executeMutableUpdate } from "./update-command-execution.js";
@@ -72,6 +73,7 @@ import {
   formatSchemaRefusalLines,
   hasSchemaRefusal,
 } from "./update-command-git.js";
+import { inspectOwnedManagedUpdateContext } from "./update-command-managed-context.js";
 import {
   POST_CORE_UPDATE_CHANNEL_ENV,
   POST_CORE_UPDATE_ENV,
@@ -511,6 +513,57 @@ async function updateCommandInternal(
     return;
   }
 
+  let companionPlugins: UpdateCandidateCompanion[] | undefined;
+  let companionPluginWarning: string | undefined;
+  let managedContextInspection:
+    | Awaited<ReturnType<typeof inspectOwnedManagedUpdateContext>>
+    | undefined;
+  let preUpdatePluginInstallRecords:
+    | Awaited<ReturnType<typeof loadInstalledPluginIndexInstallRecords>>
+    | undefined;
+  const assessCompanions = async (): Promise<void> => {
+    if (updateInstallKind !== "package" || !targetVersion) {
+      return;
+    }
+    managedContextInspection ??= await inspectOwnedManagedUpdateContext({
+      root,
+      processEnv: process.env,
+      invocationCwd,
+      allowBlockedServiceRead: opts.dryRun,
+    });
+    if (managedContextInspection.status === "unavailable") {
+      companionPluginWarning = "managed Gateway profile could not be read";
+      return;
+    }
+    const managedContext =
+      managedContextInspection.status === "ready" ? managedContextInspection.context : undefined;
+    const candidateConfigSnapshot = managedContext?.configSnapshot ?? configSnapshot;
+    if (!candidateConfigSnapshot.valid) {
+      companionPluginWarning = "configuration is invalid";
+      return;
+    }
+    preUpdatePluginInstallRecords ??=
+      managedContext?.pluginInstallRecords ??
+      (await loadInstalledPluginIndexInstallRecords().catch(() => undefined));
+    if (!preUpdatePluginInstallRecords) {
+      companionPluginWarning = "plugin installation records could not be read";
+      return;
+    }
+    const { assessUpdateCandidateCompanions } = await import("./update-candidate-companions.js");
+    companionPlugins = await assessUpdateCandidateCompanions({
+      config: candidateConfigSnapshot.sourceConfig,
+      installRecords: preUpdatePluginInstallRecords,
+      channel,
+      targetVersion,
+      timeoutMs: updateStepTimeoutMs,
+      env: managedContext?.env ?? process.env,
+    });
+  };
+
+  if (opts.dryRun) {
+    await assessCompanions();
+  }
+
   if (opts.dryRun) {
     await printUpdateDryRun({
       root,
@@ -532,6 +585,8 @@ async function updateCommandInternal(
       managedServiceRootRedirect,
       explicitTag,
       packageSchemaPreflight,
+      companionPlugins,
+      companionPluginWarning,
       timeoutMs: updateStepTimeoutMs,
       opts,
     });
@@ -614,6 +669,24 @@ async function updateCommandInternal(
   await assertOpenClawStateWriteAllowedAtPath({
     databasePath: resolveOpenClawStateSqlitePath(process.env),
   });
+  // Keep the registry evidence adjacent to the mutation it describes, but before service stop.
+  await assessCompanions();
+  if (!opts.json && (companionPlugins || companionPluginWarning)) {
+    defaultRuntime.log(theme.heading("Configured companion availability (advisory):"));
+    for (const plugin of companionPlugins ?? []) {
+      const resolved = plugin.resolvedVersion ? ` -> ${plugin.resolvedVersion}` : "";
+      defaultRuntime.log(
+        theme.muted(
+          `  ${plugin.pluginId}: ${plugin.status}${resolved}${plugin.reason ? ` (${plugin.reason})` : ""}`,
+        ),
+      );
+    }
+    if (companionPluginWarning) {
+      defaultRuntime.log(theme.warn(`  Omitted: ${companionPluginWarning}.`));
+    }
+    defaultRuntime.log("");
+  }
+
   await disableCurrentOpenClawUpdateLaunchdJob().catch(() => undefined);
 
   const showProgress = !opts.json && process.stdout.isTTY;
@@ -624,7 +697,7 @@ async function updateCommandInternal(
 
   const { progress, stop } = createUpdateProgress(showProgress);
   const startedAt = Date.now();
-  const preUpdatePluginInstallRecords = await loadInstalledPluginIndexInstallRecords();
+  preUpdatePluginInstallRecords ??= await loadInstalledPluginIndexInstallRecords();
 
   const execution = await executeMutableUpdate({
     root,
