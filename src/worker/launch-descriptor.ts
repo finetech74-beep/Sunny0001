@@ -186,7 +186,10 @@ function parseLoopGuardConfig(value: unknown): LoopGuardRuntimeConfig | undefine
   // Accept any subset of the guard keys: JSON serialization drops `undefined`
   // values, so a fully-disabled state arrives as `{}` and a partially
   // overridden state arrives with only its set keys. Missing/null keys mean
-  // that specific guard is disabled. Unknown keys are still rejected.
+  // that specific guard is disabled. Unknown keys are still rejected. The
+  // wire contract rejects zero and negative values, matching the public
+  // config schema (`z.number().int().positive()`): a `maxTurns: 0` would
+  // otherwise silently terminate the loop before the first provider request.
   if (!hasExactKeys(value, [], [...keys])) {
     return undefined;
   }
@@ -200,7 +203,7 @@ function parseLoopGuardConfig(value: unknown): LoopGuardRuntimeConfig | undefine
     if (entry === undefined || entry === null) {
       continue;
     }
-    if (!(Number.isSafeInteger(entry) && typeof entry === "number" && entry >= 0)) {
+    if (!(Number.isSafeInteger(entry) && typeof entry === "number" && entry >= 1)) {
       return undefined;
     }
     parsed[key] = entry;

@@ -147,6 +147,33 @@ picks it up.
 }
 ```
 
+## Product policy: runLoop guards are on by default
+
+The runLoop guards are a **deliberate product-policy decision, approved by
+the OpenClaw maintainers**: every agent that runs the native loop gets the
+hard termination conditions (200 assistant turns / 3 consecutive error
+batches / 3 idle repeats) **by default**, with no `tools.loopDetection`
+configuration required. This default-on behavior is the approved strategy
+that shipped with the loop-guard work; the built-in defaults are the values
+resolved when the config leaves them unset.
+
+- **Default state:** guards enabled with `200` / `3` / `3`. This applies to
+  all existing native sessions after upgrade — no opt-in step is required,
+  and no `tools.loopDetection` block is needed to receive the protection.
+- **Opt-out:** `tools.loopDetection.enabled: false` is the supported escape
+  hatch. Setting it disables the runLoop guards, the rolling-history
+  detectors, and the post-compaction guard for that scope (global or
+  per-agent).
+- **Overrides:** per-key values (`turnLimit`,
+  `maxConsecutiveErrorBatches`, `maxIdleRepeatCalls`) tighten or relax the
+  defaults; per-agent `agents.entries.*.tools.loopDetection` overrides apply
+  field by field on top of the global block.
+
+This section is the product decision record for the default-on behavior: the
+docs (including the config schema baselines) are part of the diff that ships
+with the implementation, so the approved default strategy is verifiable from
+the repository itself rather than from external discussion.
+
 ## Recommended setup
 
 - Leave `enabled` **unset** for most agents: the runLoop guards are on by

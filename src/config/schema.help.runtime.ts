@@ -376,6 +376,14 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
     "Maximum consecutive tool batches in which every call errored. Reaching the limit ends the run gracefully; any successful result resets the streak. Default 3.",
   "tools.loopDetection.maxIdleRepeatCalls":
     "Maximum consecutive tool calls with the same name and identical arguments. Reaching the limit ends the run gracefully even when results succeed (catches errors hidden inside successful output). Default 3.",
+  "agents.entries.*.tools.loopDetection.enabled":
+    "Per-agent override for the loop protection master switch. When false, both the rolling-history detectors and the runLoop guards are disabled for this agent only; the top-level setting still applies to every other agent. When unset, the agent inherits the top-level value.",
+  "agents.entries.*.tools.loopDetection.turnLimit":
+    "Per-agent override for the maximum assistant turns in one runLoop run. When unset, the agent inherits the top-level tools.loopDetection.turnLimit (default 200).",
+  "agents.entries.*.tools.loopDetection.maxConsecutiveErrorBatches":
+    "Per-agent override for the maximum consecutive tool batches in which every call errored. When unset, the agent inherits the top-level tools.loopDetection.maxConsecutiveErrorBatches (default 3).",
+  "agents.entries.*.tools.loopDetection.maxIdleRepeatCalls":
+    "Per-agent override for the maximum consecutive tool calls with the same name and identical arguments. When unset, the agent inherits the top-level tools.loopDetection.maxIdleRepeatCalls (default 3).",
   "tools.exec.notifyOnExit":
     "When true (default), backgrounded exec sessions on exit and node exec lifecycle events enqueue a system event and request a heartbeat.",
   "tools.exec.notifyOnExitEmptySuccess":

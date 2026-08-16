@@ -388,6 +388,38 @@ describe("worker launch descriptor", () => {
         assignment: { ...descriptor.assignment, loopGuardConfig: { maxTurns: -1 } },
       },
       {
+        // Zero values are rejected on the wire: the public config schema only
+        // allows positive integers, and a `maxTurns: 0` would silently
+        // terminate the loop before the first provider request.
+        ...descriptor,
+        assignment: { ...descriptor.assignment, loopGuardConfig: { maxTurns: 0 } },
+      },
+      {
+        ...descriptor,
+        assignment: {
+          ...descriptor.assignment,
+          loopGuardConfig: { maxConsecutiveErrorBatches: 0 },
+        },
+      },
+      {
+        ...descriptor,
+        assignment: {
+          ...descriptor.assignment,
+          loopGuardConfig: { maxIdleRepeatCalls: 0 },
+        },
+      },
+      {
+        ...descriptor,
+        assignment: {
+          ...descriptor.assignment,
+          loopGuardConfig: {
+            maxTurns: 0,
+            maxConsecutiveErrorBatches: 0,
+            maxIdleRepeatCalls: 0,
+          },
+        },
+      },
+      {
         ...descriptor,
         assignment: {
           ...descriptor.assignment,
