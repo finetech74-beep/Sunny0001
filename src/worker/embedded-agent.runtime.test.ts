@@ -46,6 +46,9 @@ async function runTurnWithGuardState(
   createAgentSessionMock.mockReset().mockResolvedValue({ session: stubSession() });
   try {
     await runWorkerEmbeddedTurn({
+      agentId: "test-agent",
+      operationalRunInstance: { instanceId: "worker-instance", runId: "worker-run" },
+      agentRuntimeIdentityToken: "test-identity-token",
       cwd,
       stateDir: cwd,
       sessionId: "worker-session",
@@ -59,7 +62,7 @@ async function runTurnWithGuardState(
         },
       },
       transcript: { commit: vi.fn(async () => {}) },
-      live: { emit: vi.fn(async () => {}) },
+      live: { enqueuePreview: vi.fn(() => true), emitTerminal: vi.fn(async () => {}) },
       allowedToolNames: [],
       ...(serialized === undefined ? {} : { loopGuardConfig: serialized }),
     });
