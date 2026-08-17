@@ -50,8 +50,8 @@ import {
   collectSessionEntryLookupKeys,
   resolveDeliveryProvenCanonicalSessionKey,
 } from "./store-entry.js";
-export { collectSessionEntryLookupKeys } from "./store-entry.js";
 import type { SessionEntry } from "./types.js";
+export { collectSessionEntryLookupKeys } from "./store-entry.js";
 
 type OpenClawAgentDatabaseReader = Pick<OpenClawAgentDatabase, "agentId" | "db">;
 type SessionEntryRow = Selectable<OpenClawAgentKyselyDatabase["session_nodes"]>;
@@ -69,7 +69,7 @@ type SqliteLifecycleTargetSnapshot = {
   rows: Array<{ entry: SessionEntry; sessionKey: string }>;
 };
 
-function parseReadableSqliteSessionEntryRow(
+export function parseReadableSqliteSessionEntryRow(
   database: Pick<OpenClawAgentDatabase, "db">,
   row: Pick<SessionEntryRow, "current_session_id" | "entry_json" | "session_key" | "updated_at">,
 ): SessionEntry | null {
@@ -436,6 +436,7 @@ function clearSqliteSessionEntryPreservingWindows(
     created_via: null,
     created_actor_type: null,
     created_actor_id: null,
+    project_id: null,
     parent_session_key: null,
     spawned_by: null,
     fork_source_session_key: null,
@@ -669,6 +670,7 @@ export function writeSessionEntry(
             created_via: sessionNode.created_via,
             created_actor_type: sessionNode.created_actor_type,
             created_actor_id: sessionNode.created_actor_id,
+            project_id: sessionNode.project_id,
             parent_session_key: sessionNode.parent_session_key,
             spawned_by: sessionNode.spawned_by,
             fork_source_session_key: sessionNode.fork_source_session_key,
@@ -677,8 +679,7 @@ export function writeSessionEntry(
             label: sessionNode.label,
             display_name: sessionNode.display_name,
             category: sessionNode.category,
-            // Clear any retired custom icon without requiring a schema-version migration.
-            icon: null,
+            icon: sessionNode.icon,
             pinned_at: sessionNode.pinned_at,
             archived_at: sessionNode.archived_at,
             last_read_at: sessionNode.last_read_at,

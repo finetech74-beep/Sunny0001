@@ -28,7 +28,7 @@ vi.mock("../session-utils.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../session-utils.js")>();
   return {
     ...actual,
-    loadSessionEntryReadOnly: (sessionKey: string) => ({
+    loadGatewaySessionEntryReadOnly: (sessionKey: string) => ({
       canonicalKey: sessionKey,
       entry: structuredClone(sessionEntries.get(sessionKey)),
     }),
@@ -325,6 +325,7 @@ describe("worker session tool topology", () => {
       sessionId: CHILD.sessionId,
       sessionKey: childSessionKey,
       agentId: CHILD.agentId,
+      executionMode: "worker-turn",
       profileId: "cloud-profile",
       inheritedProfile: {
         providerId: "fake",
