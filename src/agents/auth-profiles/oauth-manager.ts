@@ -12,6 +12,7 @@ import { redactSensitiveText } from "../../logging/redact.js";
 import { KeyedAsyncQueue } from "../../plugin-sdk/keyed-async-queue.js";
 import {
   OAUTH_REFRESH_CALL_TIMEOUT_MS,
+  OAUTH_REFRESH_INLOCK_TIMEOUT_MS,
   OAUTH_REFRESH_LOCK_OPTIONS,
   authProfilesLog,
 } from "./constants.js";
@@ -363,24 +364,61 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
     return `${provider}\u0000${profileId}`;
   }
 
-  async function withRefreshCallTimeout<T>(
-    label: string,
-    timeoutMs: number,
-    fn: () => Promise<T>,
+  async function withRetainedRefreshLockDeadline<T>(
+    lockPath: string,
+    sectionLabel: string,
+    fn: (params: {
+      withCallerDeadline: <R>(
+        label: string,
+        timeoutMs: number,
+        operation: () => Promise<R>,
+      ) => Promise<R>;
+    }) => Promise<T>,
   ): Promise<T> {
-    let timeoutHandle: NodeJS.Timeout | undefined;
-    try {
-      return await new Promise<T>((resolve, reject) => {
+    let callerAbandoned = false;
+    let rejectCallerDeadline: (error: Error) => void = () => undefined;
+    const callerDeadline = new Promise<never>((_resolve, reject) => {
+      rejectCallerDeadline = reject;
+    });
+    const abandonCallerAfter = async <R>(
+      label: string,
+      timeoutMs: number,
+      operation: () => Promise<R>,
+    ): Promise<R> => {
+      let timeoutHandle: NodeJS.Timeout | undefined;
+      try {
         timeoutHandle = setTimeout(() => {
-          reject(new Error(`OAuth refresh call "${label}" exceeded hard timeout (${timeoutMs}ms)`));
+          if (callerAbandoned) {
+            return;
+          }
+          callerAbandoned = true;
+          rejectCallerDeadline(
+            new Error(`OAuth refresh call "${label}" exceeded hard timeout (${timeoutMs}ms)`),
+          );
         }, timeoutMs);
-        fn().then(resolve, reject);
-      });
-    } finally {
-      if (timeoutHandle) {
-        clearTimeout(timeoutHandle);
+        return await operation();
+      } finally {
+        if (timeoutHandle) {
+          clearTimeout(timeoutHandle);
+        }
       }
-    }
+    };
+    const lockedOperation = withFileLock(
+      lockPath,
+      OAUTH_REFRESH_LOCK_OPTIONS,
+      async () =>
+        await abandonCallerAfter(
+          sectionLabel,
+          OAUTH_REFRESH_INLOCK_TIMEOUT_MS,
+          async () =>
+            await fn({
+              withCallerDeadline: abandonCallerAfter,
+            }),
+        ),
+    );
+    // The race only bounds this caller. lockedOperation keeps the lock alive
+    // until the provider hook settles, preventing a second rotating-token use.
+    return await Promise.race([lockedOperation, callerDeadline]);
   }
 
   async function mirrorRefreshedCredentialIntoMainStore(params: {
@@ -496,202 +534,247 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
   }
 
   async function doRefreshOAuthTokenWithLock(params: {
+    store: AuthProfileStore;
     profileId: string;
     provider: string;
     agentDir?: string;
     cfg?: OpenClawConfig;
     forceRefresh?: boolean;
+    useRuntimeStore?: boolean;
     attemptedCredentials?: OAuthCredential[];
   }): Promise<ResolvedOAuthAccess | null> {
-    const ownerAgentDir = resolvePersistedAuthProfileOwnerAgentDir(params);
-    const authPath = ownerAgentDir
-      ? resolveAuthProfileDatabasePath(ownerAgentDir)
-      : resolveSharedAuthStorePath();
+    const ownerAgentDir = params.useRuntimeStore
+      ? undefined
+      : resolvePersistedAuthProfileOwnerAgentDir(params);
+    const authPath = params.useRuntimeStore
+      ? undefined
+      : ownerAgentDir
+        ? resolveAuthProfileDatabasePath(ownerAgentDir)
+        : resolveSharedAuthStorePath();
     const globalRefreshLockPath = resolveOAuthRefreshLockPath(params.provider, params.profileId);
 
     try {
-      return await withFileLock(globalRefreshLockPath, OAUTH_REFRESH_LOCK_OPTIONS, async () => {
-        const store = loadStoredOAuthRefreshStore(ownerAgentDir);
-        const cred = store.profiles[params.profileId];
-        if (!cred || cred.type !== "oauth") {
-          return null;
-        }
-        let credentialToRefresh = cred;
-
-        if (!params.forceRefresh && hasUsableOAuthCredential(cred)) {
-          return {
-            apiKey: await adapter.buildApiKey(cred.provider, cred, {
-              cfg: params.cfg,
-              agentDir: params.agentDir,
-            }),
-            credential: cred,
-          };
-        }
-
-        if (params.agentDir) {
-          try {
-            const mainStore = loadStoredOAuthRefreshStore(undefined);
-            const mainCred = mainStore.profiles[params.profileId];
-            if (
-              mainCred?.type === "oauth" &&
-              mainCred.provider === cred.provider &&
-              hasUsableOAuthCredential(mainCred) &&
-              !params.forceRefresh &&
-              isSafeToAdoptMainStoreOAuthIdentity(cred, mainCred)
-            ) {
-              store.profiles[params.profileId] = { ...mainCred };
-              authProfilesLog.info(
-                "adopted fresh OAuth credential from main store (under refresh lock)",
-                {
-                  profileId: params.profileId,
-                  agentDir: params.agentDir,
-                  expires: new Date(mainCred.expires).toISOString(),
-                },
-              );
-              return {
-                apiKey: await adapter.buildApiKey(mainCred.provider, mainCred, {
-                  cfg: params.cfg,
-                  agentDir: params.agentDir,
-                }),
-                credential: mainCred,
-              };
-            } else if (
-              mainCred?.type === "oauth" &&
-              mainCred.provider === cred.provider &&
-              hasUsableOAuthCredential(mainCred) &&
-              !isSafeToAdoptMainStoreOAuthIdentity(cred, mainCred)
-            ) {
-              authProfilesLog.warn(
-                "refused to adopt fresh main-store OAuth credential: identity mismatch",
-                {
-                  profileId: params.profileId,
-                  agentDir: params.agentDir,
-                },
-              );
-            }
-          } catch (err) {
-            authProfilesLog.debug("inside-lock main-store adoption failed; proceeding to refresh", {
-              profileId: params.profileId,
-              error: formatErrorMessage(err),
-            });
+      // Bound the caller's wait for the entire held-lock critical section. The
+      // lock lifetime still follows uncancellable provider work so a timed-out
+      // caller cannot let a successor reuse the same rotating refresh token.
+      return await withRetainedRefreshLockDeadline(
+        globalRefreshLockPath,
+        `${params.provider} oauth refresh critical section`,
+        async ({ withCallerDeadline }) => {
+          // A deadline returns control to the caller but retains the file lock
+          // until this body settles. The owner completes safe writeback before
+          // releasing the rotating token, even after the caller has left.
+          const store = params.useRuntimeStore
+            ? params.store
+            : loadStoredOAuthRefreshStore(ownerAgentDir);
+          const cred = store.profiles[params.profileId];
+          if (!cred || cred.type !== "oauth") {
+            return null;
           }
-        }
+          let credentialToRefresh = cred;
 
-        const externallyManaged = adapter.readBootstrapCredential({
-          store,
-          profileId: params.profileId,
-          credential: cred,
-        });
-        if (externallyManaged) {
-          if (externallyManaged.provider !== cred.provider) {
-            authProfilesLog.warn("refused external oauth bootstrap credential: provider mismatch", {
-              profileId: params.profileId,
-              provider: cred.provider,
-            });
-          } else if (!isSafeToAdoptBootstrapOAuthIdentity(cred, externallyManaged)) {
-            authProfilesLog.warn(
-              "refused external oauth bootstrap credential: identity mismatch or missing binding",
-              {
-                profileId: params.profileId,
-                provider: cred.provider,
-              },
-            );
-          } else {
-            if (
-              shouldReplaceStoredOAuthCredential(cred, externallyManaged) &&
-              !areOAuthCredentialsEquivalent(cred, externallyManaged)
-            ) {
-              store.profiles[params.profileId] = { ...externallyManaged };
-              await saveOAuthCredentialWithStoreLock({
-                agentDir: ownerAgentDir,
-                profileId: params.profileId,
-                expected: cred,
-                credential: externallyManaged,
-              });
-            }
-            credentialToRefresh = externallyManaged;
-            if (!params.forceRefresh && hasUsableOAuthCredential(externallyManaged)) {
-              return {
-                apiKey: await adapter.buildApiKey(externallyManaged.provider, externallyManaged, {
-                  cfg: params.cfg,
-                  agentDir: params.agentDir,
-                }),
-                credential: externallyManaged,
-              };
-            }
-          }
-        }
-
-        if (normalizeSecretInputString(credentialToRefresh.refresh) === undefined) {
-          return null;
-        }
-        const refreshedCredentials = await withRefreshCallTimeout(
-          `refreshOAuthCredential(${cred.provider})`,
-          OAUTH_REFRESH_CALL_TIMEOUT_MS,
-          async () => {
-            params.attemptedCredentials?.push(credentialToRefresh);
-            const refreshed = await adapter.refreshCredential(credentialToRefresh, {
-              cfg: params.cfg,
-              agentDir: params.agentDir,
-            });
-            return refreshed
-              ? ({
-                  ...credentialToRefresh,
-                  ...refreshed,
-                  type: "oauth",
-                } satisfies OAuthCredential)
-              : null;
-          },
-        );
-        if (!refreshedCredentials) {
-          return null;
-        }
-        store.profiles[params.profileId] = refreshedCredentials;
-        const persisted = await saveOAuthCredentialWithStoreLock({
-          agentDir: ownerAgentDir,
-          profileId: params.profileId,
-          expected:
-            credentialToRefresh === cred || areOAuthCredentialsEquivalent(credentialToRefresh, cred)
-              ? credentialToRefresh
-              : [credentialToRefresh, cred],
-          credential: refreshedCredentials,
-        });
-        if (!persisted) {
-          const recovered = await resolveOAuthCredentialAfterPersistMiss({
-            agentDir: ownerAgentDir,
-            profileId: params.profileId,
-            refreshed: refreshedCredentials,
-          });
-          if (!recovered) {
-            throw new Error("Failed to persist refreshed OAuth credential");
-          }
-          if (recovered !== refreshedCredentials) {
+          if (!params.forceRefresh && hasUsableOAuthCredential(cred)) {
             return {
-              apiKey: await adapter.buildApiKey(recovered.provider, recovered, {
+              apiKey: await adapter.buildApiKey(cred.provider, cred, {
                 cfg: params.cfg,
                 agentDir: params.agentDir,
               }),
-              credential: recovered,
+              credential: cred,
             };
           }
-        }
-        if (ownerAgentDir) {
-          const mainPath = resolveSharedAuthStorePath();
-          if (mainPath !== authPath) {
-            await mirrorRefreshedCredentialIntoMainStore({
+
+          if (!params.useRuntimeStore && params.agentDir) {
+            try {
+              const mainStore = loadStoredOAuthRefreshStore(undefined);
+              const mainCred = mainStore.profiles[params.profileId];
+              if (
+                mainCred?.type === "oauth" &&
+                mainCred.provider === cred.provider &&
+                hasUsableOAuthCredential(mainCred) &&
+                !params.forceRefresh &&
+                isSafeToAdoptMainStoreOAuthIdentity(cred, mainCred)
+              ) {
+                store.profiles[params.profileId] = { ...mainCred };
+                authProfilesLog.info(
+                  "adopted fresh OAuth credential from main store (under refresh lock)",
+                  {
+                    profileId: params.profileId,
+                    agentDir: params.agentDir,
+                    expires: new Date(mainCred.expires).toISOString(),
+                  },
+                );
+                return {
+                  apiKey: await adapter.buildApiKey(mainCred.provider, mainCred, {
+                    cfg: params.cfg,
+                    agentDir: params.agentDir,
+                  }),
+                  credential: mainCred,
+                };
+              } else if (
+                mainCred?.type === "oauth" &&
+                mainCred.provider === cred.provider &&
+                hasUsableOAuthCredential(mainCred) &&
+                !isSafeToAdoptMainStoreOAuthIdentity(cred, mainCred)
+              ) {
+                authProfilesLog.warn(
+                  "refused to adopt fresh main-store OAuth credential: identity mismatch",
+                  {
+                    profileId: params.profileId,
+                    agentDir: params.agentDir,
+                  },
+                );
+              }
+            } catch (err) {
+              authProfilesLog.debug(
+                "inside-lock main-store adoption failed; proceeding to refresh",
+                {
+                  profileId: params.profileId,
+                  error: formatErrorMessage(err),
+                },
+              );
+            }
+          }
+
+          const externallyManaged = adapter.readBootstrapCredential({
+            store,
+            profileId: params.profileId,
+            credential: cred,
+          });
+          if (externallyManaged) {
+            if (externallyManaged.provider !== cred.provider) {
+              authProfilesLog.warn(
+                "refused external oauth bootstrap credential: provider mismatch",
+                {
+                  profileId: params.profileId,
+                  provider: cred.provider,
+                },
+              );
+            } else if (!isSafeToAdoptBootstrapOAuthIdentity(cred, externallyManaged)) {
+              authProfilesLog.warn(
+                "refused external oauth bootstrap credential: identity mismatch or missing binding",
+                {
+                  profileId: params.profileId,
+                  provider: cred.provider,
+                },
+              );
+            } else {
+              if (
+                shouldReplaceStoredOAuthCredential(cred, externallyManaged) &&
+                !areOAuthCredentialsEquivalent(cred, externallyManaged)
+              ) {
+                store.profiles[params.profileId] = { ...externallyManaged };
+                if (!params.useRuntimeStore) {
+                  await saveOAuthCredentialWithStoreLock({
+                    agentDir: ownerAgentDir,
+                    profileId: params.profileId,
+                    expected: cred,
+                    credential: externallyManaged,
+                  });
+                }
+              }
+              credentialToRefresh = externallyManaged;
+              if (!params.forceRefresh && hasUsableOAuthCredential(externallyManaged)) {
+                return {
+                  apiKey: await adapter.buildApiKey(externallyManaged.provider, externallyManaged, {
+                    cfg: params.cfg,
+                    agentDir: params.agentDir,
+                  }),
+                  credential: externallyManaged,
+                };
+              }
+            }
+          }
+
+          if (normalizeSecretInputString(credentialToRefresh.refresh) === undefined) {
+            return null;
+          }
+          const refreshedCredentials = await withCallerDeadline(
+            `refreshOAuthCredential(${cred.provider})`,
+            OAUTH_REFRESH_CALL_TIMEOUT_MS,
+            async () => {
+              params.attemptedCredentials?.push(credentialToRefresh);
+              const refreshed = await adapter.refreshCredential(credentialToRefresh, {
+                cfg: params.cfg,
+                agentDir: params.agentDir,
+              });
+              return refreshed
+                ? ({
+                    ...credentialToRefresh,
+                    ...refreshed,
+                    type: "oauth",
+                  } satisfies OAuthCredential)
+                : null;
+            },
+          );
+          if (!refreshedCredentials) {
+            return null;
+          }
+          if (params.useRuntimeStore) {
+            const current = store.profiles[params.profileId];
+            if (
+              current?.type !== "oauth" ||
+              (!areOAuthCredentialsEquivalent(current, credentialToRefresh) &&
+                !areOAuthCredentialsEquivalent(current, cred))
+            ) {
+              throw new Error(`OAuth profile "${params.profileId}" changed while refreshing`);
+            }
+            store.profiles[params.profileId] = refreshedCredentials;
+            return {
+              apiKey: await adapter.buildApiKey(cred.provider, refreshedCredentials, {
+                cfg: params.cfg,
+                agentDir: params.agentDir,
+              }),
+              credential: refreshedCredentials,
+            };
+          }
+          store.profiles[params.profileId] = refreshedCredentials;
+          const persisted = await saveOAuthCredentialWithStoreLock({
+            agentDir: ownerAgentDir,
+            profileId: params.profileId,
+            expected:
+              credentialToRefresh === cred ||
+              areOAuthCredentialsEquivalent(credentialToRefresh, cred)
+                ? credentialToRefresh
+                : [credentialToRefresh, cred],
+            credential: refreshedCredentials,
+          });
+          if (!persisted) {
+            const recovered = await resolveOAuthCredentialAfterPersistMiss({
+              agentDir: ownerAgentDir,
               profileId: params.profileId,
               refreshed: refreshedCredentials,
             });
+            if (!recovered) {
+              throw new Error("Failed to persist refreshed OAuth credential");
+            }
+            if (recovered !== refreshedCredentials) {
+              return {
+                apiKey: await adapter.buildApiKey(recovered.provider, recovered, {
+                  cfg: params.cfg,
+                  agentDir: params.agentDir,
+                }),
+                credential: recovered,
+              };
+            }
           }
-        }
-        return {
-          apiKey: await adapter.buildApiKey(cred.provider, refreshedCredentials, {
-            cfg: params.cfg,
-            agentDir: params.agentDir,
-          }),
-          credential: refreshedCredentials,
-        };
-      });
+          if (ownerAgentDir) {
+            const mainPath = resolveSharedAuthStorePath();
+            if (mainPath !== authPath) {
+              await mirrorRefreshedCredentialIntoMainStore({
+                profileId: params.profileId,
+                refreshed: refreshedCredentials,
+              });
+            }
+          }
+          return {
+            apiKey: await adapter.buildApiKey(cred.provider, refreshedCredentials, {
+              cfg: params.cfg,
+              agentDir: params.agentDir,
+            }),
+            credential: refreshedCredentials,
+          };
+        },
+      );
     } catch (error) {
       if (isGlobalRefreshLockTimeoutError(error, globalRefreshLockPath)) {
         throw buildRefreshContentionError({
@@ -705,11 +788,13 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
   }
 
   async function refreshOAuthTokenWithLock(params: {
+    store: AuthProfileStore;
     profileId: string;
     provider: string;
     agentDir?: string;
     cfg?: OpenClawConfig;
     forceRefresh?: boolean;
+    useRuntimeStore?: boolean;
     attemptedCredentials?: OAuthCredential[];
   }): Promise<ResolvedOAuthAccess | null> {
     const key = refreshQueueKey(params.provider, params.profileId);
@@ -723,14 +808,16 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
     agentDir?: string;
     cfg?: OpenClawConfig;
     forceRefresh?: boolean;
+    useRuntimeStore?: boolean;
   }): Promise<ResolvedOAuthAccess | null> {
-    const adoptedCredential =
-      adoptNewerMainOAuthCredential({
-        store: params.store,
-        profileId: params.profileId,
-        agentDir: params.agentDir,
-        credential: params.credential,
-      }) ?? params.credential;
+    const adoptedCredential = params.useRuntimeStore
+      ? params.credential
+      : (adoptNewerMainOAuthCredential({
+          store: params.store,
+          profileId: params.profileId,
+          agentDir: params.agentDir,
+          credential: params.credential,
+        }) ?? params.credential);
     const effectiveCredential = resolveEffectiveOAuthCredentialCore({
       store: params.store,
       profileId: params.profileId,
@@ -751,16 +838,20 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
 
     try {
       const refreshed = await refreshOAuthTokenWithLock({
+        store: params.store,
         profileId: params.profileId,
         provider: params.credential.provider,
         agentDir: params.agentDir,
         cfg: params.cfg,
         forceRefresh: params.forceRefresh,
+        useRuntimeStore: params.useRuntimeStore,
         attemptedCredentials,
       });
       return refreshed;
     } catch (error) {
-      const refreshedStore = loadStoredOAuthRefreshStore(params.agentDir);
+      const refreshedStore = params.useRuntimeStore
+        ? params.store
+        : loadStoredOAuthRefreshStore(params.agentDir);
       const refreshed = refreshedStore.profiles[params.profileId];
       if (
         refreshed?.type === "oauth" &&
@@ -780,6 +871,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
         };
       }
       if (
+        !params.useRuntimeStore &&
         adapter.isRefreshTokenReusedError(error) &&
         refreshed?.type === "oauth" &&
         refreshed.provider === params.credential.provider &&
@@ -803,11 +895,13 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
         }
         try {
           const retried = await refreshOAuthTokenWithLock({
+            store: params.store,
             profileId: params.profileId,
             provider: params.credential.provider,
             agentDir: params.agentDir,
             cfg: params.cfg,
             forceRefresh: params.forceRefresh,
+            useRuntimeStore: params.useRuntimeStore,
             attemptedCredentials,
           });
           if (retried) {
@@ -818,7 +912,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
           // and final wrapped error path below.
         }
       }
-      if (params.agentDir) {
+      if (!params.useRuntimeStore && params.agentDir) {
         try {
           const mainStore = ensureAuthProfileStoreWithoutExternalProfiles(undefined, {
             allowKeychainPrompt: false,
