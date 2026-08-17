@@ -73,6 +73,7 @@ const NARRATION_DEMO_SESSION_KEY = "agent:main:sidebar-narration-demo";
 const NARRATION_DEMO_RUN_ID = "mock-sidebar-narration-run";
 const OBSERVER_DEMO_SESSION_KEY = "agent:main:session-observer-demo";
 const OBSERVER_DEMO_RUN_ID = "mock-session-observer-run";
+const PLAN_DEMO_RUN_ID = "mock-plan-run";
 const CUSTODIAN_CHAT_REPLY_DELAY_MS = 600;
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1295,7 +1296,9 @@ async function createChatPickerScenario(
       : [];
   const sessions = [
     sessionRow("agent:main:main", "Molty", baseTime - 1_000, {
+      activeRunIds: [PLAN_DEMO_RUN_ID],
       childSessions: ["agent:main:lisbon-trip", ...swarmChildRows.map((row) => row.key)],
+      hasActiveRun: true,
     }),
     ...swarmChildRows,
     sessionRow(OBSERVER_DEMO_SESSION_KEY, "Session observer demo", baseTime - 3_000, {
@@ -1352,6 +1355,7 @@ async function createChatPickerScenario(
     sessionRow("agent:main:home-server", "Home server migration", baseTime - 240_000, {
       execCwd: "/Users/peter/Projects",
       execNode: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      hasAutomation: true,
       pinned: true,
     }),
     sessionRow("agent:main:whatsapp:group:family", "Family", baseTime - 90_000, {
@@ -1472,8 +1476,11 @@ async function createChatPickerScenario(
     // Advertised Gateway methods gate session actions (see
     // ui/src/lib/session-method-access.ts). Omitting the mutation methods left
     // every session context-menu row disabled, so the harness could not show
-    // the menu operators actually see.
+    // the menu operators actually see. browser.request/terminal.open likewise
+    // gate the chat header's panel toggles, which stayed invisible here.
     featureMethods: [
+      "browser.request",
+      "chat.abort",
       "chat.metadata",
       "chat.startup",
       "question.list",
@@ -1492,9 +1499,28 @@ async function createChatPickerScenario(
       "sessions.patchMany",
       "sessions.catalog.list",
       "sessions.catalog.read",
+      "sessions.create",
       "system.info",
+      "terminal.open",
     ],
+    // Terminal has a second gate beyond the advertised method (see
+    // ui/src/lib/terminal-availability.ts).
+    terminalEnabled: true,
     historyMessages: buildScrollableChatHistory(baseTime),
+    inFlightRun: {
+      runId: PLAN_DEMO_RUN_ID,
+      text: "",
+      plan: {
+        explanation: "Keep the Control UI change focused",
+        steps: [
+          { step: "Inspect the transcript renderer", status: "completed" },
+          { step: "Confirm the plan event contract", status: "completed" },
+          { step: "Remove the duplicate card summary", status: "in_progress" },
+          { step: "Run focused UI tests", status: "pending" },
+          { step: "Capture browser proof", status: "pending" },
+        ],
+      },
+    },
     // Lights up the footer facepile and who's-online roster; the email-only
     // entry keeps the roster's no-display-name row exercised.
     presenceUsers: [
@@ -1571,6 +1597,8 @@ async function createChatPickerScenario(
       "sessions.groups.list": { groups: [{ name: "Research", position: 0 }] },
       // Coding session catalogs so the sidebar's catalog sections (header
       // right-click menu, hide/restore preference) are exercised in the mock.
+      // Ids must match registered plugin catalogs (`claude`, `codex`) or the
+      // sidebar cannot resolve bundled brand marks.
       "sessions.catalog.list": {
         catalogs: [
           {
@@ -1609,7 +1637,7 @@ async function createChatPickerScenario(
             ],
           },
           {
-            id: "claude-code",
+            id: "claude",
             label: "Claude Code",
             capabilities: { continueSession: true, archive: false },
             hosts: [
@@ -1672,7 +1700,7 @@ async function createChatPickerScenario(
           },
           {
             match: {
-              catalogId: "claude-code",
+              catalogId: "claude",
               hostId: "gateway",
               threadId: "claude-thread-1",
             },
@@ -2306,6 +2334,11 @@ async function createChatPickerScenario(
       ],
     },
     sessionArchiveFiltering: true,
+    sessionInfo: {
+      activeRunIds: [PLAN_DEMO_RUN_ID],
+      hasActiveRun: true,
+      key: "agent:main:main",
+    },
     sessionKey: "agent:main:main",
     workspace: "/Users/peter/Projects/openclaw",
     workspaceGit: true,
@@ -2436,6 +2469,10 @@ function createMockGatewayPlugin(scenario: ControlUiMockGatewayScenario): Plugin
         res.end(bootstrapBody);
       });
     },
+    // ui/vite.config.ts registers a placeholder bootstrap-config middleware and
+    // config-file plugins load first, so without "pre" its stub answers every
+    // request and the scenario's bootstrap fields never reach the app.
+    enforce: "pre",
     name: "openclaw-control-ui-mock-gateway",
     transformIndexHtml(html) {
       return html.replace(

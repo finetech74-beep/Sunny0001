@@ -1,11 +1,9 @@
 // Telegram plugin module implements lane delivery text deliverer behavior.
 import {
   createPreviewMessageReceipt,
-  type MessageReceipt,
-} from "openclaw/plugin-sdk/channel-outbound";
-import {
   isPotentialTruncatedFinal,
   selectLongerFinalText,
+  type MessageReceipt,
 } from "openclaw/plugin-sdk/channel-outbound";
 import {
   buildTtsSupplementMediaPayload,
@@ -13,6 +11,7 @@ import {
   resolveSendableOutboundReplyParts,
   type ReplyPayload,
 } from "openclaw/plugin-sdk/reply-payload";
+import { asNonArrayRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { TelegramInlineButtons } from "./button-types.js";
 import type { TelegramDraftStream } from "./draft-stream.js";
 import type { TelegramPromptContextProjectionSequence } from "./prompt-context-projection.js";
@@ -177,10 +176,7 @@ export function createLaneTextDeliverer(params: CreateLaneTextDelivererParams): 
     ) {
       return payload;
     }
-    const telegramRest =
-      telegramData && typeof telegramData === "object" && !Array.isArray(telegramData)
-        ? (telegramData as Record<string, unknown>)
-        : {};
+    const telegramRest = asNonArrayRecord(telegramData);
     return {
       ...payload,
       channelData: {

@@ -187,16 +187,32 @@ export function scheduleTextareaHeightAdjustment(el: HTMLTextAreaElement) {
   });
 }
 
-export function focusComposerFromChrome(event: MouseEvent, connected: boolean) {
-  if (!connected || event.defaultPrevented) {
+export function focusComposerFromChrome(event: MouseEvent | PointerEvent, connected: boolean) {
+  if (event.defaultPrevented) {
     return;
   }
   const target = event.target;
-  const currentTarget = event.currentTarget;
-  if (!(target instanceof Element) || !(currentTarget instanceof HTMLElement)) {
+  if (!(target instanceof Element)) {
+    return;
+  }
+  if (event.type === "pointerdown") {
+    // Cancel only pointer focus; click and popover-owned focus still run.
+    if (
+      event.button === 0 &&
+      target.closest("summary, wa-dropdown>[slot='trigger'], .agent-chat__session-overrides-open")
+    ) {
+      event.preventDefault();
+    }
+    return;
+  }
+  if (!connected) {
     return;
   }
   if (target.closest(COMPOSER_CHROME_INTERACTIVE_SELECTOR)) {
+    return;
+  }
+  const currentTarget = event.currentTarget;
+  if (!(currentTarget instanceof HTMLElement)) {
     return;
   }
   currentTarget
@@ -227,5 +243,29 @@ export function restoreHistoryCaret(target: HTMLTextAreaElement, direction: "up"
     const caret = direction === "up" ? 0 : target.value.length;
     target.selectionStart = caret;
     target.selectionEnd = caret;
+  });
+}
+
+// Shared by the slash and skill composer menus, which resolve their own
+// active-option id but scroll the same ".slash-menu__scroll" viewport shape.
+export function scrollActiveMenuOptionIntoView(activeId: string | null): void {
+  if (!activeId) {
+    return;
+  }
+  requestAnimationFrame(() => {
+    const activeOption = document.getElementById(activeId);
+    const scrollRegion = activeOption?.closest<HTMLElement>(".slash-menu__scroll");
+    if (!activeOption || !scrollRegion) {
+      return;
+    }
+    const menuBounds = scrollRegion.getBoundingClientRect();
+    const optionBounds = activeOption.getBoundingClientRect();
+    // scrollIntoView also moves the short-landscape composer and page. Keep
+    // keyboard navigation owned by the menu so textarea focus stays stable.
+    if (optionBounds.top < menuBounds.top) {
+      scrollRegion.scrollTop -= menuBounds.top - optionBounds.top;
+    } else if (optionBounds.bottom > menuBounds.bottom) {
+      scrollRegion.scrollTop += optionBounds.bottom - menuBounds.bottom;
+    }
   });
 }
