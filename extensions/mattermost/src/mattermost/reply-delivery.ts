@@ -20,6 +20,7 @@ import type {
   ReplyFollowupAdmissionBarrierTimeoutPolicy,
   ReplyPayload,
 } from "openclaw/plugin-sdk/reply-runtime";
+import { requiresMattermostMediaUpload } from "../normalize.js";
 import {
   resolveMattermostReplyDeliveryBarrierTimeoutMs,
   type CreateDmChannelRetryOptions,
@@ -36,6 +37,7 @@ type SendMattermostMessage = (
     accountId?: string;
     mediaUrl?: string;
     mediaLocalRoots?: readonly string[];
+    requireMediaUpload?: boolean;
     replyToId?: string;
     onDmChannelResolution?: (resolution: PromiseLike<unknown>) => void;
   },
@@ -166,11 +168,14 @@ export async function deliverMattermostReplyPayload(params: {
         acceptedContents.push(result.content);
       },
       sendMedia: async ({ mediaUrl, caption }) => {
+        // Require upload for local media so a failure surfaces instead of
+        // silently posting the caption alone (mirrors channel.ts send paths).
         const result = await params.sendMessage(params.to, caption ?? "", {
           cfg: params.cfg,
           accountId: params.accountId,
           mediaUrl,
           mediaLocalRoots,
+          ...(requiresMattermostMediaUpload(mediaUrl) ? { requireMediaUpload: true } : {}),
           replyToId: params.replyToId,
           ...(params.onDmChannelResolution
             ? { onDmChannelResolution: params.onDmChannelResolution }

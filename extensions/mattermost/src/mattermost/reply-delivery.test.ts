@@ -286,6 +286,9 @@ describe("deliverMattermostReplyPayload", () => {
           cfg,
           accountId: "default",
           mediaUrl,
+          // Local (non-http) media must require a successful upload so a
+          // failure surfaces instead of silently posting the caption alone.
+          requireMediaUpload: true,
           replyToId: "root-post",
           mediaLocalRoots: expect.arrayContaining([
             path.join(stateDir, "media"),
@@ -299,6 +302,29 @@ describe("deliverMattermostReplyPayload", () => {
     } finally {
       await openClawState.cleanup();
     }
+  });
+
+  it("does not require upload for remote (http) media captions", async () => {
+    const sendMessage = createSendMessageMock();
+    const cfg = {} satisfies OpenClawConfig;
+    const core = createReplyDeliveryCore();
+
+    await deliverMattermostReplyPayload({
+      core,
+      cfg,
+      payload: { text: "caption", mediaUrl: "https://example.com/photo.png" },
+      to: "channel:town-square",
+      accountId: "default",
+      agentId: "agent-1",
+      replyToId: "root-post",
+      textLimit: 4000,
+      tableMode: "off",
+      sendMessage,
+    });
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    const options = sendMessage.mock.calls[0]?.[2] as { requireMediaUpload?: boolean };
+    expect(options.requireMediaUpload).toBeUndefined();
   });
 
   it("forwards replyToId for text-only chunked replies", async () => {
