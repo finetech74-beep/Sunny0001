@@ -60,6 +60,7 @@ import {
   expectedIntegrityForNpmUpdate,
   isBundledVersionNewer,
   isNpmMetadataCompatibleWithCurrentHost,
+  isUnavailableNpmTarget,
   isPluginInstallRecordUpdateSource,
   isTrustedSourceLinkedOfficialNpmUpdate,
   npmUpdateFailureSpec,
@@ -491,6 +492,26 @@ export async function updateNpmInstalledPlugins(params: {
           recordFailure(pluginId, `Failed to check ${pluginId}: ${metadataResult.error}`, {
             code,
             installedPayloadRunnable: await hasRunnableInstalledPayloadForFailure(code),
+          });
+          continue;
+        }
+        if (
+          updateChannel === "stable" &&
+          params.versionBoundToCorePluginIds?.has(pluginId) &&
+          isUnavailableNpmTarget({ ok: false, error: metadataResult.error }) &&
+          currentVersion !== undefined &&
+          (await hasRunnableInstalledPayloadForFailure(
+            PLUGIN_INSTALL_ERROR_CODE.NPM_METADATA_FAILURE,
+          ))
+        ) {
+          const message = `Keeping "${pluginId}" at ${currentVersion}: exact stable companion cohort ${effectiveSpec} is unavailable.`;
+          logger.warn?.(message);
+          outcomes.push({
+            pluginId,
+            status: "unchanged",
+            currentVersion,
+            nextVersion: currentVersion,
+            message,
           });
           continue;
         }
