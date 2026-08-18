@@ -13,6 +13,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -401,16 +402,18 @@ class CalendarHandler private constructor(
         ?: return null
     val isAllDay = (params["isAllDay"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: false
     val addRange = normalizeAddRange(start, end, isAllDay)
+    // contentOrNull (not content): JsonNull is a JsonPrimitive whose content is the
+    // literal string "null", which would otherwise be written into the event.
     return CalendarAddRequest(
-      title = (params["title"] as? JsonPrimitive)?.content?.trim().orEmpty(),
+      title = (params["title"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty(),
       startMs = addRange.start.toEpochMilli(),
       endMs = addRange.end.toEpochMilli(),
       isAllDay = isAllDay,
       timeZoneId = if (isAllDay) "UTC" else TimeZone.getDefault().id,
-      location = (params["location"] as? JsonPrimitive)?.content?.trim()?.ifEmpty { null },
-      notes = (params["notes"] as? JsonPrimitive)?.content?.trim()?.ifEmpty { null },
-      calendarId = (params["calendarId"] as? JsonPrimitive)?.content?.toLongOrNull(),
-      calendarTitle = (params["calendarTitle"] as? JsonPrimitive)?.content?.trim()?.ifEmpty { null },
+      location = (params["location"] as? JsonPrimitive)?.contentOrNull?.trim()?.ifEmpty { null },
+      notes = (params["notes"] as? JsonPrimitive)?.contentOrNull?.trim()?.ifEmpty { null },
+      calendarId = (params["calendarId"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
+      calendarTitle = (params["calendarTitle"] as? JsonPrimitive)?.contentOrNull?.trim()?.ifEmpty { null },
     )
   }
 
