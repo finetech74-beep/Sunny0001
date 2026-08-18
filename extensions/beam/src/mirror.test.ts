@@ -14,7 +14,7 @@ import {
   parseBeamMirrorConfig,
   type BeamMirrorUpload,
 } from "./mirror.js";
-import { BEAM_MAX_ITEMS, parseBeamUpload } from "./types.js";
+import { BEAM_MAX_ITEMS, BEAM_MAX_SESSIONS, BEAM_RETENTION_MS, parseBeamUpload } from "./types.js";
 
 const NOW = Date.parse("2026-07-27T12:00:00.000Z");
 
@@ -89,22 +89,25 @@ type SentRequest = { url: string; auth?: string; payload: BeamMirrorUpload };
 
 function captureFetch(
   sent: SentRequest[],
-  status = 200,
+  status: number | ((request: SentRequest) => number) = 200,
   onCancel?: () => void | Promise<void>,
 ): typeof fetch {
   return (async (url: unknown, init?: RequestInit) => {
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    sent.push({
+    const request: SentRequest = {
       url: String(url),
       ...(headers.Authorization ? { auth: headers.Authorization } : {}),
       payload: JSON.parse(init?.body as string) as BeamMirrorUpload,
-    });
+    };
+    sent.push(request);
     const body = onCancel
       ? new ReadableStream<Uint8Array>({
           cancel: onCancel,
         })
       : "{}";
-    return new Response(body, { status });
+    return new Response(body, {
+      status: typeof status === "function" ? status(request) : status,
+    });
   }) as typeof fetch;
 }
 
@@ -375,6 +378,159 @@ describe("createBeamMirrorRunner", () => {
     expect(sent).toHaveLength(2);
     expect(sent[1]?.payload.completed).toBe(true);
     expect(sent[1]?.payload.beamId).toBe(sent[0]?.payload.beamId);
+  });
+
+  it("retries a rejected completed upload until it succeeds", async () => {
+    const sent: SentRequest[] = [];
+    const statuses = [200, 503, 200];
+    const catalog = fakeCatalog({
+      id: "claude",
+      sessions: [{ threadId: "t1", recencyAt: NOW - 60_000 }],
+    });
+    let clock = NOW;
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent, () => statuses.shift() ?? 200),
+      now: () => clock,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    clock = NOW + 4 * 60 * 60_000;
+    await runner.tick();
+    await runner.tick();
+    await runner.tick();
+
+    expect(sent.map((request) => request.payload.completed)).toEqual([false, true, true]);
+  });
+
+  it("retries a completed upload after fetch throws", async () => {
+    const sent: SentRequest[] = [];
+    let failedTerminalUpload = false;
+    const catalog = fakeCatalog({
+      id: "claude",
+      sessions: [{ threadId: "t1", recencyAt: NOW - 60_000 }],
+    });
+    let clock = NOW;
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent, (request) => {
+        if (request.payload.completed && !failedTerminalUpload) {
+          failedTerminalUpload = true;
+          throw new Error("network failed");
+        }
+        return 200;
+      }),
+      now: () => clock,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    clock = NOW + 4 * 60 * 60_000;
+    await runner.tick();
+    await runner.tick();
+
+    expect(sent.map((request) => request.payload.completed)).toEqual([false, true, true]);
+  });
+
+  it("stops terminal retries after the receiver retention window", async () => {
+    const sent: SentRequest[] = [];
+    const catalog = fakeCatalog({
+      id: "claude",
+      sessions: [{ threadId: "t1", recencyAt: NOW - 60_000 }],
+    });
+    let clock = NOW;
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent),
+      now: () => clock,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    clock = NOW + BEAM_RETENTION_MS + 1;
+    await runner.tick();
+    await runner.tick();
+
+    expect(sent.map((request) => request.payload.completed)).toEqual([false]);
+  });
+
+  it("bounds retained terminal retry state to receiver capacity", async () => {
+    const sent: SentRequest[] = [];
+    let catalog = fakeCatalog({ id: "claude", sessions: [] });
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent, (request) => (request.payload.completed ? 503 : 200)),
+      now: () => NOW,
+      listCatalogs: () => [catalog],
+    });
+
+    for (let start = 0; start < BEAM_MAX_SESSIONS + 1; start += 32) {
+      catalog = fakeCatalog({
+        id: "claude",
+        sessions: Array.from(
+          { length: Math.min(32, BEAM_MAX_SESSIONS + 1 - start) },
+          (_, index) => ({ threadId: `t${start + index}`, recencyAt: NOW - index }),
+        ),
+      });
+      await runner.tick();
+    }
+
+    sent.splice(0);
+    catalog = fakeCatalog({ id: "claude", sessions: [] });
+    await runner.tick();
+
+    const evictedBeamId = beamMirrorId("claude", "gateway:local", "t0");
+    expect(sent.filter((request) => request.payload.completed)).toHaveLength(32);
+    expect(sent.some((request) => request.payload.beamId === evictedBeamId)).toBe(false);
+  });
+
+  it("rotates terminal retries when earlier entries keep failing", async () => {
+    const sent: SentRequest[] = [];
+    const lateBeamId = beamMirrorId("claude", "gateway:local", "t32");
+    let phase = 0;
+    const catalog = fakeCatalog({ id: "claude", sessions: [] });
+    catalog.list = async () => {
+      const sessions =
+        phase === 0
+          ? Array.from({ length: 32 }, (_, index) => ({
+              threadId: "t" + index,
+              recencyAt: NOW - index,
+            }))
+          : phase === 1
+            ? [
+                ...Array.from({ length: 31 }, (_, index) => ({
+                  threadId: "t" + index,
+                  recencyAt: NOW - index,
+                })),
+                { threadId: "t32", recencyAt: NOW + 1 },
+              ]
+            : [];
+      return fakeCatalog({ id: "claude", sessions }).list({});
+    };
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent, (request) =>
+        !request.payload.completed || request.payload.beamId === lateBeamId ? 200 : 503,
+      ),
+      now: () => NOW,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    phase = 1;
+    await runner.tick();
+    phase = 2;
+    await runner.tick();
+
+    expect(
+      sent.some((request) => request.payload.beamId === lateBeamId && request.payload.completed),
+    ).toBe(true);
   });
 
   it("keeps tracking for retry when the receiver rejects an upload", async () => {
