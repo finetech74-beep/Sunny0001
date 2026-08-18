@@ -1,6 +1,7 @@
 package ai.openclaw.app.node
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhotoDecodeSamplingTest {
@@ -46,6 +47,24 @@ class PhotoDecodeSamplingTest {
   fun clampsPathologicalInput() {
     assertEquals(1, PhotoDecodeSampling.inSampleSize(width = 0, maxWidth = 1600))
     assertEquals(1, PhotoDecodeSampling.inSampleSize(width = 4032, maxWidth = 0))
-    assertEquals(64, PhotoDecodeSampling.inSampleSize(width = 1_000_000, maxWidth = 240))
+  }
+
+  @Test
+  fun boundsTheIntermediateBitmapForHugeSources() {
+    // No fixed sampling ceiling: a huge source must still decode close to maxWidth rather
+    // than at a capped multiple of it, which would allocate an enormous intermediate bitmap.
+    for (width in listOf(100_000, 1_000_000, 2_000_000)) {
+      for (maxWidth in listOf(240, 512, 1600)) {
+        val sampledWidth = width / PhotoDecodeSampling.inSampleSize(width, maxWidth)
+        assertTrue(
+          "width=$width maxWidth=$maxWidth sampled=$sampledWidth must stay >= maxWidth",
+          sampledWidth >= maxWidth,
+        )
+        assertTrue(
+          "width=$width maxWidth=$maxWidth sampled=$sampledWidth must stay under 2x maxWidth",
+          sampledWidth < maxWidth * 2,
+        )
+      }
+    }
   }
 }
