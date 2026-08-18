@@ -112,8 +112,11 @@ private object SystemPhotosDataSource : PhotosDataSource {
         MediaStore.Images.Media.DATE_TAKEN,
         MediaStore.Images.Media.DATE_ADDED,
       )
+    // date_taken is NULL for images without capture metadata (screenshots, downloads,
+    // saved chat media) and SQLite orders NULL last under DESC, so leading with it
+    // pushes the newest images to the end. date_added is always set by MediaProvider.
     val sortOrder =
-      "${MediaStore.Images.Media.DATE_TAKEN} DESC, ${MediaStore.Images.Media.DATE_ADDED} DESC"
+      "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
     val args =
       Bundle().apply {
         putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
@@ -158,7 +161,7 @@ private object SystemPhotosDataSource : PhotosDataSource {
     }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-    val inSampleSize = computeInSampleSize(bounds.outWidth, maxWidth)
+    val inSampleSize = PhotoDecodeSampling.inSampleSize(bounds.outWidth, maxWidth)
     val decodeOptions = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
     val decoded =
       resolver.openInputStream(uri).use { input ->
@@ -175,19 +178,6 @@ private object SystemPhotosDataSource : PhotosDataSource {
     } finally {
       decoded.recycle()
     }
-  }
-
-  private fun computeInSampleSize(
-    width: Int,
-    maxWidth: Int,
-  ): Int {
-    var sample = 1
-    var candidate = width
-    while (candidate > maxWidth && sample < 64) {
-      sample *= 2
-      candidate = width / sample
-    }
-    return sample
   }
 
   private fun encodeJpegUnderBudget(
