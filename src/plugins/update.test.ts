@@ -1098,6 +1098,41 @@ describe("updateNpmInstalledPlugins", () => {
     ]);
   });
 
+  it("preserves a runnable version-bound companion when npm normalizes E404", async () => {
+    runCommandWithTimeoutMock.mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr:
+        "npm ERR! code E404\nnpm ERR! 404 '@openclaw/codex@2026.5.3' is not in this registry.",
+    });
+    const { config, installPath } = createNpmUpdateFixture({
+      pluginId: "codex",
+      packageName: "@openclaw/codex",
+      installedVersion: "2026.5.2",
+      runnable: true,
+    });
+
+    const result = await updatePlugin(config, "codex", {
+      updateChannel: "stable",
+      coreVersion: "2026.5.3",
+      versionBoundToCorePluginIds: new Set(["codex"]),
+      disableOnFailure: true,
+    });
+
+    expect(installPluginFromNpmSpecMock).not.toHaveBeenCalled();
+    expect(result.changed).toBe(false);
+    expect(result.config.plugins?.installs?.codex?.installPath).toBe(installPath);
+    expect(result.config.plugins?.entries?.codex?.enabled).not.toBe(false);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({
+        pluginId: "codex",
+        status: "unchanged",
+        currentVersion: "2026.5.2",
+        nextVersion: "2026.5.2",
+      }),
+    ]);
+  });
+
   it("retains the default fallback for a targeted official beta update", async () => {
     installPluginFromNpmSpecMock
       .mockResolvedValueOnce({
