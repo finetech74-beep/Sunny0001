@@ -1439,8 +1439,6 @@ extension TalkModeRuntime {
         let sagVoice = env["SAG_VOICE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let envApiKey = env["ELEVENLABS_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let localConfig = OpenClawConfigFile.loadDict()
-        let localTalk = TalkConfigParsing.bridgeFoundationDictionary(
-            localConfig["talk"] as? [String: Any])
 
         do {
             let snap: ConfigSnapshot = try await GatewayConnection.shared.requestDecoded(
@@ -1455,8 +1453,7 @@ extension TalkModeRuntime {
                     defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
                     envVoice: envVoice,
                     sagVoice: sagVoice,
-                    envApiKey: envApiKey,
-                    localTalk: localTalk))
+                    envApiKey: envApiKey))
         } catch {
             self.logger.error(
                 "talk config fetch failed: \(error.localizedDescription, privacy: .public)")

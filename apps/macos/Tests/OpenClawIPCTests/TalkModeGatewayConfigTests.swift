@@ -56,7 +56,7 @@ struct TalkModeGatewayConfigTests {
         #expect(parsed.referenceText == "reference transcript")
     }
 
-    @Test func `uses local idle timeout when gateway talk payload omits it`() {
+    @Test func `does not use local idle timeout when gateway succeeds without it`() {
         let snapshot = ConfigSnapshot(
             path: nil,
             exists: true,
@@ -70,9 +70,6 @@ struct TalkModeGatewayConfigTests {
                 ]),
             ],
             issues: nil)
-        let localTalk: [String: AnyCodable] = [
-            "idleTimeoutS": AnyCodable(30),
-        ]
 
         let parsed = TalkModeGatewayConfigParser.parse(
             snapshot: snapshot,
@@ -81,14 +78,13 @@ struct TalkModeGatewayConfigTests {
             defaultSilenceTimeoutMs: TalkDefaults.silenceTimeoutMs,
             envVoice: nil,
             sagVoice: nil,
-            envApiKey: nil,
-            localTalk: localTalk)
+            envApiKey: nil)
 
-        #expect(parsed.idleTimeoutS == 30)
+        #expect(parsed.idleTimeoutS == nil)
         #expect(parsed.silenceTimeoutMs == 700)
     }
 
-    @Test func `prefers gateway idle timeout over local file`() {
+    @Test func `gateway idle timeout is authoritative`() {
         let snapshot = ConfigSnapshot(
             path: nil,
             exists: true,
@@ -110,8 +106,7 @@ struct TalkModeGatewayConfigTests {
             defaultSilenceTimeoutMs: TalkDefaults.silenceTimeoutMs,
             envVoice: nil,
             sagVoice: nil,
-            envApiKey: nil,
-            localTalk: ["idleTimeoutS": AnyCodable(30)])
+            envApiKey: nil)
 
         #expect(parsed.idleTimeoutS == 45)
     }

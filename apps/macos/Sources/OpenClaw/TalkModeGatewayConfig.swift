@@ -40,8 +40,7 @@ enum TalkModeGatewayConfigParser {
         defaultSilenceTimeoutMs: Int,
         envVoice: String?,
         sagVoice: String?,
-        envApiKey: String?,
-        localTalk: [String: AnyCodable]? = nil) -> TalkModeGatewayConfigState
+        envApiKey: String?) -> TalkModeGatewayConfigState
     {
         let talk = snapshot.config?["talk"]?.dictionaryValue
         let selection = TalkConfigParsing.selectProviderConfig(talk, defaultProvider: defaultProvider)
@@ -50,10 +49,7 @@ enum TalkModeGatewayConfigParser {
         let silenceTimeoutMs = TalkConfigParsing.resolvedSilenceTimeoutMs(
             talk,
             fallback: defaultSilenceTimeoutMs)
-        // Older Gateways omit or reject talk.idleTimeoutS. This deadline is
-        // macOS Talk-owned; dropping the local file value silently disables it.
         let idleTimeoutS = TalkConfigParsing.resolvedIdleTimeoutS(talk)
-            ?? TalkConfigParsing.resolvedIdleTimeoutS(localTalk)
         let ui = snapshot.config?["ui"]?.dictionaryValue
         let rawSeam = ui?["seamColor"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let voice = activeConfig?["voiceId"]?.stringValue
