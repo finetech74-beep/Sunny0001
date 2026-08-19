@@ -1,6 +1,7 @@
 import type { SourceReplyDeliveryMode } from "../../../auto-reply/get-reply-options.types.js";
 import { parseSessionThreadInfoFast } from "../../../config/sessions/thread-info.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { readEmbeddedMessageDeliveryFact } from "../../embedded-agent-message-delivery.js";
 /**
  * Detects message-tool-only sends that delivered a visible source reply.
  */
@@ -10,6 +11,7 @@ import {
 } from "../../embedded-agent-message-tool-source-reply.js";
 import { messagingToolSendResolvesToCurrentSource } from "../../embedded-agent-messaging-extraction.js";
 import type { AfterToolCallContext, AfterToolCallResult, Agent } from "../../runtime/index.js";
+import { readToolResultDetails } from "../../tool-result-error.js";
 
 function argsRecordForToolCall(context: AfterToolCallContext): Record<string, unknown> {
   if (context.args && typeof context.args === "object" && !Array.isArray(context.args)) {
@@ -45,13 +47,17 @@ function isDeliveredMessageToolOnlySourceReply(params: {
 }): boolean {
   const toolName = params.context.toolCall.name;
   const args = argsRecordForToolCall(params.context);
+  const deliveryFact = readEmbeddedMessageDeliveryFact(
+    readToolResultDetails(params.context.result)?.messageDelivery,
+  );
+  const isError = params.hookResult?.isError ?? params.context.isError;
   return isDeliveredMessageToolOnlySourceReplyResult({
     sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
     toolName,
     args,
     result: params.context.result,
     hookResult: params.hookResult,
-    isError: params.hookResult?.isError ?? params.context.isError,
+    isError,
     // This hook runs in-process, but the gateway's trusted current-source
     // route tag is only applied when a signed message-action turn capability
     // accompanies the call, which this hook install site does not thread
@@ -72,6 +78,12 @@ function isDeliveredMessageToolOnlySourceReply(params: {
         hasRepliedRef: params.routeContext.hasRepliedRef,
       },
     ),
+    ...(deliveryFact
+      ? {
+          deliveryConfirmed:
+            deliveryFact.status === "settled" && (!isError || deliveryFact.partialDelivery),
+        }
+      : {}),
   });
 }
 
