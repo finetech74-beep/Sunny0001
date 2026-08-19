@@ -412,7 +412,7 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
   const processDurableInboundMessage = async (
     admission: WhatsAppIngressAdmission,
     lifecycle: WhatsAppIngressLifecycle,
-  ): Promise<"completed" | "deferred"> => {
+  ): Promise<"completed" | "deferred" | { kind: "completed"; reason?: string }> => {
     const { message: msg, ...context } = admission;
     rememberBaileysMessage(msg.key?.remoteJid, msg.key?.id, msg.message);
     const remoteJid = msg.key?.remoteJid;
@@ -426,15 +426,18 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
       preparedInboundByDurableId.delete(durableId);
     }
     if (context.skipRecentOutboundEcho === true) {
-      return "completed";
+      return { kind: "completed" };
     }
     const prepared = await preparation;
     if (prepared === null) {
-      return "completed";
+      return { kind: "completed" };
     }
     const inbound = prepared ?? (await normalizeInboundMessage(msg));
     if (!inbound) {
-      return "completed";
+      return { kind: "completed" };
+    }
+    if ("blocked" in inbound) {
+      return inbound.reason ? { kind: "completed", reason: inbound.reason } : "completed";
     }
     if (
       await maybeResolveWhatsAppQuestionReaction({
@@ -446,13 +449,13 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
         logDebug: (message) => logWhatsAppVerbose(options.verbose, message),
       })
     ) {
-      return "completed";
+      return { kind: "completed" };
     }
     const readReceipt = buildReadReceiptTarget(inbound);
     const deliveryReadReceipt = inbound.access.isSelfChat ? undefined : readReceipt;
     if (context.skipStaleAppend === true) {
       await maybeMarkNonSelfChatReadReceipt(inbound, readReceipt);
-      return "completed";
+      return { kind: "completed" };
     }
 
     const enriched = await enrichWhatsAppInboundMessage({
@@ -463,7 +466,7 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
     });
     if (!enriched) {
       await maybeMarkNonSelfChatReadReceipt(inbound, deliveryReadReceipt);
-      return "completed";
+      return { kind: "completed" };
     }
 
     recordAcceptedInboundActivity(options.accountId);
@@ -577,7 +580,7 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
       if (result.kind === "durable" && result.queueResult.kind === "completed") {
         finishPreparation(undefined);
         const inbound = await normalizeInboundMessage(msg);
-        if (inbound) {
+        if (inbound && !("blocked" in inbound)) {
           await maybeMarkNonSelfChatReadReceipt(inbound, buildReadReceiptTarget(inbound));
         }
       } else if (result.kind === "durable" && result.queueResult.kind === "accepted") {
