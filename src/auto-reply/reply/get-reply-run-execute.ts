@@ -20,6 +20,7 @@ import { readChannelContextAdmissionEvidence } from "../../channels/message-acce
 import { conversationIdentityFromMsgContext } from "../../config/sessions/conversation-identity.js";
 import { resolveGroupSessionKey } from "../../config/sessions/group.js";
 import { normalizeMediaFacts } from "../../media/media-facts.js";
+import type { MediaFact } from "../../media/media-facts.js";
 import { MEDIA_ONLY_USER_TEXT } from "../../sessions/user-turn-media.js";
 import {
   createUserTurnTranscriptRecorder,
@@ -53,6 +54,11 @@ import {
   setChannelSourceTurnId,
   shouldMintChannelSourceTurnId,
 } from "./source-turn-id.js";
+
+type MediaFactWithOriginal = MediaFact & {
+  originalPath?: string;
+  originalUrl?: string;
+};
 
 export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) {
   const {
@@ -210,7 +216,24 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
       : undefined);
   setChannelSourceTurnId(sessionCtx, sourceTurnId);
   const persistGroupSender = replyRoute.chatType === "group" || replyRoute.chatType === "channel";
-  const ctxMediaForPersistence = normalizeMediaFacts(ctx.media);
+  const isStagedMediaFact = (fact: MediaFact): fact is MediaFactWithOriginal =>
+    "originalPath" in fact && typeof fact.originalPath === "string";
+
+  const rawCtxMedia = (ctx.media ?? []).map((fact) => {
+    if (isStagedMediaFact(fact)) {
+      const copy: MediaFact = Object.assign({}, fact);
+      copy.path = fact.originalPath;
+      if (fact.originalUrl) {
+        copy.url = fact.originalUrl;
+      }
+      Reflect.deleteProperty(copy, "originalPath");
+      Reflect.deleteProperty(copy, "originalUrl");
+      Reflect.deleteProperty(copy, "workspaceDir");
+      return copy;
+    }
+    return fact;
+  });
+  const ctxMediaForPersistence = normalizeMediaFacts(rawCtxMedia);
   const unresolvedSourceIndexes = new Set(currentTurnImages.unresolvedSourceIndexes ?? []);
   const persistedCtxMedia = ctxMediaForPersistence.map((fact, index) =>
     unresolvedSourceIndexes.has(index) ? { ...fact, hydrationSuppressed: true } : fact,

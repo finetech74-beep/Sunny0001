@@ -1,5 +1,4 @@
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
-// Shared queue type contracts for admission, drain, and fallback handling.
 import type { QueueMode } from "../../../../packages/gateway-protocol/src/schema/logs-chat.js";
 import type { AutoFallbackPrimaryProbe } from "../../../agents/agent-scope.js";
 import type { ExecToolDefaults } from "../../../agents/bash-tools.js";
@@ -16,6 +15,9 @@ import type { SessionEntry, SessionToolOverrides } from "../../../config/session
 import type { ReplyToMode } from "../../../config/types.base.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import type { GroupToolPolicyConfig } from "../../../config/types.tools.js";
+// Shared queue type contracts for admission, drain, and fallback handling.
+import { logVerbose } from "../../../globals.js";
+import { logError } from "../../../logger.js";
 import type { MediaFact } from "../../../media/media-facts.js";
 import type { PromptImageOrderEntry } from "../../../media/prompt-image-order.js";
 import type { PluginHookChannelContext } from "../../../plugins/hook-types.js";
@@ -148,6 +150,7 @@ export type FollowupRun = {
   originatingReplyToMode?: ReplyToMode;
   /** Chat type for context-aware threading (e.g., DM vs channel). */
   originatingChatType?: string;
+  hostWorkspaceStagingDir?: string;
   run: {
     agentId: string;
     agentDir: string;
@@ -256,7 +259,10 @@ const retiredTurnAdoptionCancellationLifecycles = new WeakSet<TurnAdoptionLifecy
 const completedTurnAdoptionLifecycles = new WeakSet<TurnAdoptionLifecycle>();
 const completedTurnAdoptionLifecycleCallbacks = new WeakSet<TurnAdoptionLifecycle>();
 
-type FollowupLifecycleRun = Pick<FollowupRun, "steerPending" | "turnAdoptionLifecycle">;
+type FollowupLifecycleRun = Pick<
+  FollowupRun,
+  "steerPending" | "turnAdoptionLifecycle" | "hostWorkspaceStagingDir"
+>;
 
 export function markFollowupRunEnqueued(run: FollowupLifecycleRun): boolean {
   const lifecycle = run.turnAdoptionLifecycle;
@@ -307,11 +313,50 @@ export async function admitFollowupRunLifecycle(run: FollowupLifecycleRun): Prom
   }
 }
 
+const completedHostStagingCleanups = new WeakSet<FollowupLifecycleRun>();
+
 export function completeFollowupRunLifecycle(run: FollowupLifecycleRun): void {
   run.steerPending?.settle(false);
   const lifecycle = run.turnAdoptionLifecycle;
 
+  const cleanupHostStaging = () => {
+    if (run.hostWorkspaceStagingDir && !completedHostStagingCleanups.has(run)) {
+      completedHostStagingCleanups.add(run);
+      // Fire-and-forget deletion of the staging directory
+      import("node:path")
+        .then(async (path) => {
+          const fs = await import("node:fs/promises");
+          await fs
+            .rm(run.hostWorkspaceStagingDir!, { recursive: true, force: true })
+            .then(() => {
+              logVerbose(
+                `[host-staging-cleanup] Successfully cleaned up queued host workspace staging directory: ${path.basename(run.hostWorkspaceStagingDir!)}`,
+              );
+            })
+            .catch((error: unknown) => {
+              const errorCode =
+                error instanceof Error && "code" in error && typeof error.code === "string"
+                  ? error.code
+                  : "UNKNOWN";
+              const msg = `[host-staging-cleanup] Failed to clean up queued host workspace staging directory (terminal): ${path.basename(run.hostWorkspaceStagingDir!)} (${errorCode})`;
+              logError(msg);
+              logVerbose(msg);
+            });
+        })
+        .catch((error: unknown) => {
+          const errorCode =
+            error instanceof Error && "code" in error && typeof error.code === "string"
+              ? error.code
+              : "UNKNOWN";
+          const msg = `[host-staging-cleanup] Failed to load modules for queued host workspace staging directory cleanup (terminal) (${errorCode})`;
+          logError(msg);
+          logVerbose(msg);
+        });
+    }
+  };
+
   const finish = () => {
+    cleanupHostStaging();
     if (!lifecycle || completedTurnAdoptionLifecycleCallbacks.has(lifecycle)) {
       return;
     }
