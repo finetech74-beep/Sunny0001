@@ -20,6 +20,19 @@ struct TalkModeGatewayConfigState {
 }
 
 enum TalkModeGatewayConfigParser {
+    static func snapshot(fromLocalConfig dict: [String: Any]) -> ConfigSnapshot? {
+        guard !dict.isEmpty else { return nil }
+        return ConfigSnapshot(
+            path: nil,
+            exists: true,
+            raw: nil,
+            hash: nil,
+            parsed: nil,
+            valid: true,
+            config: TalkConfigParsing.bridgeFoundationDictionary(dict),
+            issues: nil)
+    }
+
     static func parse(
         snapshot: ConfigSnapshot,
         defaultProvider: String,
@@ -27,7 +40,8 @@ enum TalkModeGatewayConfigParser {
         defaultSilenceTimeoutMs: Int,
         envVoice: String?,
         sagVoice: String?,
-        envApiKey: String?) -> TalkModeGatewayConfigState
+        envApiKey: String?,
+        localTalk: [String: AnyCodable]? = nil) -> TalkModeGatewayConfigState
     {
         let talk = snapshot.config?["talk"]?.dictionaryValue
         let selection = TalkConfigParsing.selectProviderConfig(talk, defaultProvider: defaultProvider)
@@ -36,7 +50,10 @@ enum TalkModeGatewayConfigParser {
         let silenceTimeoutMs = TalkConfigParsing.resolvedSilenceTimeoutMs(
             talk,
             fallback: defaultSilenceTimeoutMs)
+        // Older Gateways omit or reject talk.idleTimeoutS. This deadline is
+        // macOS Talk-owned; dropping the local file value silently disables it.
         let idleTimeoutS = TalkConfigParsing.resolvedIdleTimeoutS(talk)
+            ?? TalkConfigParsing.resolvedIdleTimeoutS(localTalk)
         let ui = snapshot.config?["ui"]?.dictionaryValue
         let rawSeam = ui?["seamColor"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let voice = activeConfig?["voiceId"]?.stringValue

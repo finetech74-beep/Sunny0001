@@ -1438,43 +1438,39 @@ extension TalkModeRuntime {
         let envVoice = env["ELEVENLABS_VOICE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sagVoice = env["SAG_VOICE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let envApiKey = env["ELEVENLABS_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localConfig = OpenClawConfigFile.loadDict()
+        let localTalk = TalkConfigParsing.bridgeFoundationDictionary(
+            localConfig["talk"] as? [String: Any])
 
         do {
             let snap: ConfigSnapshot = try await GatewayConnection.shared.requestDecoded(
                 method: .talkConfig,
                 params: ["includeSecrets": AnyCodable(true)],
                 timeoutMs: 8000)
-            let parsed = TalkModeGatewayConfigParser.parse(
-                snapshot: snap,
-                defaultProvider: Self.defaultTalkProvider,
-                defaultModelIdFallback: Self.defaultModelIdFallback,
-                defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
-                envVoice: envVoice,
-                sagVoice: sagVoice,
-                envApiKey: envApiKey)
-            if parsed.missingResolvedPayload {
-                self.ttsLogger.info("talk config ignored: normalized payload missing talk.resolved")
-            }
-            await MainActor.run {
-                AppStateStore.shared.seamColorHex = parsed.seamColorHex
-            }
-            if parsed.activeProvider == Self.defaultTalkProvider {
-                self.ttsLogger.info("talk config provider from talk.resolved")
-            } else if parsed.activeProvider == Self.mlxTalkProvider ||
-                parsed.activeProvider == Self.systemTalkProvider
-            {
-                self.ttsLogger.info(
-                    "talk provider \(parsed.activeProvider, privacy: .public) active")
-            } else {
-                self.ttsLogger
-                    .info(
-                        """
-                        talk provider \(parsed.activeProvider, privacy: .public) uses gateway talk.speak \
-                        with system voice fallback
-                        """)
-            }
-            return parsed
+            return await self.adoptParsedTalkConfig(
+                TalkModeGatewayConfigParser.parse(
+                    snapshot: snap,
+                    defaultProvider: Self.defaultTalkProvider,
+                    defaultModelIdFallback: Self.defaultModelIdFallback,
+                    defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
+                    envVoice: envVoice,
+                    sagVoice: sagVoice,
+                    envApiKey: envApiKey,
+                    localTalk: localTalk))
         } catch {
+            self.logger.error(
+                "talk config fetch failed: \(error.localizedDescription, privacy: .public)")
+            if let localSnap = TalkModeGatewayConfigParser.snapshot(fromLocalConfig: localConfig) {
+                return await self.adoptParsedTalkConfig(
+                    TalkModeGatewayConfigParser.parse(
+                        snapshot: localSnap,
+                        defaultProvider: Self.defaultTalkProvider,
+                        defaultModelIdFallback: Self.defaultModelIdFallback,
+                        defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
+                        envVoice: envVoice,
+                        sagVoice: sagVoice,
+                        envApiKey: envApiKey))
+            }
             return TalkModeGatewayConfigParser.fallback(
                 defaultModelIdFallback: Self.defaultModelIdFallback,
                 defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
@@ -1482,6 +1478,33 @@ extension TalkModeRuntime {
                 sagVoice: sagVoice,
                 envApiKey: envApiKey)
         }
+    }
+
+    private func adoptParsedTalkConfig(
+        _ parsed: TalkModeGatewayConfigState) async -> TalkModeGatewayConfigState
+    {
+        if parsed.missingResolvedPayload {
+            self.ttsLogger.info("talk config ignored: normalized payload missing talk.resolved")
+        }
+        await MainActor.run {
+            AppStateStore.shared.seamColorHex = parsed.seamColorHex
+        }
+        if parsed.activeProvider == Self.defaultTalkProvider {
+            self.ttsLogger.info("talk config provider from talk.resolved")
+        } else if parsed.activeProvider == Self.mlxTalkProvider ||
+            parsed.activeProvider == Self.systemTalkProvider
+        {
+            self.ttsLogger.info(
+                "talk provider \(parsed.activeProvider, privacy: .public) active")
+        } else {
+            self.ttsLogger
+                .info(
+                    """
+                    talk provider \(parsed.activeProvider, privacy: .public) uses gateway talk.speak \
+                    with system voice fallback
+                    """)
+        }
+        return parsed
     }
 
     // MARK: - Audio level handling
