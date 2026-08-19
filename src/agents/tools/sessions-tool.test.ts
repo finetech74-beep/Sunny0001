@@ -20,9 +20,7 @@ import {
   expectOmittedResolvedAcknowledgement,
   expectedResolvedOmission,
 } from "./sessions-tool.test-helpers.js";
-
 type AgentToolGatewayRequest = Parameters<AgentToolGatewayRequestCaller>[0];
-
 describe("sessions tool", () => {
   it("carries the persisted fixed-store owner for a bare patch key", async () => {
     const callGateway = vi.fn().mockResolvedValue({});
@@ -147,6 +145,7 @@ describe("sessions tool", () => {
           type: "string",
           enum: [
             "patch",
+            "patch_many",
             "reset",
             "delete",
             "assign_owner",
@@ -158,6 +157,8 @@ describe("sessions tool", () => {
         },
         deleteTranscript: { type: "boolean" },
         label: { type: "string", description: expect.stringContaining("Empty string clears") },
+        unread: { type: "boolean" },
+        targets: { type: "array", maxItems: 100 },
         icon: {
           type: "string",
           description: expect.stringContaining(
@@ -767,20 +768,20 @@ describe("sessions tool", () => {
 
     const result = await tool.execute("patch-sidebar", {
       action: "patch",
-      label: "Movies",
+      category: "Movies",
     });
 
     expect(callGateway).toHaveBeenCalledWith({
       method: "sessions.patch",
       params: {
         key: "agent:main:main",
-        label: "Movies",
+        category: "Movies",
       },
     });
     expect(result.details).toEqual({
       status: "updated",
       sessionKey: "agent:main:main",
-      updated: ["label"],
+      updated: ["category"],
     });
     const text = (result.content[0] as { text?: string } | undefined)?.text ?? "";
     expect(text).not.toContain('"entry"');
@@ -996,7 +997,6 @@ describe("sessions tool", () => {
       });
     });
   });
-
   it("rejects an empty patch", async () => {
     const callGateway = vi.fn();
     const tool = createSessionsTool({

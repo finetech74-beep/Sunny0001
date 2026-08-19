@@ -1,4 +1,3 @@
-/** Session self-service tool. */
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { Type } from "typebox";
 import type {
@@ -44,9 +43,11 @@ import {
 } from "./sessions-access.js";
 import { resolveSessionToolContext } from "./sessions-helpers.js";
 import { resolveSessionReference, shouldResolveSessionIdInput } from "./sessions-resolution.js";
+import { executeSessionsPatchMany } from "./sessions-tool-patch-many.js";
 
 const ACTIONS = [
   "patch",
+  "patch_many",
   "reset",
   "delete",
   "assign_owner",
@@ -108,6 +109,7 @@ const SessionsToolSchema = Type.Object(
     label: Type.Optional(
       Type.String({ description: "Sidebar title override. Empty string clears it." }),
     ),
+    unread: Type.Optional(Type.Boolean({ description: "Mark the session unread or read." })),
     icon: Type.Optional(
       Type.String({
         description: `Persistent sidebar icon: a single emoji, or a named icon: ${SESSION_ICON_GLYPH_DESCRIPTION}. Empty string clears it. Distinct from attention, which is temporary.`,
@@ -158,6 +160,22 @@ const SessionsToolSchema = Type.Object(
     ),
     name: Type.Optional(Type.String({ description: "Group name" })),
     to: Type.Optional(Type.String({ description: "New group name" })),
+    targets: Type.Optional(
+      Type.Array(
+        Type.Object(
+          {
+            sessionKey: Type.String(),
+            expectedSessionId: Type.Optional(Type.String()),
+          },
+          { additionalProperties: false },
+        ),
+        {
+          minItems: 1,
+          maxItems: 100,
+          description: "Visible sessions for patch_many; maximum 100.",
+        },
+      ),
+    ),
   },
   { additionalProperties: false },
 );
@@ -233,6 +251,7 @@ async function resolvePatchTarget(
 ): Promise<{
   agentId: string;
   cfg: OpenClawConfig;
+  expectedSessionId?: string;
   isRequesterSession: boolean;
   key: string;
   requesterAgentId: string;
@@ -286,6 +305,9 @@ async function resolvePatchTarget(
   });
   const isRequesterSession =
     resolved.key === context.effectiveRequesterKey && agentId === requesterAgentId;
+  let expectedSessionId = isRequesterSession
+    ? normalizeOptionalString(opts.agentSessionId)
+    : undefined;
   if (!isRequesterSession) {
     // Session visibility is the configured read/write scope for session tools;
     // the action only selects error copy. Owner gating remains separate.
@@ -312,10 +334,12 @@ async function resolvePatchTarget(
     if (!access.allowed) {
       throw new ToolAuthorizationError(access.error);
     }
+    expectedSessionId = access.expectedSessionId;
   }
   return {
     agentId,
     cfg: context.cfg,
+    ...(expectedSessionId ? { expectedSessionId } : {}),
     isRequesterSession,
     key: resolved.key,
     requesterAgentId,
@@ -333,7 +357,7 @@ export function createSessionsTool(opts: SessionsToolOptions = {}): AnyAgentTool
     label: "Sessions",
     name: "sessions",
     description:
-      "Session settings, ownership, reset, delete, and sidebar categories: patch label/icon/category/status, pin, archive/restore, model/thinking override; category assigns one session while group_set replaces the ordered category catalog; assign_owner hands responsibility to a human or agent; reset/delete visible sessions; group_list/group_set/group_rename/group_delete.",
+      "Session settings, ownership, reset, delete, and groups: patch label/icon/category/status, unread, pin, archive/restore, model/thinking override; patch_many changes category/unread for up to 100 visible sessions; assign_owner hands responsibility to a human or agent; reset/delete visible sessions; group_list/group_set/group_rename/group_delete.",
     parameters: SessionsToolSchema,
     execute: async (_toolCallId, rawArgs) => {
       const params = rawArgs as Record<string, unknown>;
@@ -444,6 +468,21 @@ export function createSessionsTool(opts: SessionsToolOptions = {}): AnyAgentTool
           }),
         );
       }
+      if (action === "patch_many") {
+        return jsonResult(
+          await executeSessionsPatchMany({
+            raw: params,
+            callGateway: gatewayRequest,
+            resolveTarget: async (sessionKey) =>
+              await resolvePatchTarget(
+                { ...opts, config: opts.config ?? getRuntimeConfig() },
+                sessionKey,
+                gatewayRequest,
+              ),
+            resultFitsBudget: sessionsToolResultFitsBudget,
+          }),
+        );
+      }
       if (action !== "patch") {
         throw new ToolInputError(`Unknown action: ${action}`);
       }
@@ -471,6 +510,10 @@ export function createSessionsTool(opts: SessionsToolOptions = {}): AnyAgentTool
         key,
         ...lifecycleIdentity,
         ...(params.label !== undefined ? { label: readClearableString(params, "label") } : {}),
+        ...(params.category !== undefined
+          ? { category: readClearableString(params, "category") }
+          : {}),
+        ...(params.unread !== undefined ? { unread: readBooleanParam(params, "unread") } : {}),
         ...(params.icon !== undefined ? { icon: readClearableString(params, "icon") } : {}),
         ...(params.category !== undefined
           ? { category: readClearableString(params, "category") }
