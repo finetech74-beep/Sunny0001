@@ -2301,8 +2301,7 @@ export default {
                 continue;
               }
               sawFinal ||= event === "chat" && lifecycle.state === "final";
-              sawTerminalSnapshot ||=
-                event === "sessions.changed" && lifecycle.phase === "end";
+              sawTerminalSnapshot ||= event === "sessions.changed" && lifecycle.phase === "end";
             }
             return sawFinal && sawTerminalSnapshot ? true : null;
           },

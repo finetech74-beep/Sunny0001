@@ -3670,46 +3670,40 @@ describe("tui-event-handlers: streaming watchdog", () => {
       event: { phase: "end", runId: "run-terminal-event" },
     },
     { name: "a patch snapshot", event: { reason: "patch" } },
-  ])(
-    "clears stale activity and its watchdog notice from $name",
-    ({ event }) => {
-      const { state, chatLog, setActivityStatus, handlers } = createHarness({
-        streamingWatchdogMs: 5_000,
-      });
+  ])("clears stale activity and its watchdog notice from $name", ({ event }) => {
+    const { state, chatLog, setActivityStatus, handlers } = createHarness({
+      streamingWatchdogMs: 5_000,
+    });
 
-      handlers.handleChatEvent({
-        runId: "run-stale",
-        message: { content: "complete reply" },
-      });
-      state.activityStatus = "streaming";
-      vi.advanceTimersByTime(5_001);
-      expect(chatLog.addPendingSystem).toHaveBeenCalledWith("run-stale", expectedTimeoutMessage);
+    handlers.handleChatEvent({
+      runId: "run-stale",
+      message: { content: "complete reply" },
+    });
+    state.activityStatus = "streaming";
+    vi.advanceTimersByTime(5_001);
+    expect(chatLog.addPendingSystem).toHaveBeenCalledWith("run-stale", expectedTimeoutMessage);
 
-      handlers.handleSessionsChangedEvent({ ...event, activeRunIds: [] });
+    handlers.handleSessionsChangedEvent({ ...event, activeRunIds: [] });
 
-      expect(state.activeChatRunId).toBeNull();
-      expect(state.activityStatus).toBe("idle");
-      expect(setActivityStatus).toHaveBeenLastCalledWith("idle");
-      expect(chatLog.dismissPendingSystem).toHaveBeenCalledWith("run-stale");
+    expect(state.activeChatRunId).toBeNull();
+    expect(state.activityStatus).toBe("idle");
+    expect(setActivityStatus).toHaveBeenLastCalledWith("idle");
+    expect(chatLog.dismissPendingSystem).toHaveBeenCalledWith("run-stale");
 
-      handlers.handleChatEvent({
-        runId: "run-terminal-event",
-        state: "final",
-        message: { content: [{ type: "text", text: "complete reply" }] },
-      });
-      expect(state.activeChatRunId).toBeNull();
-      expect(chatLog.finalizeAssistant).toHaveBeenCalledWith(
-        "complete reply",
-        "run-terminal-event",
-      );
+    handlers.handleChatEvent({
+      runId: "run-terminal-event",
+      state: "final",
+      message: { content: [{ type: "text", text: "complete reply" }] },
+    });
+    expect(state.activeChatRunId).toBeNull();
+    expect(chatLog.finalizeAssistant).toHaveBeenCalledWith("complete reply", "run-terminal-event");
 
-      chatLog.addPendingSystem.mockClear();
-      vi.advanceTimersByTime(10_000);
-      expect(chatLog.addPendingSystem).not.toHaveBeenCalled();
+    chatLog.addPendingSystem.mockClear();
+    vi.advanceTimersByTime(10_000);
+    expect(chatLog.addPendingSystem).not.toHaveBeenCalled();
 
-      handlers.dispose?.();
-    },
-  );
+    handlers.dispose?.();
+  });
 
   it.each([
     {
