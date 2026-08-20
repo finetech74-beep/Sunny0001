@@ -47,19 +47,17 @@ export function buildCronSuggestions(params: {
   const jobTargets = params.cron.cronJobs
     .map((job) => (typeof job.delivery?.to === "string" ? job.delivery.to.trim() : ""))
     .filter(Boolean);
+  const failureAlertTargets = params.cron.cronJobs.flatMap((job) =>
+    typeof job.failureAlert === "object" && job.failureAlert?.to ? [job.failureAlert.to] : [],
+  );
   const accountTargets = (
     channel === "last"
       ? Object.values(params.channels.channelsSnapshot?.channelAccounts ?? {}).flat()
       : (params.channels.channelsSnapshot?.channelAccounts?.[channel] ?? [])
   )
-    .flatMap((account) => [account.accountId, account.name])
-    .filter((value): value is string => typeof value === "string")
+    .map((account) => account.accountId)
     .map((value) => value.trim())
     .filter(Boolean);
-  const deliveryTargets = normalizeSortedUniqueTrimmedStringList([
-    ...jobTargets,
-    ...accountTargets,
-  ]);
   return {
     agentSuggestions,
     modelSuggestions,
@@ -67,7 +65,15 @@ export function buildCronSuggestions(params: {
     accountTargets,
     deliveryToSuggestions:
       params.cron.cronForm.deliveryMode === "webhook"
-        ? deliveryTargets.filter((value) => /^https?:\/\//i.test(value))
-        : deliveryTargets,
+        ? normalizeSortedUniqueTrimmedStringList(jobTargets).filter((value) =>
+            /^https?:\/\//i.test(value),
+          )
+        : normalizeSortedUniqueTrimmedStringList(jobTargets),
+    failureToSuggestions:
+      params.cron.cronForm.failureAlertDeliveryMode === "webhook"
+        ? normalizeSortedUniqueTrimmedStringList(failureAlertTargets).filter((value) =>
+            /^https?:\/\//i.test(value),
+          )
+        : normalizeSortedUniqueTrimmedStringList(failureAlertTargets),
   };
 }

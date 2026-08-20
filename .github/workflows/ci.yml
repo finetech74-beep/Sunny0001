@@ -1751,8 +1751,10 @@ jobs:
       - *cache_playwright_chromium
       - *install_playwright_chromium
 
-      - name: Build Control UI bundle for real-Gateway tests
-        run: pnpm ui:build
+      # The child-process Cron test needs a built Gateway entrypoint. Prepare it
+      # before the UI so the mounted Control UI is the final dist artifact.
+      - name: Build Gateway and Control UI bundles for real-Gateway tests
+        run: node scripts/run-node.mjs --help && pnpm ui:build
 
       - name: Test MCP app conformance with a real Gateway
         run: >-
@@ -1770,6 +1772,16 @@ jobs:
           --config test/vitest/vitest.ui-e2e.config.ts
           --configLoader runner
           ui/src/e2e/control-ui-auth-transports.e2e.test.ts
+
+      - name: Test Cron conversation targets with a real Gateway
+        env:
+          OPENCLAW_CAPTURE_UI_PROOF: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_ui_proof && '1' || '0' }}
+          OPENCLAW_UI_E2E_ARTIFACT_DIR: .artifacts/control-ui-e2e/real-gateway
+        run: >-
+          node scripts/run-vitest.mjs run
+          --config test/vitest/vitest.ui-e2e.config.ts
+          --configLoader runner
+          ui/src/e2e/cron-conversation-targets-real-gateway.e2e.test.ts
 
       - name: Upload sanitized Control UI real-Gateway proof
         if: always() && github.event_name == 'workflow_dispatch' && inputs.capture_ui_proof
