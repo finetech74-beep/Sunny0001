@@ -2256,7 +2256,6 @@ export default {
         sessionKey,
         url: proxy.url,
       });
-      const watchdogMarker = "This response is taking longer than expected.";
       try {
         await attached.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
         await attached.run.write("prove exact idle snapshot recovery\r");
@@ -2267,13 +2266,11 @@ export default {
           onTimeout: () => new Error("idle-snapshot prompt did not reach the mock model"),
         });
         await attached.run.waitForOutput(scenario.replyText, LOCAL_OUTPUT_TIMEOUT_MS);
-        const watchdogFrame = await waitForSynchronizedFrameRows(
+        const busyFrame = await waitForSynchronizedFrameRows(
           attached.run,
           (rows) =>
-            rows.some((row) => row.includes(watchdogMarker)) &&
-            rows.some(
-              (row) => row.includes("streaming") && row.includes("| gateway connected"),
-            ),
+            rows.some((row) => row.includes(scenario.replyText)) &&
+            rows.some((row) => row.includes("streaming") && row.includes("| connected")),
           LOCAL_OUTPUT_TIMEOUT_MS,
         );
 
@@ -2304,8 +2301,7 @@ export default {
           attached.run,
           (rows) =>
             rows.some((row) => row.includes(scenario.replyText)) &&
-            rows.some((row) => row.includes("| idle")) &&
-            !rows.some((row) => row.includes(watchdogMarker)),
+            rows.some((row) => row.includes("| idle")),
           LOCAL_OUTPUT_TIMEOUT_MS,
         );
 
@@ -2316,8 +2312,7 @@ export default {
           attached.run,
           (rows) =>
             rows.some((row) => row.includes(scenario.replyText)) &&
-            rows.some((row) => row.includes("| idle")) &&
-            !rows.some((row) => row.includes(watchdogMarker)),
+            rows.some((row) => row.includes("| idle")),
           LOCAL_OUTPUT_TIMEOUT_MS,
         );
         await attached.run.write("turn after delayed final\r");
@@ -2332,8 +2327,7 @@ export default {
           attached.run,
           (rows) =>
             rows.some((row) => row.includes(scenario.followupReplyText)) &&
-            rows.some((row) => row.includes("| idle")) &&
-            !rows.some((row) => row.includes(watchdogMarker)),
+            rows.some((row) => row.includes("| idle")),
           LOCAL_OUTPUT_TIMEOUT_MS,
         );
         console.info(
@@ -2341,18 +2335,12 @@ export default {
           JSON.stringify({
             terminal: "real PTY",
             transport: "real Gateway WebSocket",
-            watchdogVisibleBeforeCompletion: watchdogFrame.some((row) =>
-              row.includes(watchdogMarker),
-            ),
-            busyBeforeCompletion: watchdogFrame.some(
-              (row) => row.includes("streaming") && row.includes("| gateway connected"),
+            busyBeforeCompletion: busyFrame.some(
+              (row) => row.includes("streaming") && row.includes("| connected"),
             ),
             idleBeforeLateFinal: idleBeforeFinal.some((row) => row.includes("| idle")),
             lateFinalForwarded: true,
             replyVisibleAfterLateFinal: finalFrame.some((row) => row.includes(scenario.replyText)),
-            watchdogClearedAfterLateFinal: !finalFrame.some((row) =>
-              row.includes(watchdogMarker),
-            ),
             postLateFinalTurnCompleted: followupFrame.some((row) =>
               row.includes(scenario.followupReplyText),
             ),

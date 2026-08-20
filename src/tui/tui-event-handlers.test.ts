@@ -3704,6 +3704,55 @@ describe("tui-event-handlers: streaming watchdog", () => {
   });
 
   it.each([
+    {
+      name: "sending",
+      pendingSubmit: sendingSubmit("run-pending"),
+      activityStatus: "sending",
+    },
+    {
+      name: "accepted",
+      pendingSubmit: acceptedSubmit("run-pending"),
+      activityStatus: "waiting",
+    },
+  ])(
+    "preserves $name pending-submit activity when the Gateway proves stale runs idle",
+    ({ pendingSubmit, activityStatus }) => {
+      const { state, chatLog, setActivityStatus, handlers } = createHarness({
+        streamingWatchdogMs: 5_000,
+      });
+
+      handlers.handleChatEvent({
+        runId: "run-stale",
+        message: { content: "complete reply" },
+      });
+      vi.advanceTimersByTime(5_001);
+      expect(chatLog.addPendingSystem).toHaveBeenCalledWith("run-stale", expectedTimeoutMessage);
+
+      state.pendingSubmit = pendingSubmit;
+      state.activityStatus = activityStatus;
+      setActivityStatus.mockClear();
+
+      handlers.handleSessionsChangedEvent({
+        phase: "end",
+        runId: "run-terminal-event",
+        activeRunIds: [],
+      });
+
+      expect(state.activeChatRunId).toBeNull();
+      expect(state.pendingSubmit).toEqual(pendingSubmit);
+      expect(state.activityStatus).toBe(activityStatus);
+      expect(setActivityStatus).not.toHaveBeenCalledWith("idle");
+      expect(chatLog.dismissPendingSystem).toHaveBeenCalledWith("run-stale");
+
+      chatLog.addPendingSystem.mockClear();
+      vi.advanceTimersByTime(10_000);
+      expect(chatLog.addPendingSystem).not.toHaveBeenCalled();
+
+      handlers.dispose?.();
+    },
+  );
+
+  it.each([
     { name: "a non-empty exact set", event: { activeRunIds: ["run-active"] } },
     { name: "an identity tombstone", event: { activeRunIds: null } },
     { name: "omitted identities", event: {} },

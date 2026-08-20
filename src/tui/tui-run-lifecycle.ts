@@ -70,8 +70,9 @@ export function createTuiRunLifecycle(context: TuiRunLifecycleContext) {
   let streamingWatchdogRunId: string | null = null;
 
   const flushPendingHistoryRefreshIfIdle = (activeRunIds?: string[] | null) => {
-    // Only an explicit empty exact set proves idle; null or omitted identities
-    // can still hide another live owner and must preserve local run state.
+    // Only an explicit empty exact set proves no Gateway run is active. Null or
+    // omitted identities preserve ownership; a pending local submit keeps its
+    // sending/waiting activity while stale Gateway run state is retired.
     if (Array.isArray(activeRunIds) && activeRunIds.length === 0) {
       const staleRunIds = new Set(sessionRuns.keys());
       if (state.activeChatRunId) {
@@ -83,8 +84,10 @@ export function createTuiRunLifecycle(context: TuiRunLifecycleContext) {
       }
       state.activeChatRunId = null;
       reconnectPendingRunId = null;
-      state.activityStatus = "idle";
-      setActivityStatus("idle");
+      if (!hasPendingSubmit(state)) {
+        state.activityStatus = "idle";
+        setActivityStatus("idle");
+      }
       clearStreamingWatchdog();
       tui.requestRender();
     }
