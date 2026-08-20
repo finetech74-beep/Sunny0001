@@ -40,8 +40,10 @@ import {
   formatUserFacingAssistantErrorText,
   getApiErrorPayloadFingerprint,
   isRawApiErrorPayload,
+  isTimeoutErrorMessage,
   normalizeTextForComparison,
 } from "../../embedded-agent-helpers.js";
+import { SYNTHESIZED_TIMEOUT_ERROR_TEXT } from "../../embedded-agent-helpers/error-text.js";
 import type {
   MessagingToolSend,
   MessagingToolSourceReplyPayload,
@@ -55,6 +57,7 @@ import {
 import type { PreparedProviderFailoverOwner } from "../../failover/provider-patterns.js";
 import type { ToolErrorSummary } from "../../tool-error-summary.js";
 import { buildSourceReplyPayloadState } from "./source-reply-payloads.js";
+import { markReplyPayloadAsSynthesizedTimeoutError } from "./timeout-payload-provenance.js";
 import { buildFailureWarning } from "./tool-error-warning.js";
 
 function isAssistantTextContentBlockType(value: unknown): boolean {
@@ -216,27 +219,21 @@ export function buildEmbeddedRunPayloads(params: {
   const rawErrorMessage = lastAssistantNeedsErrorSurface
     ? normalizeOptionalString(assistantForPayload?.errorMessage)
     : undefined;
+  const assistantErrorTextOptions = {
+    cfg: params.config,
+    sessionKey: params.sessionKey,
+    provider: params.provider,
+    providerOwner: params.providerOwner,
+    model: params.model,
+    authMode: params.authMode,
+  };
   const errorText =
     assistantForPayload && lastAssistantNeedsErrorSurface
       ? suppressFailureArtifacts
         ? undefined
         : lastAssistantErrored || rawErrorMessage
-          ? formatUserFacingAssistantErrorText(assistantForPayload, {
-              cfg: params.config,
-              sessionKey: params.sessionKey,
-              provider: params.provider,
-              providerOwner: params.providerOwner,
-              model: params.model,
-              authMode: params.authMode,
-            })
-          : formatAssistantErrorText(assistantForPayload, {
-              cfg: params.config,
-              sessionKey: params.sessionKey,
-              provider: params.provider,
-              providerOwner: params.providerOwner,
-              model: params.model,
-              authMode: params.authMode,
-            })
+          ? formatUserFacingAssistantErrorText(assistantForPayload, assistantErrorTextOptions)
+          : formatAssistantErrorText(assistantForPayload, assistantErrorTextOptions)
       : undefined;
   const rawErrorFingerprint = rawErrorMessage
     ? getApiErrorPayloadFingerprint(rawErrorMessage)
@@ -253,8 +250,16 @@ export function buildEmbeddedRunPayloads(params: {
   const normalizedErrorText = errorText ? normalizeTextForComparison(errorText) : null;
   const normalizedGenericBillingErrorText = normalizeTextForComparison(BILLING_ERROR_USER_MESSAGE);
   const genericErrorText = "The AI service returned an error. Please try again.";
-  if (errorText) {
-    replyItems.push({ text: errorText, isError: true });
+  const assistantErrorReplyItem = errorText ? { text: errorText, isError: true } : undefined;
+  const formattedTimeoutErrorText =
+    assistantForPayload && rawErrorMessage && isTimeoutErrorMessage(rawErrorMessage)
+      ? formatAssistantErrorText(assistantForPayload, assistantErrorTextOptions)
+      : undefined;
+  const synthesizedTimeoutError =
+    formattedTimeoutErrorText === SYNTHESIZED_TIMEOUT_ERROR_TEXT &&
+    errorText === formattedTimeoutErrorText;
+  if (assistantErrorReplyItem) {
+    replyItems.push(assistantErrorReplyItem);
   }
   const reasoningText =
     suppressAssistantArtifacts || runAborted || lastAssistantNeedsErrorSurface
@@ -464,6 +469,9 @@ export function buildEmbeddedRunPayloads(params: {
         setReplyPayloadMetadata(payload, {
           nonTerminalToolErrorWarning: true,
         });
+      }
+      if (item === assistantErrorReplyItem && synthesizedTimeoutError) {
+        markReplyPayloadAsSynthesizedTimeoutError(payload);
       }
       if (heartbeatTerminalToolFailure) {
         setReplyPayloadMetadata(payload, {

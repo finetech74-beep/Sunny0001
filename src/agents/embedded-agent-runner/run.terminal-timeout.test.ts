@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { makeAssistantMessageFixture } from "../test-helpers/assistant-message-fixtures.js";
+import { buildEmbeddedRunPayloads } from "./run/payloads.js";
 import { resolveEmbeddedRunAttemptTerminalState } from "./run/terminal-outcome.js";
 import { resolveEmbeddedRunTerminalTimeout } from "./run/terminal-timeout.js";
+import { markReplyPayloadAsSynthesizedTimeoutError } from "./run/timeout-payload-provenance.js";
 import type { EmbeddedRunAttemptResult } from "./run/types.js";
 
 function makeTimedOutAttempt(
@@ -161,6 +164,76 @@ describe("resolveEmbeddedRunTerminalTimeout", () => {
 
     expect(result?.payloads).toEqual([
       mediaPayload,
+      { text: expect.stringContaining("timed out"), isError: true },
+    ]);
+  });
+
+  it("replaces only the producer-tagged timeout error while preserving tool media", () => {
+    const genericTimeoutPayload = markReplyPayloadAsSynthesizedTimeoutError({
+      text: "LLM request timed out.",
+      isError: true,
+    });
+    const independentSameTextError = { text: "LLM request timed out.", isError: true };
+    const toolErrorPayload = { text: "The tool failed before timeout.", isError: true };
+    const visiblePayload = { text: "A tool completed before the provider timed out." };
+    const mediaPayload = {
+      mediaUrl: "https://example.test/tool-output.png",
+      mediaUrls: ["https://example.test/tool-output.png"],
+    };
+    const result = resolveEmbeddedRunTerminalTimeout(
+      makeTimeoutInput(makeTimedOutAttempt(), {
+        payloads: [
+          genericTimeoutPayload,
+          independentSameTextError,
+          toolErrorPayload,
+          visiblePayload,
+          mediaPayload,
+        ],
+        payloadsWithToolMedia: [
+          genericTimeoutPayload,
+          mediaPayload,
+          independentSameTextError,
+          toolErrorPayload,
+          visiblePayload,
+        ],
+      }),
+    );
+
+    expect(result?.payloads).toEqual([
+      {
+        mediaUrl: "https://example.test/tool-output.png",
+        mediaUrls: ["https://example.test/tool-output.png"],
+      },
+      independentSameTextError,
+      toolErrorPayload,
+      visiblePayload,
+      { text: expect.stringContaining("timed out"), isError: true },
+    ]);
+  });
+
+  it("retains a detailed connection error when terminal timeout finalization appends a timeout", () => {
+    const detailedErrorPayloads = buildEmbeddedRunPayloads({
+      assistantTexts: [],
+      lastAssistant: makeAssistantMessageFixture({
+        stopReason: "error",
+        errorMessage: "connect ECONNREFUSED 127.0.0.1:443",
+        content: [],
+      }),
+      sessionKey: "agent:main:main",
+    });
+    expect(detailedErrorPayloads).toEqual([
+      { text: expect.stringContaining("connection refused"), isError: true },
+    ]);
+
+    const result = resolveEmbeddedRunTerminalTimeout(
+      makeTimeoutInput(makeTimedOutAttempt(), {
+        payloads: detailedErrorPayloads,
+        payloadsWithToolMedia: detailedErrorPayloads,
+      }),
+    );
+
+    expect(result?.payloads).toEqual([
+      detailedErrorPayloads[0],
       { text: expect.stringContaining("timed out"), isError: true },
     ]);
   });

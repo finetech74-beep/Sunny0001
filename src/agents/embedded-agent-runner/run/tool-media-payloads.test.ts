@@ -5,6 +5,7 @@ import {
   getReplyPayloadMetadata,
   setReplyPayloadMetadata,
 } from "../../../auto-reply/reply-payload.js";
+import { markReplyPayloadAsSynthesizedTimeoutError } from "./timeout-payload-provenance.js";
 import { mergeAttemptToolMediaPayloads } from "./tool-media-payloads.js";
 
 describe("mergeAttemptToolMediaPayloads", () => {
@@ -44,6 +45,28 @@ describe("mergeAttemptToolMediaPayloads", () => {
         mediaUrls: ["/tmp/reply.opus"],
         mediaUrl: "/tmp/reply.opus",
         audioAsVoice: true,
+      },
+    ]);
+  });
+
+  it("keeps tool media separate from a synthesized timeout payload", () => {
+    const timeoutPayload = markReplyPayloadAsSynthesizedTimeoutError({
+      text: "LLM request timed out.",
+      isError: true,
+    });
+
+    expect(
+      mergeAttemptToolMediaPayloads({
+        payloads: [timeoutPayload],
+        toolMediaUrls: ["/tmp/reply.png"],
+      }),
+    ).toEqual([
+      timeoutPayload,
+      {
+        mediaUrls: ["/tmp/reply.png"],
+        mediaUrl: "/tmp/reply.png",
+        audioAsVoice: undefined,
+        trustedLocalMedia: undefined,
       },
     ]);
   });

@@ -9,6 +9,7 @@ import {
 } from "../../../auto-reply/reply-payload.js";
 import { splitMediaFromOutput } from "../../../media/parse.js";
 import type { EmbeddedAgentRunResult } from "../types.js";
+import { isReplyPayloadSynthesizedTimeoutError } from "./timeout-payload-provenance.js";
 
 /** Channel payload shape produced by embedded runs after auto-reply normalization. */
 type EmbeddedRunPayload = NonNullable<EmbeddedAgentRunResult["payloads"]>[number];
@@ -31,7 +32,11 @@ export function mergeAttemptToolMediaPayloads(params: {
     new Set(params.toolMediaUrls?.map((url) => url.trim()).filter(Boolean) ?? []),
   );
   const payloads = params.payloads?.length ? [...params.payloads] : [];
-  const payloadIndex = payloads.findIndex((payload) => !payload.isReasoning);
+  // Timeout finalization replaces synthesized timeout payloads; keep tool media
+  // attached to the surviving reply so that replacement cannot discard it.
+  const payloadIndex = payloads.findIndex(
+    (payload) => !payload.isReasoning && !isReplyPayloadSynthesizedTimeoutError(payload),
+  );
   const visiblePayload = payloads.at(payloadIndex);
   const isSourceReplyTranscriptMirror =
     params.sourceReplyDeliveryMode === "message_tool_only" &&

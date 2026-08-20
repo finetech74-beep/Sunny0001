@@ -8,6 +8,7 @@ import {
   type EmbeddedRunTerminalState,
 } from "./terminal-outcome.js";
 import { copyAttemptDeliveryState } from "./terminal-resolution.js";
+import { isReplyPayloadSynthesizedTimeoutError } from "./timeout-payload-provenance.js";
 import type { EmbeddedRunAttemptResult } from "./types.js";
 
 export function resolveEmbeddedRunTerminalTimeout(input: {
@@ -68,9 +69,12 @@ export function resolveEmbeddedRunTerminalTimeout(input: {
     ...(typeof providerStarted === "boolean" ? { providerStarted } : {}),
   };
   input.setTerminalLifecycleMeta({ replayInvalid, livenessState, ...timeoutAttribution });
+  const retainedPayloads = (input.payloadsWithToolMedia ?? []).filter(
+    (payload) => !isReplyPayloadSynthesizedTimeoutError(payload),
+  );
   return {
     payloads: [
-      ...(input.hasPartialAssistantTextAfterPromptTimeout ? [] : input.payloadsWithToolMedia || []),
+      ...(input.hasPartialAssistantTextAfterPromptTimeout ? [] : retainedPayloads),
       { text: timeoutText, isError: true },
     ],
     meta: {
