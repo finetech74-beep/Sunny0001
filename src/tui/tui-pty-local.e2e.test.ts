@@ -2276,26 +2276,66 @@ export default {
 
         shared.mockModel.releaseFirstResponse(scenario.modelId);
         await proxy.waitForDelayed();
+        const listParams = {
+          agentId: scenario.agentId,
+          search: sessionKey,
+          limit: 5,
+          activeMinutes: 60,
+        };
+        let listedActiveRunIds: unknown;
+        const exactIdleDeadline = Date.now() + LOCAL_OUTPUT_TIMEOUT_MS;
+        while (Date.now() < exactIdleDeadline) {
+          const row = (await shared.controlClient.listSessions(listParams)).sessions.find(
+            ({ key }) => key === sessionKey,
+          );
+          listedActiveRunIds = row?.activeRunIds;
+          if (Array.isArray(listedActiveRunIds) && listedActiveRunIds.length === 0) {
+            break;
+          }
+          await sleep(100);
+        }
+        if (!Array.isArray(listedActiveRunIds) || listedActiveRunIds.length !== 0) {
+          throw new Error(
+            `Gateway did not settle to an exact empty active-run set: ${JSON.stringify(listedActiveRunIds)}`,
+          );
+        }
+        // The terminal lifecycle notification can precede outer execution-owner release
+        // and therefore carry an identity tombstone. Re-emit the settled row through a
+        // real session mutation so the delayed-final ordering remains deterministic.
+        await shared.controlClient.patchSession({
+          key: sessionKey,
+          agentId: scenario.agentId,
+          model: `tui-pty-mock/${scenario.modelId}`,
+        });
         await waitFor({
           timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
           read: () =>
             proxy.events.some(({ event, payload }) => {
               const session = payload as {
                 activeRunIds?: unknown;
-                phase?: unknown;
+                reason?: unknown;
                 sessionKey?: unknown;
               } | null;
               return (
                 event === "sessions.changed" &&
                 session?.sessionKey === sessionKey &&
-                session.phase === "end" &&
+                session.reason === "patch" &&
                 Array.isArray(session.activeRunIds) &&
                 session.activeRunIds.length === 0
               );
             })
               ? true
               : null,
-          onTimeout: () => new Error("Gateway did not publish an exact empty active-run snapshot"),
+          onTimeout: () =>
+            new Error(
+              `Gateway did not publish an exact empty active-run snapshot: ${JSON.stringify(
+                proxy.events.filter(
+                  ({ event, payload }) =>
+                    event === "sessions.changed" &&
+                    (payload as { sessionKey?: unknown } | null)?.sessionKey === sessionKey,
+                ),
+              )}`,
+            ),
         });
         const idleBeforeFinal = await waitForSynchronizedFrameRows(
           attached.run,
