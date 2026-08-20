@@ -2,10 +2,13 @@
 import {
   emitInternalDiagnosticEvent as emitDiagnosticEvent,
   getInternalDiagnosticEventSequence,
+  hasPendingInternalDiagnosticEvent,
+  waitForDiagnosticEventsDrained,
 } from "../infra/diagnostic-events.js";
 import {
   clearDiagnosticEmbeddedRunActivityForSession,
   getDiagnosticEmbeddedRunActivitySequence,
+  getDiagnosticSessionActivitySnapshot,
 } from "./diagnostic-run-activity.js";
 import { markDiagnosticActivity as markActivity } from "./diagnostic-runtime.js";
 import type { SessionAttentionClassification } from "./diagnostic-session-attention.js";
@@ -91,18 +94,47 @@ function recoveryOutcomeHasQueuedLaneWork(outcome: StuckSessionRecoveryOutcome):
   return outcome.status === "aborted" && (outcome.queuedCount ?? 0) > 0;
 }
 
+function hasQueuedFreshActivityForRecovery(params: {
+  request: StuckSessionRecoveryRequest;
+  recoveryStartedAfterDiagnosticEventSequence?: number;
+}): boolean {
+  return hasPendingInternalDiagnosticEvent((event) => {
+    if (event.type !== "tool.execution.started" && event.type !== "model.call.started") {
+      return false;
+    }
+    if (
+      params.recoveryStartedAfterDiagnosticEventSequence === undefined ||
+      event.seq <= params.recoveryStartedAfterDiagnosticEventSequence
+    ) {
+      return false;
+    }
+    return (
+      (params.request.sessionId !== undefined && event.sessionId === params.request.sessionId) ||
+      (params.request.sessionKey !== undefined && event.sessionKey === params.request.sessionKey)
+    );
+  });
+}
+
 function applyRecoveryOutcomeToDiagnosticState(params: {
   request: StuckSessionRecoveryRequest;
   outcome: StuckSessionRecoveryOutcome | undefined;
   recoveryStartedAfterEmbeddedRunSequence?: number;
   recoveryStartedAfterDiagnosticEventSequence?: number;
-}): void {
+}): void | Promise<void> {
   if (!params.outcome) {
     return;
   }
-  if (!recoveryOutcomeMutatesSessionState(params.outcome)) {
+  const clearsFailedGhost = params.outcome.status === "failed";
+  if (!clearsFailedGhost && !recoveryOutcomeMutatesSessionState(params.outcome)) {
     emitSessionRecoveryCompleted({ request: params.request, outcome: params.outcome });
     return;
+  }
+  // Draining can dispatch another matching start. Re-enter until no start is
+  // queued, then inspect the resulting activity before declaring the lane idle.
+  if (clearsFailedGhost && hasQueuedFreshActivityForRecovery(params)) {
+    return waitForDiagnosticEventsDrained().then(() =>
+      applyRecoveryOutcomeToDiagnosticState(params),
+    );
   }
   const expectedState = params.request.expectedState ?? "processing";
   const currentState = peekDiagnosticSessionState(params.request);
@@ -129,6 +161,16 @@ function applyRecoveryOutcomeToDiagnosticState(params: {
     return;
   }
   const state = getDiagnosticSessionState(params.request);
+  if (
+    clearsFailedGhost &&
+    getDiagnosticSessionActivitySnapshot({
+      sessionId: state.sessionId,
+      sessionKey: state.sessionKey,
+    }).hasActiveEmbeddedRun
+  ) {
+    emitSessionRecoveryCompleted({ request: params.request, outcome: params.outcome, stale: true });
+    return;
+  }
   // The idle declaration is authoritative for the recovered owner only. If a
   // different embedded owner appeared under the same session key while recovery
   // awaited abort/drain, keep the lane active instead of erasing fresh work.
@@ -139,7 +181,7 @@ function applyRecoveryOutcomeToDiagnosticState(params: {
     recoveryStartedAfterEmbeddedRunSequence: params.recoveryStartedAfterEmbeddedRunSequence,
     recoveryStartedAfterDiagnosticEventSequence: params.recoveryStartedAfterDiagnosticEventSequence,
   });
-  if (activityClear.blockedByActiveEmbeddedRun) {
+  if (activityClear.blockedByActiveEmbeddedRun || activityClear.blockedByFreshActivity) {
     emitSessionRecoveryCompleted({
       request: params.request,
       outcome: params.outcome,
@@ -155,11 +197,13 @@ function applyRecoveryOutcomeToDiagnosticState(params: {
   state.lastLongRunningWarnAgeMs = undefined;
   const preserveQueuedIdleWork =
     params.request.expectedState === "idle" && recoveryOutcomeHasQueuedLaneWork(params.outcome);
-  state.queueDepth = recoveryOutcomeClearsQueuedSessionState(params.outcome)
+  state.queueDepth = clearsFailedGhost
     ? 0
-    : preserveQueuedIdleWork
-      ? Math.max(state.queueDepth, params.request.queueDepth ?? 0)
-      : Math.max(0, state.queueDepth - 1);
+    : recoveryOutcomeClearsQueuedSessionState(params.outcome)
+      ? 0
+      : preserveQueuedIdleWork
+        ? Math.max(state.queueDepth, params.request.queueDepth ?? 0)
+        : Math.max(0, state.queueDepth - 1);
   emitDiagnosticEvent({
     type: "session.state",
     sessionId: state.sessionId,
@@ -204,12 +248,15 @@ function requestStuckSessionRecoveryOutcome(
     }
   };
   const completeRecovery = (outcome: StuckSessionRecoveryOutcome | undefined) => {
-    applyRecoveryOutcomeToDiagnosticState({
+    const applied = applyRecoveryOutcomeToDiagnosticState({
       request: params.request,
       outcome,
       recoveryStartedAfterEmbeddedRunSequence,
       recoveryStartedAfterDiagnosticEventSequence,
     });
+    if (isRecoveryPromiseLike(applied)) {
+      return applied.then(() => outcome);
+    }
     return outcome;
   };
   const failRecovery = (err: unknown) => {
@@ -221,12 +268,15 @@ function requestStuckSessionRecoveryOutcome(
       sessionKey: params.request.sessionKey,
       error: String(err),
     };
-    applyRecoveryOutcomeToDiagnosticState({
+    const applied = applyRecoveryOutcomeToDiagnosticState({
       request: params.request,
       outcome,
       recoveryStartedAfterEmbeddedRunSequence,
       recoveryStartedAfterDiagnosticEventSequence,
     });
+    if (isRecoveryPromiseLike(applied)) {
+      return applied.then(() => outcome);
+    }
     return outcome;
   };
   try {
@@ -238,14 +288,18 @@ function requestStuckSessionRecoveryOutcome(
         .finally(clearInFlight);
     }
     const outcome = completeRecovery(result ?? undefined);
+    if (isRecoveryPromiseLike(outcome)) {
+      return outcome.finally(clearInFlight);
+    }
     clearInFlight();
     return Promise.resolve(outcome);
   } catch (err) {
-    try {
-      return Promise.resolve(failRecovery(err));
-    } finally {
-      clearInFlight();
+    const outcome = failRecovery(err);
+    if (isRecoveryPromiseLike(outcome)) {
+      return outcome.finally(clearInFlight);
     }
+    clearInFlight();
+    return Promise.resolve(outcome);
   }
 }
 
