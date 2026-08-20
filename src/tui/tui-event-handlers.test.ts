@@ -3670,6 +3670,7 @@ describe("tui-event-handlers: streaming watchdog", () => {
       event: { phase: "end", runId: "run-terminal-event" },
     },
     { name: "a patch snapshot", event: { reason: "patch" } },
+    { name: "an identity-only message snapshot", event: { phase: "message" } },
   ])("clears stale activity and its watchdog notice from $name", ({ event }) => {
     const { state, chatLog, setActivityStatus, handlers } = createHarness({
       streamingWatchdogMs: 5_000,
@@ -3707,18 +3708,36 @@ describe("tui-event-handlers: streaming watchdog", () => {
 
   it.each([
     {
-      name: "sending",
+      phase: "sending",
+      snapshot: "patch",
       pendingSubmit: sendingSubmit("run-pending"),
       activityStatus: "sending",
+      event: { reason: "patch" },
     },
     {
-      name: "accepted",
+      phase: "accepted",
+      snapshot: "patch",
       pendingSubmit: acceptedSubmit("run-pending"),
       activityStatus: "waiting",
+      event: { reason: "patch" },
+    },
+    {
+      phase: "sending",
+      snapshot: "message-phase",
+      pendingSubmit: sendingSubmit("run-pending"),
+      activityStatus: "sending",
+      event: { phase: "message" },
+    },
+    {
+      phase: "accepted",
+      snapshot: "message-phase",
+      pendingSubmit: acceptedSubmit("run-pending"),
+      activityStatus: "waiting",
+      event: { phase: "message" },
     },
   ])(
-    "preserves $name pending-submit activity when the Gateway proves stale runs idle",
-    ({ pendingSubmit, activityStatus }) => {
+    "preserves $phase pending-submit activity for a $snapshot idle snapshot",
+    ({ pendingSubmit, activityStatus, event }) => {
       const { state, chatLog, setActivityStatus, handlers } = createHarness({
         streamingWatchdogMs: 5_000,
       });
@@ -3735,7 +3754,7 @@ describe("tui-event-handlers: streaming watchdog", () => {
       setActivityStatus.mockClear();
 
       handlers.handleSessionsChangedEvent({
-        reason: "patch",
+        ...event,
         activeRunIds: [],
       });
 
