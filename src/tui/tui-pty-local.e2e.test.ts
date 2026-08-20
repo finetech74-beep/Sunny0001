@@ -2271,7 +2271,9 @@ export default {
           attached.run,
           (rows) =>
             rows.some((row) => row.includes(watchdogMarker)) &&
-            rows.some((row) => row.includes("streaming") && row.includes("| connected")),
+            rows.some(
+              (row) => row.includes("streaming") && row.includes("| gateway connected"),
+            ),
           LOCAL_OUTPUT_TIMEOUT_MS,
         );
 
@@ -2343,7 +2345,7 @@ export default {
               row.includes(watchdogMarker),
             ),
             busyBeforeCompletion: watchdogFrame.some(
-              (row) => row.includes("streaming") && row.includes("| connected"),
+              (row) => row.includes("streaming") && row.includes("| gateway connected"),
             ),
             idleBeforeLateFinal: idleBeforeFinal.some((row) => row.includes("| idle")),
             lateFinalForwarded: true,
