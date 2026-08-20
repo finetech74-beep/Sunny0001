@@ -2246,8 +2246,18 @@ export default {
       });
 
       const proxy = await startGatewayEventDelayProxy(shared.gateway.url, ({ event, payload }) => {
-        const chat = payload as { sessionKey?: unknown; state?: unknown } | null;
-        return event === "chat" && chat?.sessionKey === sessionKey && chat.state === "final";
+        const lifecycle = payload as {
+          phase?: unknown;
+          sessionKey?: unknown;
+          state?: unknown;
+        } | null;
+        if (lifecycle?.sessionKey !== sessionKey) {
+          return false;
+        }
+        return (
+          (event === "chat" && lifecycle.state === "final") ||
+          (event === "sessions.changed" && lifecycle.phase === "end")
+        );
       });
       const cleanupProxy = registerIdempotentCleanup(onTestFinished, proxy.stop);
       const attached = await startIsolatedGatewayPty({
@@ -2276,6 +2286,28 @@ export default {
 
         shared.mockModel.releaseFirstResponse(scenario.modelId);
         await proxy.waitForDelayed();
+        await waitFor({
+          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+          read: () => {
+            let sawFinal = false;
+            let sawTerminalSnapshot = false;
+            for (const { event, payload } of proxy.events) {
+              const lifecycle = payload as {
+                phase?: unknown;
+                sessionKey?: unknown;
+                state?: unknown;
+              } | null;
+              if (lifecycle?.sessionKey !== sessionKey) {
+                continue;
+              }
+              sawFinal ||= event === "chat" && lifecycle.state === "final";
+              sawTerminalSnapshot ||=
+                event === "sessions.changed" && lifecycle.phase === "end";
+            }
+            return sawFinal && sawTerminalSnapshot ? true : null;
+          },
+          onTimeout: () => new Error("Gateway terminal envelopes did not reach the delay proxy"),
+        });
         const listParams = {
           agentId: scenario.agentId,
           search: sessionKey,
@@ -2375,6 +2407,7 @@ export default {
           JSON.stringify({
             terminal: "real PTY",
             transport: "real Gateway WebSocket",
+            idleSnapshotReason: "patch",
             busyBeforeCompletion: busyFrame.some(
               (row) => row.includes("streaming") && row.includes("| connected"),
             ),

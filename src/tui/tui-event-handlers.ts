@@ -437,6 +437,9 @@ export function createEventHandlers(context: EventHandlerContext) {
       flushPendingHistoryRefreshIfIdle(evt.activeRunIds);
       return;
     }
+    if (Array.isArray(evt.activeRunIds) && evt.activeRunIds.length === 0) {
+      flushPendingHistoryRefreshIfIdle(evt.activeRunIds);
+    }
     if (evt.reason !== "new" && evt.reason !== "reset") {
       return;
     }
