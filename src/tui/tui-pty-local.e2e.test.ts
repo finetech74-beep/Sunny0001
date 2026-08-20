@@ -2287,7 +2287,7 @@ export default {
         while (Date.now() < exactIdleDeadline) {
           const row = (await shared.controlClient.listSessions(listParams)).sessions.find(
             ({ key }) => key === sessionKey,
-          );
+          ) as { activeRunIds?: unknown } | undefined;
           listedActiveRunIds = row?.activeRunIds;
           if (Array.isArray(listedActiveRunIds) && listedActiveRunIds.length === 0) {
             break;
