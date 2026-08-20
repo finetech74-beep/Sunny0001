@@ -223,7 +223,15 @@ async function writeResponsesSse(
   const events = [
     {
       type: "response.output_item.added",
+      output_index: 0,
       item: { type: "message", id, role: "assistant", content: [], status: "in_progress" },
+    },
+    {
+      type: "response.content_part.added",
+      item_id: id,
+      output_index: 0,
+      content_index: 0,
+      part: { type: "output_text", text: "", annotations: [] },
     },
     {
       type: "response.output_text.delta",
@@ -241,6 +249,7 @@ async function writeResponsesSse(
     },
     {
       type: "response.output_item.done",
+      output_index: 0,
       item: {
         type: "message",
         id,
@@ -272,7 +281,8 @@ async function writeResponsesSse(
     "cache-control": "no-store",
     connection: "keep-alive",
   });
-  const preGateCount = holdAfterText ? 2 : 1;
+  res.flushHeaders();
+  const preGateCount = holdAfterText ? 3 : 1;
   res.write(
     events
       .slice(0, preGateCount)
