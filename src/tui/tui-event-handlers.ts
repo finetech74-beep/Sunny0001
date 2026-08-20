@@ -415,8 +415,9 @@ export function createEventHandlers(context: EventHandlerContext) {
       ) {
         return;
       }
-      // Legacy atomic batches expose no replayable message identity. Refresh
-      // their authoritative history without resetting the current run or stream.
+      // Legacy atomic batches expose no replayable message identity. Refresh history;
+      // only an exact empty active-run set may retire stale local ownership.
+      flushPendingHistoryRefreshIfIdle(evt.activeRunIds);
       runCoordinator.queueHistoryReload();
       return;
     }
