@@ -1,6 +1,9 @@
 import http from "node:http";
+import type { PluginRuntime } from "openclaw/plugin-sdk/plugin-runtime";
+import type { ActiveSessionCatalog } from "openclaw/plugin-sdk/session-catalog-runtime";
 import { afterEach, describe, expect, it } from "vitest";
 import { createBeamRequestHandler } from "./http.js";
+import { createBeamMirrorRunner } from "./mirror.js";
 import { createBeamSessionCatalog } from "./session-catalog.js";
 import type { BeamStore } from "./store.js";
 import { BEAM_MAX_BODY_BYTES, parseBeamUpload, type BeamStoredSession } from "./types.js";
@@ -93,6 +96,47 @@ async function serve(handler: ReturnType<typeof createBeamRequestHandler>): Prom
     throw new Error("test server did not bind a TCP port");
   }
   return `http://127.0.0.1:${address.port}/api/v1/beam/sessions`;
+}
+
+function mirrorRuntime(endpoint: string): PluginRuntime {
+  return {
+    config: {
+      current: () => ({
+        plugins: {
+          entries: {
+            beam: {
+              enabled: true,
+              config: {
+                mirror: {
+                  endpoint,
+                  catalogs: ["claude"],
+                  pollSeconds: 30,
+                  activeWindowMinutes: 180,
+                },
+              },
+            },
+          },
+        },
+      }),
+    },
+  } as unknown as PluginRuntime;
+}
+
+function mirrorCatalog(params: {
+  list: () => Promise<Awaited<ReturnType<ActiveSessionCatalog["list"]>>>;
+}): ActiveSessionCatalog {
+  return {
+    pluginId: "claude",
+    id: "claude",
+    label: "Claude",
+    list: params.list,
+    read: async ({ hostId, threadId }) => ({
+      hostId,
+      label: "Local",
+      threadId,
+      items: [{ type: "agentMessage", text: "Receiver-boundary proof." }],
+    }),
+  };
 }
 
 describe("Beam payload validation", () => {
@@ -258,6 +302,80 @@ describe("Beam receiver", () => {
     ).toBe(413);
     expect(store.values.size).toBe(0);
   });
+});
+
+describe("Beam mirror receiver boundary", () => {
+  it.each([
+    { label: "host error", incomplete: { error: { code: "LIST_FAILED", message: "temporary" } } },
+    { label: "host pagination", incomplete: { nextCursor: "page-2" } },
+  ])(
+    "waits for a complete $label observation through the real receiver",
+    async ({ incomplete }) => {
+      const store = memoryStore();
+      const endpoint = await serve(
+        createBeamRequestHandler({
+          store,
+          resolveClient: writeClient,
+          resolveControlUiTarget: mainControlUiTarget,
+        }),
+      );
+      let phase = 0;
+      let clock = Date.parse("2026-07-20T12:00:00.000Z");
+      const catalog = mirrorCatalog({
+        list: async () => {
+          if (phase === 0) {
+            return [
+              {
+                hostId: "gateway:local",
+                label: "Local",
+                kind: "gateway",
+                connected: true,
+                sessions: [
+                  {
+                    threadId: "completion-proof",
+                    name: "Completion proof",
+                    status: "stored",
+                    createdAt: clock - 60_000,
+                    updatedAt: clock - 60_000,
+                    recencyAt: clock - 60_000,
+                    archived: false,
+                    canContinue: false,
+                    canArchive: false,
+                  },
+                ],
+              },
+            ];
+          }
+          return [
+            {
+              hostId: "gateway:local",
+              label: "Local",
+              kind: "gateway",
+              connected: true,
+              sessions: [],
+              ...((phase === 1 ? incomplete : {}) as object),
+            },
+          ];
+        },
+      });
+      const runner = createBeamMirrorRunner({
+        runtime: mirrorRuntime(endpoint),
+        logger: { warn: () => {}, info: () => {} },
+        now: () => clock,
+        listCatalogs: () => [catalog],
+      });
+
+      await runner.tick();
+      phase = 1;
+      clock += 4 * 60 * 60_000;
+      await runner.tick();
+      expect([...store.values.values()][0]?.completed).toBe(false);
+      phase = 2;
+      await runner.tick();
+
+      expect([...store.values.values()][0]?.completed).toBe(true);
+    },
+  );
 });
 
 describe("Beam session catalog", () => {

@@ -604,6 +604,106 @@ describe("createBeamMirrorRunner", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("does not complete an active session outside the newest upload window", async () => {
+    const sent: SentRequest[] = [];
+    const trackedCatalog = fakeCatalog({
+      id: "claude",
+      sessions: [{ threadId: "tracked", recencyAt: NOW - 60_000 }],
+    });
+    const overflowCatalog = fakeCatalog({
+      id: "claude",
+      sessions: [
+        ...Array.from({ length: 32 }, (_, index) => ({
+          threadId: `new-${index}`,
+          recencyAt: NOW - index,
+        })),
+        { threadId: "tracked", recencyAt: NOW - 60_000 },
+      ],
+    });
+    let catalog = trackedCatalog;
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent),
+      now: () => NOW,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    catalog = overflowCatalog;
+    await runner.tick();
+
+    expect(sent.filter((request) => request.payload.completed)).toHaveLength(0);
+  });
+
+  it("does not complete tracked sessions when their catalog fails to list", async () => {
+    const sent: SentRequest[] = [];
+    const liveCatalog = fakeCatalog({
+      id: "claude",
+      sessions: [{ threadId: "tracked", recencyAt: NOW - 60_000 }],
+    });
+    let catalog: ActiveSessionCatalog = liveCatalog;
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent),
+      now: () => NOW,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    catalog = {
+      ...liveCatalog,
+      list: async () => {
+        throw new Error("list failed");
+      },
+    };
+    await runner.tick();
+    expect(sent.filter((request) => request.payload.completed)).toHaveLength(0);
+
+    catalog = fakeCatalog({ id: "claude", sessions: [] });
+    await runner.tick();
+    expect(sent.filter((request) => request.payload.completed)).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      label: "reports an error",
+      patch: { error: { code: "LIST_FAILED", message: "partial host result" } },
+    },
+    { label: "has another page", patch: { nextCursor: "page-2" } },
+  ] as const)("does not complete tracked sessions when the host $label", async ({ patch }) => {
+    const sent: SentRequest[] = [];
+    const liveCatalog = fakeCatalog({
+      id: "claude",
+      sessions: [{ threadId: "tracked", recencyAt: NOW - 60_000 }],
+    });
+    const liveHost = (await liveCatalog.list({}))[0];
+    if (!liveHost) {
+      throw new Error("test invariant: fake catalog must expose a gateway host");
+    }
+    let catalog: ActiveSessionCatalog = liveCatalog;
+    const runner = createBeamMirrorRunner({
+      runtime: fakeRuntime(mirrorConfig()),
+      logger: silentLogger,
+      fetchFn: captureFetch(sent),
+      now: () => NOW,
+      listCatalogs: () => [catalog],
+    });
+
+    await runner.tick();
+    catalog = {
+      ...liveCatalog,
+      list: async () => [{ ...liveHost, ...patch, sessions: [] }],
+    };
+    await runner.tick();
+    expect(sent.filter((request) => request.payload.completed)).toHaveLength(0);
+
+    catalog = fakeCatalog({ id: "claude", sessions: [] });
+    await runner.tick();
+    expect(sent.filter((request) => request.payload.completed)).toHaveLength(1);
+  });
+
   it("sends one completed upload when a session leaves the active window", async () => {
     const sent: SentRequest[] = [];
     const recency = NOW - 60_000;
