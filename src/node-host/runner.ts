@@ -22,6 +22,10 @@ import {
   NODE_WORKER_SUPERVISOR_PROTOCOL_FEATURE,
   type NodeWorkerCapacitySnapshot,
 } from "../infra/node-runner-inventory.js";
+import {
+  resolveGatewayClientDeviceFamily,
+  resolveGatewayClientPlatform,
+} from "../shared/gateway-client-platform.js";
 import { VERSION } from "../version.js";
 import { configureNodeHost, type NodeHostGatewayConfig } from "./config.js";
 import { createNodeHostGatewayCandidateConnection } from "./gateway-candidate-connection.js";
@@ -56,32 +60,6 @@ type NodeHostRunOptions = {
   displayName?: string;
   installedAppsSharing?: boolean;
 };
-
-function resolveNodeHostGatewayPlatform(platform: NodeJS.Platform): string {
-  switch (platform) {
-    case "darwin":
-      return "macos";
-    case "win32":
-      return "windows";
-    case "linux":
-      return "linux";
-    default:
-      return "unknown";
-  }
-}
-
-function resolveNodeHostGatewayDeviceFamily(platform: NodeJS.Platform): string | undefined {
-  switch (platform) {
-    case "darwin":
-      return "Mac";
-    case "win32":
-      return "Windows";
-    case "linux":
-      return "Linux";
-    default:
-      return undefined;
-  }
-}
 
 function writeStderrLine(message: string): void {
   process.stderr.write(`${message}\n`);
@@ -562,8 +540,8 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
       clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
       clientDisplayName: displayName,
       clientVersion: VERSION,
-      platform: resolveNodeHostGatewayPlatform(process.platform),
-      deviceFamily: resolveNodeHostGatewayDeviceFamily(process.platform),
+      platform: resolveGatewayClientPlatform(process.platform),
+      deviceFamily: resolveGatewayClientDeviceFamily(process.platform),
       mode: GATEWAY_CLIENT_MODES.NODE,
       role: "node",
       scopes: [],
