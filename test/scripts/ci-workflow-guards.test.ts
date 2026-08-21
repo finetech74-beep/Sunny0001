@@ -93,6 +93,10 @@ function evaluateWorkflowExpression(
     repository: string;
     runnerBackend?: "" | "blacksmith" | "github" | "hybrid";
     runAttempt: number;
+    trustedFrvFirstAttempt?: boolean;
+    inputs?: {
+      releaseGate?: boolean;
+    };
   },
 ) {
   if (typeof expression !== "string") {
@@ -127,7 +131,17 @@ function evaluateWorkflowExpression(
             }
           : {},
     },
+    inputs: {
+      release_gate: context.inputs?.releaseGate ?? false,
+    },
     matrix: context.matrix ?? {},
+    needs: {
+      preflight: {
+        outputs: {
+          trusted_frv_first_attempt: context.trustedFrvFirstAttempt ? "true" : "false",
+        },
+      },
+    },
     vars: {
       OPENCLAW_CI_RUNNER_BACKEND: context.runnerBackend ?? "",
     },
@@ -1405,13 +1419,24 @@ ${actionRun}`;
 }
 
 describe("ci workflow guards", () => {
-  it("retains pending same-SHA QA calls in the shared concurrency group", () => {
+  it("separates Matrix and Buzz workflow calls without dropping same-lane queueing", () => {
     const workflowPath = ".github/workflows/qa-live-transports-convex.yml";
     const workflowSource = readFileSync(workflowPath, "utf8");
     const workflow = parse(workflowSource);
 
     expect(workflow.concurrency).toEqual({
-      group: "qa-lab-all-lanes-${{ github.event_name != 'schedule' && inputs.ref || github.sha }}",
+      group:
+        "qa-lab-${{ inputs.lock_scope || 'all' }}-${{ github.event_name != 'schedule' && inputs.ref || github.sha }}",
+      "cancel-in-progress": false,
+      queue: "max",
+    });
+    expect(workflow.jobs.run_live_matrix.concurrency).toEqual({
+      group: "qa-live-matrix-${{ needs.validate_selected_ref.outputs.selected_revision }}",
+      "cancel-in-progress": false,
+      queue: "max",
+    });
+    expect(workflow.jobs.run_live_buzz.concurrency).toEqual({
+      group: "qa-live-buzz-shared",
       "cancel-in-progress": false,
       queue: "max",
     });
@@ -1713,7 +1738,7 @@ NODE
     expect(changedScopeStep.run).toContain(
       'node scripts/ci-changed-scope.mjs --base "$BASE" --head "$HEAD_SHA"',
     );
-    expect(workflow.jobs.preflight.permissions).toEqual({ contents: "read" });
+    expect(workflow.jobs.preflight.permissions).toEqual({ actions: "read", contents: "read" });
     expect(workflow.jobs.preflight.outputs.run_ios_screenshots).toBe(
       "${{ steps.changed_scope.outputs.run_ios_screenshots }}",
     );
@@ -1744,6 +1769,185 @@ NODE
         `${jobName} retries must escape stalled Blacksmith macOS capacity`,
       ).toContain("github.run_attempt > 1");
     }
+  });
+
+  it("authenticates the exact Full Release Validation parent before fast routing", () => {
+    const workflow = readCiWorkflow();
+    const validateStep = expectDefined(
+      workflow.jobs.preflight.steps.find(
+        (step: WorkflowStep) => step.name === "Validate Full Release Validation parent",
+      ),
+      "Full Release Validation parent validation",
+    );
+    const targetSha = "a".repeat(40);
+    const workflowSha = "b".repeat(40);
+    const baseRun = {
+      conclusion: null,
+      display_title: `Full Release Validation ${targetSha}`,
+      event: "workflow_dispatch",
+      head_branch: "main",
+      head_sha: workflowSha,
+      id: 32441524595,
+      path: ".github/workflows/full-release-validation.yml",
+      repository: { full_name: "openclaw/openclaw" },
+      run_attempt: 1,
+      status: "in_progress",
+    };
+    const runCase = (options?: {
+      childAttempt?: number;
+      ghStatus?: number;
+      parentAttempt?: number;
+      parentRun?: Record<string, unknown>;
+      provideParent?: boolean;
+      releaseGate?: boolean;
+      runnerBackend?: string;
+    }) => {
+      const root = tempDirs.make("openclaw-frv-parent-");
+      const binDir = path.join(root, "bin");
+      const callsPath = path.join(root, "gh-calls");
+      const outputPath = path.join(root, "github-output");
+      mkdirSync(binDir);
+      writeExecutable(path.join(binDir, "gh"), [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'printf "%s\\n" "$*" >> "$GH_CALLS"',
+        'printf "%s\\n" "$MOCK_GH_RESPONSE"',
+        'exit "${MOCK_GH_STATUS:-0}"',
+      ]);
+      const provideParent = options?.provideParent ?? true;
+      const parentAttempt = options?.parentAttempt ?? 1;
+      const parentRun = options?.parentRun ?? { ...baseRun, run_attempt: parentAttempt };
+      const result = runWorkflowShellScript(expectDefined(validateStep.run, "validation script"), {
+        cwd: root,
+        env: {
+          ...process.env,
+          CI_RUNNER_BACKEND: options?.runnerBackend ?? "",
+          GH_CALLS: callsPath,
+          GITHUB_OUTPUT: outputPath,
+          GITHUB_REF_NAME: "main",
+          GITHUB_REPOSITORY: "openclaw/openclaw",
+          GITHUB_RUN_ATTEMPT: String(options?.childAttempt ?? 1),
+          MOCK_GH_RESPONSE: JSON.stringify(parentRun),
+          MOCK_GH_STATUS: String(options?.ghStatus ?? 0),
+          PARENT_RUN_ATTEMPT: provideParent ? String(parentAttempt) : "",
+          PARENT_RUN_ID: provideParent ? String(baseRun.id) : "",
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          RELEASE_GATE: options?.releaseGate ? "true" : "false",
+          TARGET_REF: targetSha,
+          WORKFLOW_SHA: workflowSha,
+        },
+      });
+      return {
+        calls: existsSync(callsPath) ? readFileSync(callsPath, "utf8") : "",
+        outputs: readWorkflowOutputs(outputPath),
+        result,
+      };
+    };
+
+    expect(workflow.on.workflow_dispatch.inputs.full_release_validation_run_id).toMatchObject({
+      default: "",
+      required: false,
+      type: "string",
+    });
+    expect(workflow.on.workflow_dispatch.inputs.full_release_validation_run_attempt).toMatchObject({
+      default: "",
+      required: false,
+      type: "string",
+    });
+    expect(workflow.jobs.preflight.outputs.trusted_frv_first_attempt).toBe(
+      "${{ steps.frv_parent.outputs.trusted_first_attempt }}",
+    );
+
+    const trusted = runCase();
+    expect(trusted.result.status, trusted.result.stderr).toBe(0);
+    expect(trusted.outputs.trusted_first_attempt).toBe("true");
+    expect(trusted.calls).toContain("repos/openclaw/openclaw/actions/runs/32441524595/attempts/1");
+
+    const generic = runCase({ provideParent: false });
+    expect(generic.result.status, generic.result.stderr).toBe(0);
+    expect(generic.outputs.trusted_first_attempt).toBe("false");
+    expect(generic.calls).toBe("");
+
+    for (const hostedFallback of [
+      runCase({ childAttempt: 2 }),
+      runCase({ parentAttempt: 2 }),
+      runCase({ releaseGate: true }),
+      runCase({ runnerBackend: "github" }),
+    ]) {
+      expect(hostedFallback.result.status, hostedFallback.result.stderr).toBe(0);
+      expect(hostedFallback.outputs.trusted_first_attempt).toBe("false");
+      expect(hostedFallback.calls).toBe("");
+    }
+
+    for (const parentRun of [
+      { ...baseRun, id: baseRun.id + 1 },
+      { ...baseRun, run_attempt: 2 },
+      { ...baseRun, head_sha: "c".repeat(40) },
+      { ...baseRun, display_title: "Full Release Validation main" },
+      { ...baseRun, path: ".github/workflows/ci.yml" },
+      { ...baseRun, status: "completed", conclusion: "success" },
+    ]) {
+      const rejected = runCase({ parentRun });
+      expect(rejected.result.status, JSON.stringify(parentRun)).toBe(0);
+      expect(rejected.outputs.trusted_first_attempt).toBe("false");
+      expect(rejected.result.stderr).toContain("::warning::");
+    }
+
+    const apiFailure = runCase({ ghStatus: 1 });
+    expect(apiFailure.result.status, apiFailure.result.stderr).toBe(0);
+    expect(apiFailure.outputs.trusted_first_attempt).toBe("false");
+    expect(apiFailure.result.stderr).toContain("::warning::");
+  });
+
+  it("routes only trusted first-attempt Full Release Validation iOS to Blacksmith", () => {
+    const runsOn = readCiWorkflow().jobs["ios-build"]["runs-on"];
+    const canonicalDispatch = {
+      eventName: "workflow_dispatch",
+      inputs: { releaseGate: false },
+      repository: "openclaw/openclaw",
+      runAttempt: 1,
+      trustedFrvFirstAttempt: true,
+    } as const;
+
+    expect(evaluateWorkflowExpression(runsOn, canonicalDispatch)).toBe(
+      "blacksmith-12vcpu-macos-26",
+    );
+    expect(
+      evaluateWorkflowExpression(runsOn, {
+        ...canonicalDispatch,
+        runnerBackend: "hybrid",
+      }),
+    ).toBe("blacksmith-12vcpu-macos-26");
+    expect(
+      evaluateWorkflowExpression(runsOn, {
+        ...canonicalDispatch,
+        runAttempt: 2,
+      }),
+    ).toBe("macos-26");
+    expect(
+      evaluateWorkflowExpression(runsOn, {
+        ...canonicalDispatch,
+        trustedFrvFirstAttempt: false,
+      }),
+    ).toBe("macos-26");
+    expect(
+      evaluateWorkflowExpression(runsOn, {
+        ...canonicalDispatch,
+        inputs: { releaseGate: true },
+      }),
+    ).toBe("macos-26");
+    expect(
+      evaluateWorkflowExpression(runsOn, {
+        ...canonicalDispatch,
+        runnerBackend: "github",
+      }),
+    ).toBe("macos-26");
+    expect(
+      evaluateWorkflowExpression(runsOn, {
+        ...canonicalDispatch,
+        repository: "example/openclaw",
+      }),
+    ).toBe("macos-26");
   });
 
   it("keeps Testbox pull request validation off leased runner capacity", () => {
