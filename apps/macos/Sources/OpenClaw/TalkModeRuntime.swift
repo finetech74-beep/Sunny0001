@@ -415,10 +415,8 @@ actor TalkModeRuntime {
 
     private func checkSilence() async {
         guard !self.isPaused else { return }
-        guard self.phase == .listening else { return }
-        // Idle expiry is an absolute listening-phase deadline. It must still
-        // run with a pending partial transcript, because raw RMS energy
-        // refreshes lastHeard and can prevent silence finalization.
+        // Idle expiry runs in every active phase so a stalled reply or long
+        // playback still deactivates Talk after the configured deadline.
         await self.checkIdleTimeout()
         guard self.isEnabled, self.phase == .listening else { return }
         let transcript = self.lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -650,6 +648,8 @@ extension TalkModeRuntime {
                 return
             }
             guard self.isCurrent(gen) else { return }
+            // Reset idle anchor so the timeout does not fire during playback.
+            self.lastInteractionAt = Date()
 
             self.logger.info("talk assistant text len=\(assistantText.count, privacy: .public)")
             await self.playAssistant(text: assistantText)
