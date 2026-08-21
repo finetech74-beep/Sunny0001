@@ -22,6 +22,7 @@ import type { SessionStateDeleteSnapshot } from "./session-accessor.sqlite-delet
 
 export type SessionStateDeletePlan = {
   agentId: string;
+  archiveByteEstimate?: number;
   archiveDirectory: string;
   archiveTranscript: boolean;
   databasePath: string;
