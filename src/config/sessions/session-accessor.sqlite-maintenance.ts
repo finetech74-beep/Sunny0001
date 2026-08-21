@@ -77,10 +77,11 @@ function buildSessionMaintenanceBatches(params: {
     while (parent[root] !== root) {
       root = parent[root] ?? root;
     }
-    while (parent[index] !== index) {
-      const next = parent[index] ?? root;
-      parent[index] = root;
-      index = next;
+    let current = index;
+    while (parent[current] !== current) {
+      const next = parent[current] ?? root;
+      parent[current] = root;
+      current = next;
     }
     return root;
   };
@@ -167,13 +168,13 @@ function buildSessionMaintenanceBatches(params: {
   }
 
   const groups = [...groupsByRoot.values(), ...standaloneGroups]
-    .map((group) => ({
-      ...group,
-      workItems: Math.max(
+    .map((group) => {
+      group.workItems = Math.max(
         group.entryRemovals.length,
         new Set(group.stateDeletePlans.map((plan) => plan.sessionId)).size,
-      ),
-    }))
+      );
+      return group;
+    })
     .toSorted((left, right) => left.order - right.order);
   const batches: SessionMaintenanceBatch[] = [];
   let batch: SessionMaintenanceBatch = {
@@ -494,10 +495,11 @@ export function applySessionEntryMaintenance(
       maintenanceReason: removalReasonsByKey.get(sessionKey),
       sessionKey,
     })),
-    stateDeletePlans: deletePlans.map((plan) => ({
-      ...plan,
-      archiveByteEstimate: archiveBytesBySessionId.get(plan.sessionId) ?? 0,
-    })),
+    stateDeletePlans: deletePlans.map((plan) =>
+      Object.assign({}, plan, {
+        archiveByteEstimate: archiveBytesBySessionId.get(plan.sessionId) ?? 0,
+      }),
+    ),
     archived,
     modelRunPruned,
     pruned,
