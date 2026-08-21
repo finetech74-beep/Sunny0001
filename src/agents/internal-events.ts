@@ -1,3 +1,4 @@
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 /**
  * Internal runtime event prompt formatting.
  * Sanitizes background task completion events into protected runtime-context
@@ -42,6 +43,12 @@ type TaskCompletionPromptMode = "plain" | "protected";
 
 const MAX_TASK_COMPLETION_RESULT_ESCAPED_CHARS = 6_000;
 const TASK_COMPLETION_RESULT_TRUNCATION_NOTICE = "\n[child result truncated]";
+// Status labels embed provider/lifecycle error text ("failed: <cause>",
+// "timed out: <cause>"), which is caller-supplied and unbounded. Keep the
+// single status line short so a large error cannot crowd out the child result
+// or the reply instruction in the parent's prompt.
+const MAX_TASK_COMPLETION_STATUS_LABEL_CHARS = 500;
+const TASK_COMPLETION_STATUS_LABEL_TRUNCATION_MARKER = "…[truncated]";
 
 /** Internal event variants that can be rendered into agent prompt context. */
 export type AgentInternalEvent = AgentTaskCompletionInternalEvent;
@@ -102,6 +109,16 @@ function sanitizeSingleLineField(value: string, fallback: string): string {
   return sanitized || fallback;
 }
 
+function truncateSingleLineField(value: string, maxChars: number, marker: string): string {
+  if (value.length <= maxChars) {
+    return value;
+  }
+  const keep = Math.max(0, maxChars - marker.length);
+  // truncateUtf16Safe never splits a surrogate pair, so astral characters in
+  // provider/lifecycle error text cannot leave a dangling half in the prompt.
+  return `${truncateUtf16Safe(value, keep).trimEnd()}${marker}`;
+}
+
 function sanitizeMultilineField(value: string, fallback: string): string {
   const sanitized = escapeInternalRuntimeContextDelimiters(value).replace(/\r\n/g, "\n").trim();
   return sanitized || fallback;
@@ -152,7 +169,11 @@ function formatTaskCompletionEvent(
   const sessionId = sanitizeSingleLineField(event.childSessionId ?? "unknown", "unknown");
   const announceType = sanitizeSingleLineField(event.announceType, "unknown");
   const taskLabel = sanitizeSingleLineField(event.taskLabel, "unnamed task");
-  const statusLabel = sanitizeSingleLineField(event.statusLabel, event.status);
+  const statusLabel = truncateSingleLineField(
+    sanitizeSingleLineField(event.statusLabel, event.status),
+    MAX_TASK_COMPLETION_STATUS_LABEL_CHARS,
+    TASK_COMPLETION_STATUS_LABEL_TRUNCATION_MARKER,
+  );
   const result = formatChildResultDataBlock(event.result);
   const attachmentLines = formatGeneratedAttachmentLines(event.attachments);
   const mediaDirectiveLines = formatGeneratedMediaDirectiveLines(event);
