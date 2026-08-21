@@ -858,7 +858,9 @@ describe("SQLite lifecycle cleanup races", () => {
     const batches: string[][] = [];
     archiveMaterializationHook.onMaterialize = (ids) => void batches.push(ids);
     const ids = await runByteLimitedArchiveCleanupFixture(storePath);
-    expect(batches.toSorted()).toEqual(ids.toSorted().map((id) => [id]));
+    expect(batches.toSorted((left, right) => left[0]!.localeCompare(right[0]!))).toEqual(
+      ids.toSorted((left, right) => left.localeCompare(right)).map((id) => [id]),
+    );
   });
   it("commits large maintenance cleanup in bounded retry-safe batches", async () => {
     const entryCount = 66;
