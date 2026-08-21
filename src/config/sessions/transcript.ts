@@ -1,5 +1,10 @@
 // Session transcript facade resolves transcript files, appends mirror messages, and reads tails.
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import {
+  extractToolResultMediaArtifact,
+  filterToolResultMediaUrls,
+} from "../../agents/embedded-agent-tool-media.js";
 import type { AgentMessage } from "../../agents/runtime/index.js";
 import type { SessionManager } from "../../agents/sessions/session-manager.js";
 import { redactTranscriptMessage } from "../../agents/transcript-redact.js";
@@ -45,6 +50,7 @@ import {
   applyBeforeMessageWriteToAssistant,
   type AssistantBeforeMessageWrite,
 } from "./transcript-assistant-message.js";
+import { redactUngroundedMediaRefs } from "./transcript-grounding.js";
 import { resolveMirroredTranscriptText } from "./transcript-mirror.js";
 import {
   isWithinTranscriptWindow,
@@ -120,6 +126,7 @@ export type SessionRecentConversationText = {
 
 type ReadRecentSessionConversationTextOptions = {
   beforeTimestampMs?: number;
+  groundedMediaPaths?: ReadonlySet<string>;
   limit?: number;
   minTimestampMs?: number;
   role?: "user" | "assistant";
@@ -131,6 +138,13 @@ type ReadRecentSessionConversationTextParams = ReadRecentSessionConversationText
   sessionKey: string;
   storePath?: string;
 };
+
+const RECENT_TRANSCRIPT_PAGE_SIZE = 250;
+// Provenance may cross one page boundary, but a corrupt/tool-only turn must not
+// make a small recent-context read scan an unbounded transcript. Paths outside
+// this tail fail closed and are redacted.
+const MAX_MEDIA_PROVENANCE_MESSAGES = 1_000;
+const NO_GROUNDED_MEDIA_PATHS = new Set<string>();
 
 class SessionTranscriptAgentScopeMismatchError extends Error {
   readonly code = "SESSION_TRANSCRIPT_AGENT_SCOPE_MISMATCH";
@@ -194,24 +208,12 @@ type SessionConversationTranscriptTarget = {
   sqliteScope?: SqliteSessionFileMarker;
 };
 
-function parseRecentConversationText(
-  line: string,
+function parseRecentConversationEvent(
+  event: unknown,
   options: ReadRecentSessionConversationTextOptions = {},
 ): SessionRecentConversationText | undefined {
-  const parsed = JSON.parse(line) as {
-    id?: unknown;
-    message?: unknown;
-  };
-  const message = parsed.message as
-    | {
-        role?: unknown;
-        timestamp?: unknown;
-        provenance?: unknown;
-        provider?: unknown;
-        model?: unknown;
-        __openclaw?: unknown;
-      }
-    | undefined;
+  const parsed = isRecord(event) ? event : undefined;
+  const message = isRecord(parsed?.message) ? parsed.message : undefined;
   if (
     !message ||
     (message.role !== "user" && message.role !== "assistant") ||
@@ -229,10 +231,17 @@ function parseRecentConversationText(
   if (upstreamUserText === null) {
     return undefined;
   }
-  const text =
+  // Assistant text is grounded before replay: a fabricated managed-media path
+  // (model hallucination) must not re-enter later prompts as if it were a real
+  // attachment. User text is only whitespace-trimmed, never redacted.
+  const rawText =
     message.role === "assistant"
       ? extractAssistantPhaseText(message)
       : (upstreamUserText ?? extractFirstTextBlock(message)?.trim());
+  const text =
+    message.role === "assistant" && rawText
+      ? redactUngroundedMediaRefs(rawText, { allowedPaths: options.groundedMediaPaths })
+      : rawText;
   if (!text) {
     return undefined;
   }
@@ -241,7 +250,7 @@ function parseRecentConversationText(
       ? (message.provenance as { sourceChannel?: unknown })
       : undefined;
   return {
-    ...(typeof parsed.id === "string" && parsed.id ? { id: parsed.id } : {}),
+    ...(typeof parsed?.id === "string" && parsed.id ? { id: parsed.id } : {}),
     role: message.role,
     text,
     ...(normalizeTranscriptTimestamp(message.timestamp) !== undefined
@@ -253,38 +262,136 @@ function parseRecentConversationText(
   };
 }
 
+function readTranscriptEventMessage(event: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(event) || event.type !== "message" || !isRecord(event.message)) {
+    return undefined;
+  }
+  return event.message;
+}
+
+function readTurnGroundedMediaPaths(message: Record<string, unknown>): string[] {
+  if (message.role !== "toolResult") {
+    return [];
+  }
+  const mediaUrls = extractToolResultMediaArtifact(message)?.mediaUrls ?? [];
+  const trustedMediaUrls = filterToolResultMediaUrls(
+    typeof message.toolName === "string" ? message.toolName : undefined,
+    mediaUrls,
+    message,
+  );
+  const groundedMediaPaths: string[] = [];
+  for (const mediaUrl of trustedMediaUrls) {
+    const normalized = mediaUrl.trim();
+    if (normalized) {
+      groundedMediaPaths.push(normalized);
+    }
+  }
+  return groundedMediaPaths;
+}
+
+type RecentConversationSlot = {
+  entry?: SessionRecentConversationText;
+};
+
+type PendingGroundedAssistant = {
+  event: unknown;
+  mediaStartIndex: number;
+  slot: RecentConversationSlot;
+};
+
 async function readRecentUserAssistantTextFromSqliteTranscript(
   scope: SqliteSessionFileMarker,
   options: ReadRecentSessionConversationTextOptions = {},
 ): Promise<SessionRecentConversationText[]> {
   const limit = normalizeRecentTranscriptLimit(options.limit);
-  const pageSize = 250;
   try {
     const readScope = {
       agentId: scope.agentId,
       sessionId: scope.sessionId,
       storePath: scope.storePath,
     };
-    const recent: SessionRecentConversationText[] = [];
-    for (let offset = 0; recent.length < limit; offset += pageSize) {
+    if (limit === 0) {
+      return [];
+    }
+    const slots: RecentConversationSlot[] = [];
+    const pendingAssistants: PendingGroundedAssistant[] = [];
+    let turnMediaPaths: string[] = [];
+    let provenanceMessagesScanned = 0;
+
+    const finalizePendingAssistants = () => {
+      for (const pending of pendingAssistants) {
+        pending.slot.entry = parseRecentConversationEvent(pending.event, {
+          ...options,
+          groundedMediaPaths: new Set(turnMediaPaths.slice(pending.mediaStartIndex)),
+        });
+      }
+      pendingAssistants.length = 0;
+      turnMediaPaths = [];
+      provenanceMessagesScanned = 0;
+    };
+
+    let offset = 0;
+    while (slots.length < limit || pendingAssistants.length > 0) {
       const page = readSessionTranscriptMessageEventPage(readScope, {
-        maxMessages: pageSize,
+        maxMessages: RECENT_TRANSCRIPT_PAGE_SIZE,
         offset,
       });
       if (page.events.length === 0) {
         break;
       }
+      offset += page.events.length;
       for (const event of page.events.toReversed()) {
-        const entry = parseRecentConversationText(JSON.stringify(event.event), options);
-        if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
-          recent.push(entry);
-          if (recent.length >= limit) {
-            break;
+        const message = readTranscriptEventMessage(event.event);
+        if (!message) {
+          continue;
+        }
+
+        if (message.role === "user") {
+          // User messages delimit turns. Finalize newer assistants before the
+          // boundary so media from an older turn can never authorize them.
+          finalizePendingAssistants();
+          const entry = parseRecentConversationEvent(event.event, options);
+          if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
+            slots.push({ entry });
           }
+        } else {
+          if (pendingAssistants.length > 0) {
+            provenanceMessagesScanned += 1;
+            turnMediaPaths.push(...readTurnGroundedMediaPaths(message));
+            if (provenanceMessagesScanned >= MAX_MEDIA_PROVENANCE_MESSAGES) {
+              // Result pagination is unbounded by this safety window. Only
+              // provenance lookup stops here; older paths fail closed.
+              finalizePendingAssistants();
+            }
+          }
+
+          if (message.role === "assistant" && slots.length < limit) {
+            const entry = parseRecentConversationEvent(event.event, {
+              ...options,
+              groundedMediaPaths: NO_GROUNDED_MEDIA_PATHS,
+            });
+            if (entry && isWithinTranscriptWindow(entry.timestamp, options)) {
+              const slot: RecentConversationSlot = {};
+              slots.push(slot);
+              pendingAssistants.push({
+                event: event.event,
+                mediaStartIndex: turnMediaPaths.length,
+                slot,
+              });
+            }
+          }
+        }
+
+        if (slots.length >= limit && pendingAssistants.length === 0) {
+          break;
         }
       }
     }
-    return recent.toReversed();
+    finalizePendingAssistants();
+    return slots
+      .flatMap((slot) => (slot.entry ? [slot.entry] : []))
+      .slice(0, limit)
+      .toReversed();
   } catch (error) {
     if (isSessionTranscriptProjectionUnavailableError(error)) {
       return [];

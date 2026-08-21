@@ -22,11 +22,10 @@ import { isPathInside } from "../infra/fs-safe.js";
 import type { resolvePinnedHostname } from "../infra/net/ssrf.js";
 import { retryAsync } from "../infra/retry.js";
 import { writeSiblingTempFile } from "../infra/sibling-temp-file.js";
-import { resolveConfigDir } from "../utils.js";
+import { resolveMediaStoreDir } from "./store-paths.js";
 import { isFsSafeError, readLocalFileSafely, type FsSafeLikeError } from "./store.runtime.js";
 import { formatMediaLimitMb, MEDIA_FILE_MODE } from "./store.shared.js";
 
-const resolveMediaDir = () => path.join(resolveConfigDir(), "media");
 /** Default per-file media-store byte cap used by inbound staging and plugin SDK callers. */
 export const MEDIA_MAX_BYTES = 5 * 1024 * 1024;
 export const PLAYBACK_TRANSCODE_SUBDIR = "playback-transcode";
@@ -92,7 +91,7 @@ function resolveMediaSubdir(subdir: string, caller: string): string {
 }
 
 function resolveMediaScopedDir(subdir: string, caller: string): string {
-  const mediaDir = resolveMediaDir();
+  const mediaDir = resolveMediaStoreDir();
   const safeSubdir = resolveMediaSubdir(subdir, caller);
   const dir = safeSubdir ? path.join(mediaDir, safeSubdir) : mediaDir;
   if (!isPathInside(mediaDir, dir)) {
@@ -109,7 +108,7 @@ function resolveMediaRelativePath(id: string, subdir: string, caller: string): s
   return safeSubdir ? path.posix.join(safeSubdir, id) : id;
 }
 
-function openMediaStore(maxBytes = MAX_BYTES, rootDir = resolveMediaDir()) {
+function openMediaStore(maxBytes = MAX_BYTES, rootDir = resolveMediaStoreDir()) {
   return fileStore({
     rootDir,
     dirMode: 0o700,
@@ -155,12 +154,12 @@ export function extractOriginalFilename(filePath: string): string {
 
 /** Returns the configured absolute media-store root without creating it. */
 export function getMediaDir() {
-  return resolveMediaDir();
+  return resolveMediaStoreDir();
 }
 
 /** Creates the configured media-store root with private directory permissions. */
 export async function ensureMediaDir() {
-  const mediaDir = resolveMediaDir();
+  const mediaDir = resolveMediaStoreDir();
   await fs.mkdir(mediaDir, { recursive: true, mode: 0o700 });
   return mediaDir;
 }
@@ -245,7 +244,7 @@ async function pruneNonPlaybackMedia(ttlMs: number, options: CleanOldMediaOption
     await openMediaStore().pruneExpired({ ttlMs, recursive: false, maxDepth: 0 });
     return;
   }
-  const mediaDir = resolveMediaDir();
+  const mediaDir = resolveMediaStoreDir();
   await openMediaStore().pruneExpired({ ttlMs, recursive: false, maxDepth: 0 });
   const entries = await fs.readdir(mediaDir, { withFileTypes: true }).catch(() => []);
   for (const entry of entries) {
