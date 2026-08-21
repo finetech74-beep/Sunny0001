@@ -20,6 +20,7 @@ import {
   resolveLaneBlockReason,
   validateCommandLaneGroupSpec,
 } from "./command-queue.capacity-groups.js";
+import { pickNextIndex } from "./command-queue.priority.js";
 import {
   type CommandLaneTaskMarker,
   getQueueState,
@@ -395,7 +396,8 @@ function drainLane(
       state.queue.length > 0 &&
       canAdmitInGroup(lane)
     ) {
-      const entry = state.queue.shift() as QueueEntry;
+      const nextIdx = pickNextIndex(state.queue);
+      const entry = state.queue.splice(nextIdx, 1)[0] as QueueEntry;
       const waitedMs = Date.now() - entry.enqueuedAt;
       const activeBeforeStart = state.activeTaskIds.size;
       const taskId = getQueueState().nextTaskId++;
