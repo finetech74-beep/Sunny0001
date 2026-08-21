@@ -84,16 +84,46 @@ async function resolveImageUnderstandingFilePath(
   return saved.path;
 }
 
+/**
+ * Resolves the effective agent id for image understanding. Callers that do not
+ * thread an explicit agentDir or agentId (e.g. the gateway-proxied browser
+ * tool) previously left both empty here, which made every screenshot
+ * description fail with "Image understanding requires agentDir". The media
+ * runtime owns the canonical agentId -> agentDir/auth resolution, so only the
+ * identity is derived here. Both the explicit agent id and the session key go
+ * through the canonical resolver together so a conflicting pair keeps being
+ * rejected instead of silently selecting the explicit agent's directory.
+ *
+ * The agent-runtime import stays dynamic so this module adds nothing to the
+ * startup bundle (the startup JS size budget is exact).
+ */
+async function resolveScreenshotAgentId(
+  ctx: BrowserScreenshotDescriptionContext,
+): Promise<string | undefined> {
+  if (ctx.agentDir) {
+    // An explicit directory wins in the media runtime; no id needed.
+    return undefined;
+  }
+  const { resolveSessionAgentIds } = await import("openclaw/plugin-sdk/agent-runtime");
+  return resolveSessionAgentIds({
+    ...(ctx.agentId ? { agentId: ctx.agentId } : {}),
+    sessionKey: ctx.mediaScope?.sessionKey,
+    config: ctx.cfg,
+  }).sessionAgentId;
+}
+
 /** Produces a text description for a browser screenshot, or null when no text was produced. */
 export async function describeBrowserScreenshot(
   ctx: BrowserScreenshotDescriptionContext,
   deps: BrowserScreenshotDescriptionDeps,
 ): Promise<BrowserScreenshotDescriptionResult | null> {
   const filePath = await resolveImageUnderstandingFilePath(ctx, deps);
+  const agentId = await resolveScreenshotAgentId(ctx);
   const described = await deps.describeImageFile({
     filePath,
     cfg: ctx.cfg,
     prompt: DEFAULT_BROWSER_SCREENSHOT_DESCRIPTION_PROMPT,
+    ...(agentId ? { agentId } : {}),
     agentDir: ctx.agentDir,
     workspaceDir: ctx.workspaceDir,
     activeModel: normalizeActiveModel(ctx.activeModel),

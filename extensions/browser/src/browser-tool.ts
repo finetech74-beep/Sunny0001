@@ -225,7 +225,12 @@ async function resolveBrowserToolNodeTarget(params: {
   const explicitTarget = params.target === "node";
   const requestedNode = params.requestedNode?.trim();
   if (policy?.mode === "off") {
-    resolveBrowserNodeTarget({ nodes: [], policy, requestedNode, explicitTarget });
+    resolveBrowserNodeTarget({
+      nodes: [],
+      policy,
+      requestedNode,
+      explicitTarget,
+    });
     return null;
   }
   if (params.sandboxBridgeUrl?.trim() && !explicitTarget && !requestedNode) {
@@ -364,6 +369,7 @@ export function createBrowserTool(opts?: {
   sandboxBridgeUrl?: string;
   allowHostControl?: boolean;
   agentSessionKey?: string;
+  agentId?: string;
   agentDir?: string;
   workspaceDir?: string;
   activeModel?: {
@@ -506,7 +512,11 @@ export function createBrowserTool(opts?: {
         opts?.allowHostControl !== false,
       );
       const proxyRequest = nodeTarget
-        ? createBrowserNodeProxyRequest({ nodeTarget, allowAutomaticHostFallback, signal })
+        ? createBrowserNodeProxyRequest({
+            nodeTarget,
+            allowAutomaticHostFallback,
+            signal,
+          })
         : null;
       if (proxyRequest) {
         // The node resolves omissions against its own config; Gateway defaults
@@ -835,6 +845,7 @@ export function createBrowserTool(opts?: {
                 cfg: screenshotCfg,
                 filePath: screenshotPath,
                 agentDir: opts?.agentDir,
+                agentId: opts?.agentId,
                 workspaceDir: opts?.workspaceDir,
                 activeModel: opts?.activeModel,
                 mediaScope: opts?.mediaScope,
@@ -1000,7 +1011,9 @@ export function createBrowserTool(opts?: {
           if (paths.length === 0) {
             throw new Error("paths required");
           }
-          const resolvedResult = await resolveExistingUploadPaths({ requestedPaths: paths });
+          const resolvedResult = await resolveExistingUploadPaths({
+            requestedPaths: paths,
+          });
           if (!resolvedResult.ok) {
             throw new Error(resolvedResult.error);
           }
