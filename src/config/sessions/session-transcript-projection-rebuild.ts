@@ -9,6 +9,7 @@ import {
 import { runSqliteDeferredTransactionSync } from "../../infra/sqlite-transaction.js";
 import type { DB as OpenClawAgentKyselyDatabase } from "../../state/openclaw-agent-db.generated.js";
 import {
+  abandonSessionTranscriptDisplayClaimInTransaction,
   claimSessionTranscriptDisplayInTransaction,
   finalizeSessionTranscriptDisplayInTransaction,
   hasTranscriptMessage,
@@ -19,6 +20,15 @@ import {
   type PreparedSessionTranscriptDisplayCarry,
   type PreparedSessionTranscriptDisplayRow,
 } from "./session-transcript-display.js";
+import {
+  EMPTY_SESSION_TRANSCRIPT_SOURCE_INDEXED_SEQ,
+  deleteSessionTranscriptProjectionBindingsInTransaction,
+  readSessionTranscriptProjectionBindingInTransaction,
+  readSessionTranscriptSourceGenerationInTransaction,
+  sessionTranscriptProjectionBindingMatches,
+  sessionTranscriptSourceGenerationMatchesInTransaction,
+  writeSessionTranscriptProjectionBindingInTransaction,
+} from "./session-transcript-source-generation.js";
 import {
   resolveVisibleTranscriptAppendParentId,
   selectVisibleTranscriptEventEntries,
@@ -54,9 +64,11 @@ export type PreparedSessionTranscriptProjectionMetadata = {
   displayCarry: PreparedSessionTranscriptDisplayCarry[];
   displayGeneration: string;
   displayNeedsRebuild: boolean;
+  displayPreviousGeneration: string | null;
   displayRowCount: number;
   leafEventId: string | null;
   sessionId: string;
+  sourceGeneration: string;
   sourceIndexedSeq: number;
   sourceTranscriptUpdatedAt: number | null;
 };
@@ -71,7 +83,7 @@ export type PreparedSessionTranscriptProjection = PreparedSessionTranscriptProje
   ftsRows: TranscriptIndexEntry[];
 };
 
-export type SessionTranscriptProjectionSourceRow = {
+type SessionTranscriptProjectionSourceRow = {
   createdAt: number;
   event: unknown;
   seq: number;
@@ -157,9 +169,11 @@ export function buildSessionTranscriptProjection(params: {
   activeNeedsRebuild?: boolean;
   displayGeneration?: string;
   displayNeedsRebuild?: boolean;
+  displayPreviousGeneration?: string | null;
   includeDisplayRows?: boolean;
   rows: readonly SessionTranscriptProjectionSourceRow[];
   sessionId: string;
+  sourceGeneration: string;
   sourceTranscriptUpdatedAt: number | null;
 }): PreparedSessionTranscriptProjection {
   const now = Date.now();
@@ -203,12 +217,14 @@ export function buildSessionTranscriptProjection(params: {
     displayCarry: displayProjection.carry,
     displayGeneration: params.displayGeneration ?? randomUUID().replaceAll("-", ""),
     displayNeedsRebuild: params.displayNeedsRebuild ?? true,
+    displayPreviousGeneration: params.displayPreviousGeneration ?? null,
     displayRowCount: displayRows.length,
     displayRows,
     ftsRows,
     leafEventId: resolveVisibleTranscriptAppendParentId(events),
     sessionId: params.sessionId,
-    sourceIndexedSeq: params.rows.at(-1)?.seq ?? -1,
+    sourceGeneration: params.sourceGeneration,
+    sourceIndexedSeq: params.rows.at(-1)?.seq ?? EMPTY_SESSION_TRANSCRIPT_SOURCE_INDEXED_SEQ,
     sourceTranscriptUpdatedAt: params.sourceTranscriptUpdatedAt,
   };
 }
@@ -240,7 +256,11 @@ export function prepareSessionTranscriptProjection(
       if (!session) {
         return undefined;
       }
-      const latestSeq = rows.at(-1)?.seq ?? -1;
+      const source = readSessionTranscriptSourceGenerationInTransaction(db, sessionId);
+      if (!source) {
+        return undefined;
+      }
+      const latestSeq = source.indexedSeq;
       const activeState = executeSqliteQueryTakeFirstSync(
         db,
         kysely
@@ -249,23 +269,47 @@ export function prepareSessionTranscriptProjection(
           .where("session_id", "=", sessionId),
       );
       const displayState = readSessionTranscriptDisplayState(db, sessionId);
+      const activeBinding = readSessionTranscriptProjectionBindingInTransaction(
+        db,
+        sessionId,
+        "active",
+      );
+      const displayBinding = readSessionTranscriptProjectionBindingInTransaction(
+        db,
+        sessionId,
+        "display",
+      );
       const displayNeedsRebuild =
-        !displayState || displayState.needsRebuild || displayState.indexedSeq !== latestSeq;
+        !displayState ||
+        displayState.needsRebuild ||
+        displayState.indexedSeq !== latestSeq ||
+        !sessionTranscriptProjectionBindingMatches(
+          displayBinding,
+          source.generation,
+          displayState.generation,
+        );
+      const displayGeneration =
+        displayState && (!displayNeedsRebuild || displayState.needsRebuild)
+          ? displayState.generation
+          : randomUUID().replaceAll("-", "");
 
       return buildSessionTranscriptProjection({
         activeNeedsRebuild:
           latestSeq >= 0 &&
           (!activeState ||
             activeState.needs_rebuild !== 0 ||
-            activeState.indexed_seq !== latestSeq),
-        displayGeneration: displayState?.generation ?? randomUUID().replaceAll("-", ""),
+            activeState.indexed_seq !== latestSeq ||
+            !sessionTranscriptProjectionBindingMatches(activeBinding, source.generation)),
+        displayGeneration,
         displayNeedsRebuild,
+        displayPreviousGeneration: displayState?.generation ?? null,
         rows: rows.map((row) => ({
           createdAt: row.created_at,
           event: JSON.parse(row.event_json) as Record<string, unknown>,
           seq: row.seq,
         })),
         sessionId,
+        sourceGeneration: source.generation,
         sourceTranscriptUpdatedAt: session.transcript_updated_at,
       });
     },
@@ -288,30 +332,39 @@ function sourceSnapshotMatches(
       .select("transcript_updated_at")
       .where("session_id", "=", plan.sessionId),
   );
-  const latest = executeSqliteQueryTakeFirstSync(
-    db,
-    kysely
-      .selectFrom("transcript_events")
-      .select("seq")
-      .where("session_id", "=", plan.sessionId)
-      .orderBy("seq", "desc")
-      .limit(1),
-  );
+  const source = readSessionTranscriptSourceGenerationInTransaction(db, plan.sessionId);
   return (
     session?.transcript_updated_at === plan.sourceTranscriptUpdatedAt &&
-    (latest?.seq ?? -1) === plan.sourceIndexedSeq
+    source?.generation === plan.sourceGeneration &&
+    source.indexedSeq === plan.sourceIndexedSeq
   );
 }
 
-function projectionClaimIsOwned(db: DatabaseSync, sessionId: string, claimId: number): boolean {
+function projectionClaimIsOwned(
+  db: DatabaseSync,
+  params: {
+    claimId: number;
+    sessionId: string;
+    sourceGeneration: string;
+    sourceIndexedSeq: number;
+  },
+): boolean {
   const row = executeSqliteQueryTakeFirstSync(
     db,
     getProjectionKysely(db)
       .selectFrom("session_transcript_index_state")
       .select(["needs_rebuild", "updated_at"])
-      .where("session_id", "=", sessionId),
+      .where("session_id", "=", params.sessionId),
   );
-  return row?.needs_rebuild !== 0 && row?.updated_at === claimId;
+  return Boolean(
+    row &&
+    row.needs_rebuild !== 0 &&
+    row.updated_at === params.claimId &&
+    sessionTranscriptSourceGenerationMatchesInTransaction(db, params.sessionId, {
+      generation: params.sourceGeneration,
+      indexedSeq: params.sourceIndexedSeq,
+    }),
+  );
 }
 
 /** Claims a prepared snapshot. Later chunks publish only while this claim remains current. */
@@ -333,7 +386,13 @@ export function claimPreparedSessionTranscriptProjectionInTransaction(
   );
   const activeNeedsRebuild =
     plan.sourceIndexedSeq >= 0 &&
-    (!current || current.needs_rebuild !== 0 || current.indexed_seq !== plan.sourceIndexedSeq);
+    (!current ||
+      current.needs_rebuild !== 0 ||
+      current.indexed_seq !== plan.sourceIndexedSeq ||
+      !sessionTranscriptProjectionBindingMatches(
+        readSessionTranscriptProjectionBindingInTransaction(db, plan.sessionId, "active"),
+        plan.sourceGeneration,
+      ));
   if (
     activeNeedsRebuild !== plan.activeNeedsRebuild ||
     (!plan.activeNeedsRebuild && !plan.displayNeedsRebuild)
@@ -342,14 +401,11 @@ export function claimPreparedSessionTranscriptProjectionInTransaction(
   }
   if (plan.displayNeedsRebuild) {
     const readiness = readSessionTranscriptDisplayRowsInTransaction(db, plan.sessionId, {
-      expectedGeneration: plan.displayGeneration,
+      expectedGeneration: plan.displayPreviousGeneration ?? plan.displayGeneration,
       fromOrdinal: 0,
       limit: 1,
     });
-    if (
-      readiness.kind === "ready" ||
-      (readiness.generation !== null && readiness.generation !== plan.displayGeneration)
-    ) {
+    if (readiness.kind === "ready" || readiness.generation !== plan.displayPreviousGeneration) {
       return false;
     }
   }
@@ -358,12 +414,14 @@ export function claimPreparedSessionTranscriptProjectionInTransaction(
     !claimSessionTranscriptDisplayInTransaction(db, {
       claimId,
       generation: plan.displayGeneration,
+      previousGeneration: plan.displayPreviousGeneration,
       sessionId: plan.sessionId,
     })
   ) {
     return false;
   }
   if (plan.activeNeedsRebuild) {
+    deleteSessionTranscriptProjectionBindingsInTransaction(db, plan.sessionId, "active");
     executeSqliteQuerySync(
       db,
       kysely
@@ -371,7 +429,7 @@ export function claimPreparedSessionTranscriptProjectionInTransaction(
         .values({
           active_event_count: 0,
           active_message_count: 0,
-          indexed_seq: -1,
+          indexed_seq: EMPTY_SESSION_TRANSCRIPT_SOURCE_INDEXED_SEQ,
           leaf_event_id: null,
           needs_rebuild: 1,
           session_id: plan.sessionId,
@@ -381,7 +439,7 @@ export function claimPreparedSessionTranscriptProjectionInTransaction(
           conflict.column("session_id").doUpdateSet({
             active_event_count: 0,
             active_message_count: 0,
-            indexed_seq: -1,
+            indexed_seq: EMPTY_SESSION_TRANSCRIPT_SOURCE_INDEXED_SEQ,
             leaf_event_id: null,
             needs_rebuild: 1,
             updated_at: claimId,
@@ -392,12 +450,46 @@ export function claimPreparedSessionTranscriptProjectionInTransaction(
   return true;
 }
 
+export function abandonPreparedSessionTranscriptProjectionInTransaction(
+  db: DatabaseSync,
+  plan: PreparedSessionTranscriptProjectionMetadata,
+  claimId: number,
+): void {
+  if (plan.activeNeedsRebuild) {
+    const result = executeSqliteQuerySync(
+      db,
+      getProjectionKysely(db)
+        .updateTable("session_transcript_index_state")
+        .set({ updated_at: Date.now() })
+        .where("session_id", "=", plan.sessionId)
+        .where("needs_rebuild", "!=", 0)
+        .where("updated_at", "=", claimId),
+    );
+    if (result.numAffectedRows === 1n) {
+      deleteSessionTranscriptProjectionBindingsInTransaction(db, plan.sessionId, "active");
+    }
+  }
+  if (plan.displayNeedsRebuild) {
+    abandonSessionTranscriptDisplayClaimInTransaction(db, {
+      claimId,
+      generation: plan.displayGeneration,
+      sessionId: plan.sessionId,
+    });
+  }
+}
+
 /** Deletes old rows in bounded rowid batches while the prepared claim is current. */
 export function deletePreparedSessionTranscriptProjectionChunkInTransaction(
   db: DatabaseSync,
-  params: { claimId: number; maxRowsPerTable: number; sessionId: string },
+  params: {
+    claimId: number;
+    maxRowsPerTable: number;
+    sessionId: string;
+    sourceGeneration: string;
+    sourceIndexedSeq: number;
+  },
 ): ProjectionDeleteChunkResult {
-  if (!projectionClaimIsOwned(db, params.sessionId, params.claimId)) {
+  if (!projectionClaimIsOwned(db, params)) {
     return { hasMore: false, owned: false };
   }
   // Hidden rowid batching is the narrow SQLite primitive that keeps each
@@ -449,9 +541,11 @@ export function appendPreparedSessionTranscriptProjectionChunkInTransaction(
     claimId: number;
     ftsRows?: PreparedSessionTranscriptProjection["ftsRows"];
     sessionId: string;
+    sourceGeneration: string;
+    sourceIndexedSeq: number;
   },
 ): boolean {
-  if (!projectionClaimIsOwned(db, params.sessionId, params.claimId)) {
+  if (!projectionClaimIsOwned(db, params)) {
     return false;
   }
   const kysely = getProjectionKysely(db);
@@ -492,7 +586,13 @@ export function finalizePreparedSessionTranscriptProjectionInTransaction(
   claimId: number,
 ): boolean {
   if (
-    (plan.activeNeedsRebuild && !projectionClaimIsOwned(db, plan.sessionId, claimId)) ||
+    (plan.activeNeedsRebuild &&
+      !projectionClaimIsOwned(db, {
+        claimId,
+        sessionId: plan.sessionId,
+        sourceGeneration: plan.sourceGeneration,
+        sourceIndexedSeq: plan.sourceIndexedSeq,
+      })) ||
     !sourceSnapshotMatches(db, plan)
   ) {
     return false;
@@ -505,6 +605,7 @@ export function finalizePreparedSessionTranscriptProjectionInTransaction(
       generation: plan.displayGeneration,
       rowCount: plan.displayRowCount,
       sessionId: plan.sessionId,
+      sourceGeneration: plan.sourceGeneration,
       sourceIndexedSeq: plan.sourceIndexedSeq,
     })
   ) {
@@ -529,5 +630,13 @@ export function finalizePreparedSessionTranscriptProjectionInTransaction(
       .where("needs_rebuild", "!=", 0)
       .where("updated_at", "=", claimId),
   );
-  return result.numAffectedRows === 1n;
+  if (result.numAffectedRows !== 1n) {
+    return false;
+  }
+  writeSessionTranscriptProjectionBindingInTransaction(db, plan.sessionId, {
+    projection: "active",
+    projectionGeneration: null,
+    sourceGeneration: plan.sourceGeneration,
+  });
+  return true;
 }

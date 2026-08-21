@@ -30,6 +30,7 @@ import {
   sessionTranscriptIndexNeedsReconcile,
 } from "./session-transcript-index.js";
 import {
+  abandonPreparedSessionTranscriptProjectionInTransaction,
   appendPreparedSessionTranscriptProjectionChunkInTransaction,
   claimPreparedSessionTranscriptProjectionInTransaction,
   deletePreparedSessionTranscriptProjectionChunkInTransaction,
@@ -41,6 +42,7 @@ import type {
   SessionTranscriptReconcileWorkerInput,
   SessionTranscriptReconcileWorkerMessage,
 } from "./session-transcript-reconcile.worker.js";
+import { ensureAllSessionTranscriptSourceGenerationsInTransaction } from "./session-transcript-source-generation.js";
 
 const log = createSubsystemLogger("sessions/transcript-index");
 const PROJECTION_WRITE_CHUNK_ROWS = 512;
@@ -140,9 +142,11 @@ async function claimPreparedSessionTranscriptProjection(
         "sessions.transcript-index.delete-chunk",
         (database) =>
           deletePreparedSessionTranscriptProjectionChunkInTransaction(database.db, {
+            claimId,
             maxRowsPerTable: PROJECTION_WRITE_CHUNK_ROWS,
             sessionId: plan.sessionId,
-            claimId,
+            sourceGeneration: plan.sourceGeneration,
+            sourceIndexedSeq: plan.sourceIndexedSeq,
           }),
       );
     }
@@ -156,12 +160,15 @@ async function claimPreparedSessionTranscriptProjection(
             generation: plan.displayGeneration,
             maxRows: PROJECTION_WRITE_CHUNK_ROWS,
             sessionId: plan.sessionId,
+            sourceGeneration: plan.sourceGeneration,
+            sourceIndexedSeq: plan.sourceIndexedSeq,
           }),
       );
     }
     await yieldToGateway();
   }
   if (!deleteResult.owned || !displayDeleteResult.owned) {
+    await abandonPreparedProjection(databaseOptions, { claimId, plan });
     return undefined;
   }
   return { claimId, plan };
@@ -211,12 +218,16 @@ async function appendPreparedProjectionChunk(
           generation: active.plan.displayGeneration,
           rows: rows.displayRows,
           sessionId: active.plan.sessionId,
+          sourceGeneration: active.plan.sourceGeneration,
+          sourceIndexedSeq: active.plan.sourceIndexedSeq,
         });
       }
       return appendPreparedSessionTranscriptProjectionChunkInTransaction(database.db, {
         ...rows,
         claimId: active.claimId,
         sessionId: active.plan.sessionId,
+        sourceGeneration: active.plan.sourceGeneration,
+        sourceIndexedSeq: active.plan.sourceIndexedSeq,
       });
     },
   );
@@ -240,6 +251,19 @@ async function finalizePreparedProjection(
   );
 }
 
+async function abandonPreparedProjection(
+  databaseOptions: OpenClawAgentDatabaseOptions,
+  active: ActivePreparedProjection,
+): Promise<void> {
+  await runProjectionWrite(databaseOptions, "sessions.transcript-index.abandon", (database) =>
+    abandonPreparedSessionTranscriptProjectionInTransaction(
+      database.db,
+      active.plan,
+      active.claimId,
+    ),
+  );
+}
+
 /** Prepares full trees off-thread, then commits bounded chunks through the runtime writer owner. */
 export async function reconcileSessionTranscriptIndexes(
   params: SessionTranscriptReconcileParams,
@@ -256,6 +280,7 @@ export async function reconcileSessionTranscriptIndexes(
     databaseOptions,
     "sessions.transcript-index.preflight",
     (database) => {
+      ensureAllSessionTranscriptSourceGenerationsInTransaction(database);
       deleteOrphanedTranscriptIndexRowsInTransaction(database.db);
       return listSessionsNeedingTranscriptProjectionReconcile(database.db).length > 0;
     },
@@ -287,6 +312,7 @@ export async function reconcileSessionTranscriptIndexes(
     let active: ActivePreparedProjection | undefined;
     let doneReceived = false;
     let reconciledSessions = 0;
+    let settling = false;
     let settled = false;
     const settle = (finish: () => void, terminate: boolean) => {
       if (settled) {
@@ -299,18 +325,37 @@ export async function reconcileSessionTranscriptIndexes(
       }
       finish();
     };
+    const fail = async (error: unknown, terminate: boolean) => {
+      if (settled || settling) {
+        return;
+      }
+      settling = true;
+      let failure = toStringifiedError(error);
+      const claimed = active;
+      active = undefined;
+      if (claimed) {
+        try {
+          await abandonPreparedProjection(databaseOptions, claimed);
+        } catch (abandonError) {
+          failure = new Error(
+            `${failure.message}; transcript projection claim abandonment failed: ${toStringifiedError(abandonError).message}`,
+          );
+        }
+      }
+      settle(() => reject(failure), terminate);
+    };
     const handleMessage = async (message: SessionTranscriptReconcileWorkerMessage) => {
+      if (settled || settling) {
+        return;
+      }
       if (message.type === "failed") {
-        settle(() => reject(new Error(message.error)), false);
+        await fail(new Error(message.error), false);
         return;
       }
       if (message.type === "done") {
         doneReceived = true;
         if (active) {
-          settle(
-            () => reject(new Error("session transcript reconcile worker ended mid-plan")),
-            true,
-          );
+          await fail(new Error("session transcript reconcile worker ended mid-plan"), true);
           return;
         }
         try {
@@ -320,7 +365,7 @@ export async function reconcileSessionTranscriptIndexes(
             (database) => deleteOrphanedTranscriptIndexRowsInTransaction(database.db),
           );
         } catch (error) {
-          settle(() => reject(toStringifiedError(error)), true);
+          await fail(error, true);
           return;
         }
         await workerExit;
@@ -340,7 +385,11 @@ export async function reconcileSessionTranscriptIndexes(
           throw new Error("session transcript reconcile worker sent a chunk for no active plan");
         }
         if (message.type === "plan-finish") {
-          const finalized = await finalizePreparedProjection(databaseOptions, active);
+          const claimed = active;
+          const finalized = await finalizePreparedProjection(databaseOptions, claimed);
+          if (!finalized) {
+            await abandonPreparedProjection(databaseOptions, claimed);
+          }
           active = undefined;
           if (finalized) {
             reconciledSessions += 1;
@@ -358,27 +407,25 @@ export async function reconcileSessionTranscriptIndexes(
               : { ftsRows: decodeFtsChunk(message.chunk) },
         );
         if (!owned) {
+          await abandonPreparedProjection(databaseOptions, active);
           active = undefined;
         }
         continueProjectionWorker(worker, owned);
       } catch (error) {
-        settle(() => reject(toStringifiedError(error)), true);
+        await fail(error, true);
       }
     };
     worker.on("message", (message: SessionTranscriptReconcileWorkerMessage) => {
       void handleMessage(message);
     });
     worker.once("error", (error) => {
-      settle(() => reject(toStringifiedError(error)), true);
+      void fail(error, true);
     });
     worker.once("exit", (code) => {
       if (doneReceived && code === 0) {
         return;
       }
-      settle(
-        () => reject(new Error(`session transcript reconcile worker exited with code ${code}`)),
-        false,
-      );
+      void fail(new Error(`session transcript reconcile worker exited with code ${code}`), false);
     });
   });
 }

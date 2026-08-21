@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { assertSqliteSchemaContains } from "../infra/sqlite-schema-contract.js";
 import { runSqliteImmediateTransactionSync } from "../infra/sqlite-transaction.js";
 import { OPENCLAW_AGENT_SCHEMA_SQL } from "./openclaw-agent-schema.js";
+import { AGENT_SCHEMA_WITHOUT_TRANSCRIPT_PROJECTION_BINDINGS_SQL } from "./openclaw-agent-transcript-projection-binding-schema.js";
 
 export const SESSION_TRANSCRIPT_DISPLAY_STATE_TABLE = "session_transcript_display_state";
 export const SESSION_TRANSCRIPT_DISPLAY_ROWS_TABLE = "session_transcript_display_rows";
@@ -13,11 +14,16 @@ export const SESSION_TRANSCRIPT_DISPLAY_CARRY_TABLE = "session_transcript_displa
 const DISPLAY_ROW_SCHEMA_START = `CREATE TABLE IF NOT EXISTS ${SESSION_TRANSCRIPT_DISPLAY_STATE_TABLE} (`;
 const DISPLAY_SEMANTICS_SCHEMA_START = `CREATE TABLE IF NOT EXISTS ${SESSION_TRANSCRIPT_DISPLAY_ROW_SOURCES_TABLE} (`;
 const DISPLAY_ROW_SCHEMA_END =
+  "CREATE TABLE IF NOT EXISTS session_transcript_projection_bindings (";
+const TRANSCRIPT_FTS_SCHEMA_START =
   "CREATE VIRTUAL TABLE IF NOT EXISTS session_transcript_fts USING fts5(";
 const SQLITE_TABLE_EXISTS_SQL = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?";
 const ENSURED_DATABASES = new WeakSet<DatabaseSync>();
 
-function splitDisplayRowSchema(sql: string): {
+function splitDisplayRowSchema(
+  sql: string,
+  endMarker = DISPLAY_ROW_SCHEMA_END,
+): {
   displayFoundation: string;
   displayRows: string;
   displaySemantics: string;
@@ -25,7 +31,7 @@ function splitDisplayRowSchema(sql: string): {
 } {
   const start = sql.indexOf(DISPLAY_ROW_SCHEMA_START);
   const semanticsStart = sql.indexOf(DISPLAY_SEMANTICS_SCHEMA_START, start);
-  const end = sql.indexOf(DISPLAY_ROW_SCHEMA_END, start);
+  const end = sql.indexOf(endMarker, start);
   if (start === -1 || semanticsStart === -1 || end === -1) {
     throw new Error("OpenClaw agent display-row schema markers are missing.");
   }
@@ -42,7 +48,10 @@ const displayRowSchema = splitDisplayRowSchema(OPENCLAW_AGENT_SCHEMA_SQL);
 const AGENT_DISPLAY_ROW_SCHEMA_SQL = displayRowSchema.displayRows;
 const AGENT_DISPLAY_ROW_FOUNDATION_SCHEMA_SQL = displayRowSchema.displayFoundation;
 const AGENT_DISPLAY_ROW_SEMANTICS_SCHEMA_SQL = displayRowSchema.displaySemantics;
-export const AGENT_SCHEMA_WITHOUT_DISPLAY_ROWS_SQL = displayRowSchema.withoutDisplayRows;
+export const AGENT_SCHEMA_WITHOUT_DISPLAY_ROWS_AND_PROJECTION_BINDINGS_SQL = splitDisplayRowSchema(
+  AGENT_SCHEMA_WITHOUT_TRANSCRIPT_PROJECTION_BINDINGS_SQL,
+  TRANSCRIPT_FTS_SCHEMA_START,
+).withoutDisplayRows;
 
 function hasDisplayRowTable(db: DatabaseSync, tableName: string): boolean {
   return Boolean(
@@ -51,10 +60,18 @@ function hasDisplayRowTable(db: DatabaseSync, tableName: string): boolean {
   );
 }
 
-function validateExistingDisplayRowSchema(db: DatabaseSync): boolean {
+export function validateOpenClawAgentDisplayRowSchema(db: DatabaseSync): boolean {
   const statePresent = hasDisplayRowTable(db, SESSION_TRANSCRIPT_DISPLAY_STATE_TABLE);
   const rowsPresent = hasDisplayRowTable(db, SESSION_TRANSCRIPT_DISPLAY_ROWS_TABLE);
-  if (!statePresent && !rowsPresent) {
+  const semanticTables = [
+    SESSION_TRANSCRIPT_DISPLAY_ROW_SOURCES_TABLE,
+    SESSION_TRANSCRIPT_DISPLAY_CANVAS_TABLE,
+    SESSION_TRANSCRIPT_DISPLAY_CARRY_TABLE,
+  ];
+  const presentSemanticTables = semanticTables.filter((tableName) =>
+    hasDisplayRowTable(db, tableName),
+  );
+  if (!statePresent && !rowsPresent && presentSemanticTables.length === 0) {
     return false;
   }
   if (!statePresent || !rowsPresent) {
@@ -64,14 +81,6 @@ function validateExistingDisplayRowSchema(db: DatabaseSync): boolean {
     db,
     "OpenClaw agent display-row foundation schema",
     AGENT_DISPLAY_ROW_FOUNDATION_SCHEMA_SQL,
-  );
-  const semanticTables = [
-    SESSION_TRANSCRIPT_DISPLAY_ROW_SOURCES_TABLE,
-    SESSION_TRANSCRIPT_DISPLAY_CANVAS_TABLE,
-    SESSION_TRANSCRIPT_DISPLAY_CARRY_TABLE,
-  ];
-  const presentSemanticTables = semanticTables.filter((tableName) =>
-    hasDisplayRowTable(db, tableName),
   );
   if (presentSemanticTables.length === 0) {
     return false;
@@ -89,7 +98,7 @@ function cacheDisplayRowSchemaAfterTransaction(db: DatabaseSync): void {
       return;
     }
     try {
-      if (validateExistingDisplayRowSchema(db)) {
+      if (validateOpenClawAgentDisplayRowSchema(db)) {
         ENSURED_DATABASES.add(db);
       }
     } catch {
@@ -106,7 +115,7 @@ export function ensureOpenClawAgentDisplayRowSchema(db: DatabaseSync): void {
   const ensure = () => {
     const statePresent = hasDisplayRowTable(db, SESSION_TRANSCRIPT_DISPLAY_STATE_TABLE);
     const rowsPresent = hasDisplayRowTable(db, SESSION_TRANSCRIPT_DISPLAY_ROWS_TABLE);
-    const complete = validateExistingDisplayRowSchema(db);
+    const complete = validateOpenClawAgentDisplayRowSchema(db);
     if (!statePresent && !rowsPresent) {
       db.exec(AGENT_DISPLAY_ROW_SCHEMA_SQL); // sqlite-allow-raw -- Canonical additive DDL only.
     } else if (!complete) {

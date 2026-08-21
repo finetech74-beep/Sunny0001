@@ -30,6 +30,13 @@ import {
   parseDisplayRowKind,
   reduceSessionTranscriptDisplaySource,
 } from "./session-transcript-display-semantics.js";
+import {
+  EMPTY_SESSION_TRANSCRIPT_SOURCE_INDEXED_SEQ,
+  deleteSessionTranscriptProjectionBindingsInTransaction,
+  readSessionTranscriptProjectionBindingInTransaction,
+  sessionTranscriptProjectionBindingMatches,
+  writeSessionTranscriptProjectionBindingInTransaction,
+} from "./session-transcript-source-generation.js";
 
 type SessionTranscriptDisplayState = {
   generation: string;
@@ -120,11 +127,12 @@ export function invalidateSessionTranscriptDisplayInTransaction(
   sessionId: string,
 ): string {
   ensureOpenClawAgentDisplayRowSchema(db);
+  deleteSessionTranscriptProjectionBindingsInTransaction(db, sessionId, "display");
   const state = readSessionTranscriptDisplayState(db, sessionId);
   const generation = createDisplayGeneration();
   writeDisplayState(db, sessionId, {
     generation,
-    indexedSeq: state?.indexedSeq ?? -1,
+    indexedSeq: state?.indexedSeq ?? EMPTY_SESSION_TRANSCRIPT_SOURCE_INDEXED_SEQ,
     needsRebuild: true,
     rowCount: state?.rowCount ?? 0,
     updatedAt: Date.now(),
@@ -523,11 +531,22 @@ function createDatabaseDisplayEffects(
 /** Extends one ready display generation after active-path eligibility is already proven. */
 export function appendEligibleSessionTranscriptDisplayRowInTransaction(
   db: DatabaseSync,
-  params: { event: unknown; seq: number; sessionId: string },
+  params: { event: unknown; seq: number; sessionId: string; sourceGeneration: string },
 ): boolean {
   ensureOpenClawAgentDisplayRowSchema(db);
   const state = readSessionTranscriptDisplayState(db, params.sessionId);
   if (state?.needsRebuild) {
+    return true;
+  }
+  if (
+    state &&
+    !sessionTranscriptProjectionBindingMatches(
+      readSessionTranscriptProjectionBindingInTransaction(db, params.sessionId, "display"),
+      params.sourceGeneration,
+      state.generation,
+    )
+  ) {
+    invalidateSessionTranscriptDisplayInTransaction(db, params.sessionId);
     return true;
   }
   if (state && params.seq !== state.indexedSeq + 1) {
@@ -584,6 +603,11 @@ export function appendEligibleSessionTranscriptDisplayRowInTransaction(
     needsRebuild: false,
     rowCount: effects.rowCount(),
     updatedAt: Date.now(),
+  });
+  writeSessionTranscriptProjectionBindingInTransaction(db, params.sessionId, {
+    projection: "display",
+    projectionGeneration: generation,
+    sourceGeneration: params.sourceGeneration,
   });
   return false;
 }
