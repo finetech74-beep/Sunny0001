@@ -47,6 +47,7 @@ export const GatewayRemoteConfigSchema = z.strictObject(GatewayRemoteSchemaShape
 
 export const SecuritySchema = z
   .strictObject({
+    allowAmbientProviderKeys: z.boolean().optional(),
     audit: z
       .strictObject({
         suppressions: z
