@@ -222,6 +222,7 @@
           "type": "string"
         },
         "model": {
+          "description": "Child model override. For native sub-agents, append @<auth-profile> to pin a compatible configured profile; missing or provider-incompatible profiles reject the spawn before child state is created.",
           "type": "string"
         },
         "runtime": {

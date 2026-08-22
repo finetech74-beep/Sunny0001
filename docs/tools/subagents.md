@@ -223,7 +223,11 @@ In `prefer` mode, hidden sub-agents are for internal legwork that the user does 
   ACP-only. Streams ACP run output to the parent session when `runtime: "acp"`; omit for native sub-agent spawns.
 </ParamField>
 <ParamField path="model" type="string">
-  Override the sub-agent model. Invalid values are skipped and the sub-agent runs on the default model with a warning in the tool result.
+  Override the sub-agent model. For native sub-agents, append an auth profile as
+  `provider/model@profile-id` to pin that configured profile for the child session.
+  The profile must exist and be compatible with the resolved provider. A missing
+  or incompatible profile rejects the spawn before OpenClaw creates child-session
+  state or starts the Gateway run. ACP runtime spawns do not use the profile suffix.
 </ParamField>
 <ParamField path="runTimeoutSeconds" type="integer">
   Override the configured run timeout for this child. Must be a non-negative integer; `0` disables the timeout. Applies to native, ACP, and visible sessions.

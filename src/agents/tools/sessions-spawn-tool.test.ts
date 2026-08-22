@@ -1783,6 +1783,44 @@ describe("sessions_spawn tool", () => {
     expect(hoisted.spawnAcpDirectMock).not.toHaveBeenCalled();
   });
 
+  it("rejects native auth-profile suffixes before ACP dispatch", async () => {
+    registerAcpBackendForTest();
+    const tool = createSessionsSpawnTool({
+      agentSessionKey: "agent:main:main",
+      requesterAgentIdOverride: "main",
+    });
+
+    await expect(
+      tool.execute("call-acp-profile", {
+        runtime: "acp",
+        task: "investigate",
+        model: "openai/gpt-5@openai:work",
+      }),
+    ).rejects.toThrow('Model auth profiles are only supported for runtime="subagent".');
+
+    expect(hoisted.spawnAcpDirectMock).not.toHaveBeenCalled();
+    expect(hoisted.spawnSubagentDirectMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["custom/vertex-ai_claude-haiku-4-5@20251001", "lmstudio/gemma-4-31b-it@q8_0"])(
+    "preserves ACP model suffix %s",
+    async (model) => {
+      registerAcpBackendForTest();
+      const tool = createSessionsSpawnTool({
+        agentSessionKey: "agent:main:main",
+        requesterAgentIdOverride: "main",
+      });
+
+      await tool.execute("call-acp-model-suffix", {
+        runtime: "acp",
+        task: "investigate",
+        model,
+      });
+
+      expect(mockCallArg(hoisted.spawnAcpDirectMock, 0, 0, "spawnAcpDirect").model).toBe(model);
+    },
+  );
+
   it("routes to ACP runtime when runtime=acp", async () => {
     registerAcpBackendForTest();
     const tool = createSessionsSpawnTool({

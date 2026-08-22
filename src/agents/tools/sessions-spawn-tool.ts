@@ -20,6 +20,7 @@ import {
   formatAcpInheritedToolAllowError,
   formatAcpInheritedToolDenyError,
 } from "../inherited-tool-deny.js";
+import { splitTrailingAuthProfile } from "../model-ref-profile.js";
 import { optionalStringEnum } from "../schema/typebox.js";
 import type { SpawnedToolContext } from "../spawned-context.js";
 import { getSubagentDeliveryBacklogPressure } from "../subagents/registry/subagent-registry.js";
@@ -153,7 +154,12 @@ function createSessionsSpawnToolSchema(params: {
       { description: 'Runtime; visible=true requires "subagent".' },
     ),
     agentId: Type.Optional(Type.String()),
-    model: Type.Optional(Type.String()),
+    model: Type.Optional(
+      Type.String({
+        description:
+          "Child model override. For native sub-agents, append @<auth-profile> to pin a compatible configured profile; missing or provider-incompatible profiles reject the spawn before child state is created.",
+      }),
+    ),
     runTimeoutSeconds: Type.Optional(
       Type.Integer({
         minimum: 0,
@@ -397,6 +403,11 @@ export function createSessionsSpawnTool(
       const requestedAgentId = readToolStringParam(params, "agentId");
       const resumeSessionId = readToolStringParam(params, "resumeSessionId");
       const modelOverride = normalizeToolModelOverride(readToolStringParam(params, "model"));
+      if (runtime === "acp" && modelOverride && splitTrailingAuthProfile(modelOverride).profile) {
+        throw new ToolInputError(
+          'Model auth profiles are only supported for runtime="subagent". Remove the @profile suffix or use runtime="subagent".',
+        );
+      }
       const thinkingOverrideRaw = readToolStringParam(params, "thinking");
       const cwd = readToolStringParam(params, "cwd");
       const mode = params.mode === "run" || params.mode === "session" ? params.mode : undefined;
