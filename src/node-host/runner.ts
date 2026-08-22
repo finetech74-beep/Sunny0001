@@ -541,7 +541,7 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
       clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
       clientDisplayName: displayName,
       clientVersion: VERSION,
-      platform: gatewayDeviceFamily ? resolveGatewayClientPlatform(process.platform) : "unknown",
+      platform: resolveGatewayClientPlatform(process.platform),
       deviceFamily: gatewayDeviceFamily,
       mode: GATEWAY_CLIENT_MODES.NODE,
       role: "node",
