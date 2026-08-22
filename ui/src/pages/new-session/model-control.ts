@@ -5,7 +5,7 @@ import type {
 import type { GatewayAgentRow, ModelCatalogEntry } from "../../api/types.ts";
 import type { ApplicationContext } from "../../app/context.ts";
 import { t } from "../../i18n/index.ts";
-import { peekChatMetadata, revalidateChatMetadata } from "../../lib/chat/chat-metadata-store.ts";
+import { peekModels, revalidateModels } from "../../lib/chat/model-catalog-store.ts";
 import {
   buildQualifiedChatModelValue,
   normalizeChatModelProviderId,
@@ -243,9 +243,9 @@ export class NewSessionModelControl {
       client,
       id: requestId,
     };
-    const cached = peekChatMetadata(client, agentId);
-    if (Array.isArray(cached?.models)) {
-      this.publishMetadataCatalog(cached.models, "refreshing");
+    const cached = peekModels(client, { agentId, preparedOnly: true });
+    if (cached) {
+      this.publishMetadataCatalog(cached, "refreshing");
     } else {
       this.updateMetadataState({
         ...this.metadataState,
@@ -253,17 +253,20 @@ export class NewSessionModelControl {
       });
     }
 
-    void revalidateChatMetadata(client, agentId, {
+    void revalidateModels(client, {
+      agentId,
+      preparedOnly: true,
+      waitForRuntimeDiscovery: true,
       startupRetryWindowMs: 60_000,
     }).then(
-      (result) => {
+      (catalog) => {
         // Only the request that still owns the control may publish catalog data
         // or restore preferences.
         if (this.activeMetadataRequest?.id !== requestId) {
           return;
         }
         this.activeMetadataRequest = undefined;
-        this.publishMetadataCatalog(Array.isArray(result.models) ? result.models : [], "ready");
+        this.publishMetadataCatalog(catalog, "ready");
       },
       () => {
         if (this.activeMetadataRequest?.id !== requestId) {
@@ -406,6 +409,8 @@ export class NewSessionModelControl {
       this.notify();
       return;
     }
+    // New Session is an automatic hot path. It may reproject the published
+    // generation, but provider discovery belongs to explicit/background owners.
     this.startMetadataRequest(client, normalizedAgentId);
   }
 
@@ -470,8 +475,10 @@ export class NewSessionModelControl {
         );
     const targetEntry = selectedTarget?.entry ?? defaultTarget?.entry;
     const authoritativeLevels = selected
-      ? targetEntry?.thinkingLevels
-      : (options.agent?.thinkingLevels ?? defaults?.thinkingLevels ?? targetEntry?.thinkingLevels);
+      ? selectedTarget?.entry?.thinkingLevels
+      : (defaultTarget?.entry?.thinkingLevels ??
+        options.agent?.thinkingLevels ??
+        defaults?.thinkingLevels);
     const normalizedThinking = normalizeThinkingOptionValue(thinkingLevel);
     const supported = authoritativeLevels?.some(
       (level) => normalizeThinkingOptionValue(level.id) === normalizedThinking,
@@ -566,10 +573,16 @@ export class NewSessionModelControl {
       model: defaultTarget?.model ?? sourceResult?.defaults.model ?? null,
       contextTokens: sourceResult?.defaults.contextTokens ?? null,
       agentRuntime: options.agent?.agentRuntime ?? sourceResult?.defaults.agentRuntime,
-      thinkingLevels: options.agent?.thinkingLevels ?? sourceResult?.defaults.thinkingLevels,
+      thinkingLevels:
+        defaultTarget?.entry?.thinkingLevels ??
+        options.agent?.thinkingLevels ??
+        sourceResult?.defaults.thinkingLevels,
       thinkingOptions: options.agent?.thinkingOptions ?? sourceResult?.defaults.thinkingOptions,
       thinkingDefault:
-        options.agent?.thinkingDefault ?? sourceResult?.defaults.thinkingDefault ?? "medium",
+        defaultTarget?.entry?.thinkingDefault ??
+        options.agent?.thinkingDefault ??
+        sourceResult?.defaults.thinkingDefault ??
+        "medium",
     };
     return renderChatModelControls({
       activeRunId: null,

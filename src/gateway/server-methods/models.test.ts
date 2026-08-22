@@ -11,6 +11,7 @@ import {
   loadAuthProfileStoreWithoutExternalProfiles,
   replaceRuntimeAuthProfileStoreSnapshots,
 } from "../../agents/auth-profiles.js";
+import * as preparedModelCatalog from "../../agents/prepared-model-catalog.js";
 import type { PreparedModelRuntimeAuth } from "../../agents/prepared-model-runtime-auth.js";
 import { materializeRuntimeCapabilities } from "../../agents/prepared-model-runtime.configured-catalog.js";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/config.js";
@@ -269,6 +270,9 @@ function requestModelsList(params: {
   }) => Promise<Array<Record<string, unknown>>>;
   reqId?: string;
   includeProviderCapabilities?: boolean;
+  preparedOnly?: boolean;
+  preparedCatalog?: Array<Record<string, unknown>>;
+  waitForRuntimeDiscovery?: boolean;
   deferredAuth?: Promise<PreparedModelRuntimeAuth>;
   preparedAuthModes?: PreparedModelRuntimeAuth["authModes"];
 }) {
@@ -322,8 +326,8 @@ function requestModelsList(params: {
       ({
         ...resolveOwnerFacts(),
         catalogComplete: false,
-        entries: [],
-        routeVariants: [],
+        entries: params.preparedCatalog ?? [],
+        routeVariants: params.preparedCatalog ?? [],
         authMaterializations: [],
       }) as PreparedGatewayModelCatalogSnapshot,
   });
@@ -338,12 +342,16 @@ function requestModelsList(params: {
       params: {
         view: params.view,
         ...(params.agentId ? { agentId: params.agentId } : {}),
+        ...(params.preparedOnly ? { preparedOnly: true } : {}),
+        ...(params.waitForRuntimeDiscovery ? { waitForRuntimeDiscovery: true } : {}),
         ...(params.includeProviderCapabilities ? { includeProviderCapabilities: true } : {}),
       },
     },
     params: {
       view: params.view,
       ...(params.agentId ? { agentId: params.agentId } : {}),
+      ...(params.preparedOnly ? { preparedOnly: true } : {}),
+      ...(params.waitForRuntimeDiscovery ? { waitForRuntimeDiscovery: true } : {}),
       ...(params.includeProviderCapabilities ? { includeProviderCapabilities: true } : {}),
     },
     respond: respond as RespondFn,
@@ -362,6 +370,71 @@ function requestModelsList(params: {
 }
 
 describe("models.list", () => {
+  it.each(["Config", "cron suggestions", "diagnostics", "Model Providers"])(
+    "returns the static prepared catalog to %s while runtime discovery is pending",
+    async () => {
+      const pending = vi
+        .spyOn(preparedModelCatalog, "isPreparedModelRuntimeDiscoveryPending")
+        .mockReturnValue(true);
+      try {
+        const { request, respond } = requestModelsList({
+          view: "configured",
+          preparedOnly: true,
+          preparedCatalog: [{ id: "static-model", name: "Static Model", provider: "test" }],
+          runtimeConfig: {
+            agents: { defaults: { models: { "test/static-model": {} } } },
+          } as OpenClawConfig,
+          loadGatewayModelCatalog: vi.fn(async () => [
+            { id: "static-model", name: "Static Model", provider: "test" },
+          ]),
+        });
+
+        await request;
+
+        expect(respond).toHaveBeenCalledWith(
+          true,
+          expect.objectContaining({
+            models: [expect.objectContaining({ id: "static-model", provider: "test" })],
+          }),
+          undefined,
+        );
+      } finally {
+        pending.mockRestore();
+      }
+    },
+  );
+
+  it("keeps New Session retryable while runtime discovery is pending", async () => {
+    const pending = vi
+      .spyOn(preparedModelCatalog, "isPreparedModelRuntimeDiscoveryPending")
+      .mockReturnValue(true);
+    try {
+      const { request, respond } = requestModelsList({
+        view: "configured",
+        preparedOnly: true,
+        waitForRuntimeDiscovery: true,
+        loadGatewayModelCatalog: vi.fn(async () => [
+          { id: "static-model", name: "Static Model", provider: "test" },
+        ]),
+      });
+
+      await request;
+
+      expect(respond).toHaveBeenCalledWith(
+        false,
+        undefined,
+        expect.objectContaining({
+          code: "UNAVAILABLE",
+          details: { reason: "startup-sidecars" },
+          retryAfterMs: 100,
+          retryable: true,
+        }),
+      );
+    } finally {
+      pending.mockRestore();
+    }
+  });
+
   it("loads the requested agent catalog", async () => {
     const loadGatewayModelCatalog = vi.fn(async () => [
       { id: "writer-model", name: "Writer Model", provider: "test" },

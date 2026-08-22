@@ -135,6 +135,34 @@ describe("groupPluginDiscoveryProvidersByOrder", () => {
 });
 
 describe("runProviderCatalog", () => {
+  it.each([
+    {
+      name: "successful legacy hook",
+      result: { provider: makeModelProviderConfig() },
+      status: "ready" as const,
+    },
+    { name: "empty legacy hook", result: null, status: "unavailable" as const },
+  ])("reports a fallback outcome for a $name", async ({ result, status }) => {
+    const outcomes: Array<{ provider: string; status: string }> = [];
+    const provider: ProviderPlugin = {
+      id: "legacy",
+      label: "Legacy",
+      auth: [],
+      catalog: { run: async () => result },
+    };
+
+    await runProviderCatalog({
+      provider,
+      config: {},
+      env: {},
+      resolveProviderApiKey: () => ({ apiKey: undefined }),
+      resolveProviderAuth: () => ({ apiKey: undefined, mode: "none", source: "none" }),
+      reportCatalogOutcome: (outcome) => outcomes.push(outcome),
+    });
+
+    expect(outcomes).toEqual([{ provider: "legacy", status }]);
+  });
+
   it("carries explicit provider-owned catalog outcomes across an async hook", async () => {
     const outcomes: Array<{
       provider: string;

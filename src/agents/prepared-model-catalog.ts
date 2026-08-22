@@ -26,6 +26,7 @@ import {
   acquireReadOnlyPreparedModelRuntime,
   activateStandalonePreparedModelRuntime,
   getPreparedModelRuntimeSnapshot,
+  isPreparedRuntimeDiscoveryPending,
   prepareModelRuntimeSnapshot,
   PreparedModelRuntimeOwnerNotPublishedError,
   preparedModelRuntimeConfigsMatch,
@@ -74,7 +75,7 @@ async function materializeRequestedModelCatalog(
   }
   const modelCatalog =
     readOnly === true
-      ? snapshot.readFullModelCatalog?.()
+      ? (snapshot.readFullModelCatalog?.() ?? snapshot.readRuntimeDiscovery?.()?.catalog)
       : await snapshot.loadFullModelCatalog({ refresh: refreshFullCatalog === true });
   if (!modelCatalog) {
     return snapshot;
@@ -203,6 +204,17 @@ export function getPublishedPreparedModelCatalogOwnerSnapshot(
   return getPreparedModelRuntimeSnapshot(activationFull);
 }
 
+/** Reports whether prepared-only reads must wait for post-ready runtime discovery. */
+export function isPreparedModelRuntimeDiscoveryPending(params: {
+  agentId: string;
+  config: OpenClawConfig;
+}): boolean {
+  const owner = getPublishedPreparedModelCatalogOwnerSnapshot(params);
+  return owner
+    ? owner.readFullModelCatalog?.() === undefined && isPreparedRuntimeDiscoveryPending(owner)
+    : false;
+}
+
 /** Returns the configured catalog for the current generation without starting discovery. */
 export function getPreparedModelCatalogSnapshot(
   params: LoadPreparedModelCatalogParams = {},
@@ -215,7 +227,11 @@ export function getAvailablePreparedModelCatalogSnapshot(
   params: LoadPreparedModelCatalogParams = {},
 ): ModelCatalogSnapshot | undefined {
   const owner = getPreparedModelCatalogOwnerSnapshot(params);
-  return owner?.readFullModelCatalog?.() ?? owner?.modelCatalog;
+  return (
+    owner?.readFullModelCatalog?.() ??
+    owner?.readRuntimeDiscovery?.()?.catalog ??
+    owner?.modelCatalog
+  );
 }
 
 async function resolvePreparedModelCatalogOwnerSnapshotWithPolicy(

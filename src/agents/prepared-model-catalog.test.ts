@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   loadSnapshot: vi.fn(),
   prepareSnapshot: vi.fn(),
   prepareScopedCatalog: vi.fn(),
+  runtimeDiscoveryPending: vi.fn(),
   fullCatalogAuth: undefined as
     | undefined
     | { authStore: { version: number; profiles: object }; authModes: object },
@@ -47,6 +48,8 @@ vi.mock("./prepared-model-runtime.js", () => {
     }),
     getPreparedModelRuntimeSnapshot: (...args: unknown[]) => mocks.getSnapshot(...args),
     loadPreparedModelRuntimeSnapshot: (...args: unknown[]) => mocks.loadSnapshot(...args),
+    isPreparedRuntimeDiscoveryPending: (...args: unknown[]) =>
+      mocks.runtimeDiscoveryPending(...args),
     preparedModelRuntimeConfigsMatch: (left: object, right: object) =>
       JSON.stringify(left) === JSON.stringify(right),
     prepareModelRuntimeSnapshot: (...args: unknown[]) => mocks.prepareSnapshot(...args),
@@ -67,8 +70,10 @@ vi.mock("./prepared-model-runtime.scoped-catalog.js", () => ({
 
 import { PreparedModelCatalogConfigReplacedError } from "./prepared-model-catalog.errors.js";
 import {
+  getAvailablePreparedModelCatalogSnapshot,
   getPublishedPreparedModelCatalogOwnerSnapshot,
   getPreparedModelCatalogSnapshot,
+  isPreparedModelRuntimeDiscoveryPending,
   loadPreparedModelCatalogOwnerSnapshot,
   loadPreparedModelCatalogSnapshot,
   loadResolvedPublishedModelCatalogOwner,
@@ -106,6 +111,7 @@ describe("prepared model catalog access", () => {
     mocks.loadSnapshot.mockReset();
     mocks.prepareSnapshot.mockReset();
     mocks.prepareScopedCatalog.mockReset();
+    mocks.runtimeDiscoveryPending.mockReset();
     mocks.fullCatalogAuth = undefined;
     mocks.isFullCatalog.mockReset();
     mocks.releaseSnapshot.mockReset();
@@ -144,6 +150,31 @@ describe("prepared model catalog access", () => {
     expect(mocks.prepareSnapshot).not.toHaveBeenCalled();
   });
 
+  it("stops waiting when the published owner caches a full catalog", () => {
+    const fullCatalog = {
+      entries: [{ provider: "omniroute", id: "deepseek", name: "DeepSeek" }],
+      routeVariants: [],
+    };
+    const readFullModelCatalog = vi
+      .fn()
+      .mockReturnValueOnce(undefined)
+      .mockReturnValue(fullCatalog);
+    const owner = {
+      ...fullSnapshot,
+      readFullModelCatalog,
+    };
+    mocks.getSnapshot.mockReturnValue(owner);
+    mocks.runtimeDiscoveryPending.mockReturnValue(true);
+
+    expect(isPreparedModelRuntimeDiscoveryPending({ agentId: "main", config: mocks.config })).toBe(
+      true,
+    );
+    expect(isPreparedModelRuntimeDiscoveryPending({ agentId: "main", config: mocks.config })).toBe(
+      false,
+    );
+    expect(getAvailablePreparedModelCatalogSnapshot()).toBe(fullCatalog);
+  });
+
   it("prefers the full lifecycle generation for read-only catalog loads", async () => {
     mocks.prepareSnapshot.mockResolvedValue(fullSnapshot);
 
@@ -154,6 +185,35 @@ describe("prepared model catalog access", () => {
     expect(mocks.prepareSnapshot.mock.calls[0]?.[0]).not.toHaveProperty("readOnly");
     expect(mocks.loadSnapshot).not.toHaveBeenCalled();
     expect(mocks.releaseSnapshot).not.toHaveBeenCalled();
+  });
+
+  it("uses the published runtime-discovery catalog for prepared-only reads", async () => {
+    const configuredCatalog = {
+      entries: [{ provider: "omniroute", id: "static", name: "Static" }],
+      routeVariants: [],
+    };
+    const runtimeCatalog = {
+      entries: [{ provider: "omniroute", id: "deepseekv4flash", name: "DeepSeek V4 Flash" }],
+      routeVariants: [],
+    };
+    const authStore = { version: 1, profiles: {} };
+    const loadFullModelCatalog = vi.fn();
+    const snapshot = {
+      ...fullSnapshot,
+      modelCatalog: configuredCatalog,
+      loadFullModelCatalog,
+      readRuntimeDiscovery: () => ({ catalog: runtimeCatalog, pendingProviderIds: [] }),
+    };
+    mocks.fullCatalogAuth = { authStore, authModes: {} };
+    setPreparedModelRuntimeAuthStore(snapshot, authStore);
+    mocks.prepareSnapshot.mockResolvedValue(snapshot);
+    mocks.getSnapshot.mockReturnValue(snapshot);
+
+    await expect(loadPreparedModelCatalogSnapshot({ readOnly: true })).resolves.toBe(
+      runtimeCatalog,
+    );
+    expect(getAvailablePreparedModelCatalogSnapshot()).toBe(runtimeCatalog);
+    expect(loadFullModelCatalog).not.toHaveBeenCalled();
   });
 
   it("reuses a published full generation for a provider-scoped read-only load", async () => {

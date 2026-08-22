@@ -1008,6 +1008,7 @@ describe("validateModelsListParams", () => {
       { view: "configured" },
       { view: "all" },
       { view: "configured", preparedOnly: true },
+      { view: "configured", preparedOnly: true, waitForRuntimeDiscovery: true },
       { view: "all", refresh: true },
     ]);
   });
@@ -1016,6 +1017,7 @@ describe("validateModelsListParams", () => {
     expectRejected(validateModelsListParams, [
       { view: "available" },
       { view: "configured", provider: "minimax" },
+      { view: "configured", waitForRuntimeDiscovery: true },
     ]);
   });
 });

@@ -10,9 +10,19 @@ it("claims created placement while carrying work metadata through background rec
     resolveList = resolve;
   });
   const key = "agent:main:created-in-background";
-  const request = vi.fn(async (method: string) => {
+  const request = vi.fn(async (method: string, _params?: unknown) => {
     if (method === "sessions.create") {
-      return { key };
+      return {
+        key,
+        session: {
+          key,
+          kind: "direct",
+          model: "gpt-5.6-sol",
+          modelProvider: "openai",
+          thinkingLevel: "xhigh",
+          updatedAt: 1,
+        },
+      };
     }
     if (method === "sessions.list") {
       return await pendingList;
@@ -44,6 +54,12 @@ it("claims created placement while carrying work metadata through background rec
   expect(created).toHaveBeenCalledWith(key);
   expect(sessions.isPreparedWorkSession(key)).toBe(true);
   expect(sessions.state.modelOverrides[key]).toBe("openai/gpt-5.6-sol");
+  expect(sessions.state.agentId).toBeNull();
+  expect(sessions.state.result?.sessions).toContainEqual(
+    expect.objectContaining({ key, thinkingLevel: "xhigh" }),
+  );
+  const listRequest = request.mock.calls.find(([method]) => method === "sessions.list");
+  expect(listRequest?.[1]).not.toHaveProperty("agentId");
 
   resolveList({
     ts: 2,
@@ -62,6 +78,7 @@ it("claims created placement while carrying work metadata through background rec
   await waitForFast(() => expect(sessions.isPreparedWorkSession(key)).toBe(false));
   expect(created).toHaveBeenCalledOnce();
   expect(sessions.isPreparedWorkSession(key)).toBe(false);
+  expect(sessions.state.agentId).toBeNull();
   sessions.dispose();
 });
 

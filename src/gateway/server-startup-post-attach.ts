@@ -58,6 +58,8 @@ const ACP_BACKEND_READY_POLL_MS = 50;
 const PROVIDER_AUTH_PREWARM_START_DELAY_MS = 5_000;
 const PROVIDER_AUTH_REWARM_DELAY_MS = 1_000;
 const DEFERRED_SIDECAR_START_DELAY_MS = 100;
+const RUNTIME_DISCOVERY_RECOVERY_DELAY_MS = 5_000;
+const RUNTIME_DISCOVERY_RECOVERY_MAX_DELAY_MS = 60_000;
 const SKIP_STARTUP_MODEL_PREWARM_ENV = "OPENCLAW_SKIP_STARTUP_MODEL_PREWARM";
 type Awaitable<T> = T | Promise<T>;
 
@@ -305,29 +307,38 @@ function schedulePostReadySidecarTask(params: {
   };
 }
 
-function scheduleGatewayGenerationTimer(params: {
-  delayMs: number;
+type GatewayGenerationTimer = GatewayPostReadySidecarHandle & {
+  schedule: (delayMs: number) => void;
+};
+
+function createGatewayGenerationTimer(params: {
   run: (isStopped: () => boolean) => Awaitable<void>;
   onError: (err: unknown) => void;
-}): GatewayPostReadySidecarHandle {
+}): GatewayGenerationTimer {
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const isStopped = () => stopped;
-  timer = setTimeout(() => {
-    timer = undefined;
-    if (isStopped()) {
+  const schedule = (delayMs: number) => {
+    if (isStopped() || timer) {
       return;
     }
-    void runWithGatewayIndependentRootWorkAdmission(async () => {
-      await params.run(isStopped);
-    }).catch((err: unknown) => {
-      if (!isStopped()) {
-        params.onError(err);
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (isStopped()) {
+        return;
       }
-    });
-  }, params.delayMs);
-  timer.unref?.();
+      void runWithGatewayIndependentRootWorkAdmission(async () => {
+        await params.run(isStopped);
+      }).catch((err: unknown) => {
+        if (!isStopped()) {
+          params.onError(err);
+        }
+      });
+    }, delayMs);
+    timer.unref?.();
+  };
   return {
+    schedule,
     stop: () => {
       stopped = true;
       if (timer) {
@@ -336,6 +347,16 @@ function scheduleGatewayGenerationTimer(params: {
       }
     },
   };
+}
+
+function scheduleGatewayGenerationTimer(params: {
+  delayMs: number;
+  run: (isStopped: () => boolean) => Awaitable<void>;
+  onError: (err: unknown) => void;
+}): GatewayPostReadySidecarHandle {
+  const timer = createGatewayGenerationTimer(params);
+  timer.schedule(params.delayMs);
+  return timer;
 }
 
 function scheduleRestartSentinelWakeAfterReady(params: {
@@ -862,6 +883,17 @@ export async function startGatewaySidecars(params: {
   }
 
   let restartSentinelWake: GatewayPostReadySidecarHandle | undefined;
+  let enqueueRuntimeDiscovery: ((recover: boolean) => Promise<void>) | undefined;
+  let stopRuntimeDiscoveryPublicationListener = () => {};
+  const runtimeDiscoveryRecovery = createGatewayGenerationTimer({
+    run: async (isStopped) => {
+      if (!isStopped()) {
+        await enqueueRuntimeDiscovery?.(true);
+      }
+    },
+    onError: (err) => params.log.warn(`runtime model discovery recovery failed: ${String(err)}`),
+  });
+  postReadySidecars.push(runtimeDiscoveryRecovery);
   postReadySidecars.push(
     schedulePostReadySidecarTask({
       startupTrace: params.startupTrace,
@@ -968,6 +1000,63 @@ export async function startGatewaySidecars(params: {
       }),
     );
   }
+
+  postReadySidecars.push(
+    schedulePostReadySidecarTask({
+      startupTrace: params.startupTrace,
+      name: "sidecars.model-runtime-discovery",
+      log: params.log,
+      waitForPostReadyWork: params.waitForPostReadyWork,
+      run: async (isStopped) => {
+        const {
+          hasExhaustedPreparedRuntimeDiscoveryCatalogs,
+          publishPreparedRuntimeDiscoveryCatalogs,
+          registerPreparedModelRuntimePublicationListener,
+        } = await import("../agents/prepared-model-runtime.js");
+        if (isStopped()) {
+          return;
+        }
+        let recoveryDelayMs = RUNTIME_DISCOVERY_RECOVERY_DELAY_MS;
+        let discoveryTail: Promise<void> = Promise.resolve();
+        enqueueRuntimeDiscovery = (recover) => {
+          const discovery = discoveryTail.then(async () => {
+            if (isStopped()) {
+              return;
+            }
+            await publishPreparedRuntimeDiscoveryCatalogs(recover);
+            if (hasExhaustedPreparedRuntimeDiscoveryCatalogs()) {
+              runtimeDiscoveryRecovery.schedule(recoveryDelayMs);
+              recoveryDelayMs = Math.min(
+                recoveryDelayMs * 2,
+                RUNTIME_DISCOVERY_RECOVERY_MAX_DELAY_MS,
+              );
+            } else {
+              recoveryDelayMs = RUNTIME_DISCOVERY_RECOVERY_DELAY_MS;
+            }
+          });
+          discoveryTail = discovery.catch(() => undefined);
+          return discovery;
+        };
+        stopRuntimeDiscoveryPublicationListener = registerPreparedModelRuntimePublicationListener(
+          (event) => {
+            if (event.phase !== "published" || isStopped()) {
+              return;
+            }
+            void enqueueRuntimeDiscovery?.(false).catch((error: unknown) => {
+              if (!isStopped()) {
+                params.log.warn(`runtime model discovery publication failed: ${String(error)}`);
+              }
+            });
+          },
+        );
+        await enqueueRuntimeDiscovery(false);
+      },
+      stop: () => {
+        stopRuntimeDiscoveryPublicationListener();
+        enqueueRuntimeDiscovery = undefined;
+      },
+    }),
+  );
 
   // These handles schedule later tasks but do not yield after creation. Transfer
   // ownership in the same turn so close cannot seal between creation and publication.
