@@ -60,9 +60,11 @@ import { resolveCompactionInstructions } from "./compaction-instructions.js";
 import {
   appendSummarySection,
   auditSummaryQuality,
+  boundActiveAsk,
   buildCompactionStructureInstructions,
   buildStructuredFallbackSummary,
   extractOpaqueIdentifiers,
+  wrapActiveAskForInstruction,
   wrapUntrustedInstructionBlock,
 } from "./compaction-safeguard-quality.js";
 import {
@@ -75,8 +77,10 @@ const log = createSubsystemLogger("compaction-safeguard");
 // Track session managers that have already logged the missing-model warning to avoid log spam.
 const missedModelWarningSessions = new WeakSet<object>();
 const TURN_PREFIX_INSTRUCTIONS =
-  "This summary covers the prefix of a split turn. Focus on the original request," +
-  " early progress, and any details needed to understand the retained suffix.";
+  "This summary covers the prefix of a split turn. Focus on the latest non-superseded" +
+  " user request as the active work item, early progress, and any details needed to" +
+  " understand the retained suffix. Earlier completed or abandoned tasks are historical" +
+  " context only and must not replace the active request.";
 const MAX_TOOL_FAILURES = 8;
 const MAX_TOOL_FAILURE_CHARS = 240;
 const CONTEXT_TRUNCATED_MARKER = "\n\n[Earlier compaction context truncated to fit budget]\n\n";
@@ -1112,6 +1116,7 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
         details: { readFiles, modifiedFiles },
       },
     });
+    const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
     if (providerId) {
       const compactionProvider: CompactionProvider | undefined = getCompactionProvider(providerId);
       if (compactionProvider) {
@@ -1142,6 +1147,8 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
               },
               producerLosses,
             );
+            // Provider output keeps provider-owned validation; the built-in
+            // quality guard audits built-in LLM summaries only (#123668).
             return compactionResult(finalized.summary);
           }
           log.warn(
@@ -1205,7 +1212,6 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
         thinkingLevel,
         streamFn,
       };
-      const qualityGuardEnabled = runtime?.qualityGuardEnabled ?? false;
       const qualityGuardMaxRetries = resolveQualityGuardMaxRetries(runtime?.qualityGuardMaxRetries);
 
       const maxHistoryShare = runtime?.maxHistoryShare ?? 0.5;
@@ -1304,7 +1310,25 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
       // incorporates context from pruned messages instead of losing it entirely.
       const effectivePreviousSummary = droppedSummary ?? preparation.previousSummary;
 
-      let currentInstructions = structuredInstructions;
+      // When recent turns are preserved, the latest user ask is removed from
+      // messagesToSummarize and survives only in the preserved-turns suffix.
+      // The quality audit requires it in ## Pending user asks, but the LLM
+      // cannot produce it without seeing the ask. Wrap the active ask as
+      // bounded untrusted prompt data under a trusted instruction so the
+      // producer can satisfy the audit without granting the user-derived text
+      // instruction authority (#123668). The canonical untrusted-data wrapper
+      // sanitizes control characters, escapes tag delimiters, and caps length;
+      // the trusted outer instruction tells the model to use the data in the
+      // pending-asks section.
+      const activeAskBlock =
+        latestUserAsk && qualityGuardEnabled
+          ? wrapActiveAskForInstruction(boundActiveAsk(latestUserAsk))
+          : "";
+      const baseInstructions = activeAskBlock
+        ? `${structuredInstructions}\n\n${activeAskBlock}`
+        : structuredInstructions;
+
+      let currentInstructions = baseInstructions;
       const totalAttempts = qualityGuardEnabled ? qualityGuardMaxRetries + 1 : 1;
 
       for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
@@ -1321,7 +1345,10 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
                   customInstructions: currentInstructions,
                   previousSummary: effectivePreviousSummary,
                 })
-              : buildStructuredFallbackSummary(effectivePreviousSummary);
+              : buildStructuredFallbackSummary(
+                  effectivePreviousSummary,
+                  latestUserAsk ? boundActiveAsk(latestUserAsk) : undefined,
+                );
 
           if (preparation.isSplitTurn && turnPrefixMessages.length > 0) {
             const prefixSummary = await summarizeViaLLM({
@@ -1374,8 +1401,16 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
           summary: finalized.summary,
           structuralSummary: finalized.structuralSummary,
           identifiers,
-          latestAsk: latestUserAsk,
+          // The LLM only sees the bounded active-ask fact (wrapActiveAskForInstruction
+          // caps at MAX_ACTIVE_ASK_CHARS). Audit the same bounded representation so
+          // a long ask whose meaningful terms fall after the cap cannot cancel
+          // compaction that the summarizer could never satisfy (#123668).
+          latestAsk: latestUserAsk ? boundActiveAsk(latestUserAsk) : null,
           identifierPolicy,
+          // Pass the authoritative split-turn state from preparation rather than
+          // inferring it from summary text. A normal checkpoint whose content
+          // mentions the split-turn marker must not be misclassified (#123668).
+          isSplitTurn: preparation.isSplitTurn,
         });
         if (quality.ok) {
           return compactionResult(finalized.summary);
@@ -1405,8 +1440,8 @@ export default function compactionSafeguardExtension(api: ExtensionAPI): void {
           `Previous summary failed quality checks (${reasons}).`,
         );
         currentInstructions = qualityFeedbackReasons
-          ? `${structuredInstructions}\n\n${qualityFeedbackInstruction}\n${budgetInstruction}\n\n${qualityFeedbackReasons}`
-          : `${structuredInstructions}\n\n${qualityFeedbackInstruction}\n${budgetInstruction}`;
+          ? `${baseInstructions}\n\n${qualityFeedbackInstruction}\n${budgetInstruction}\n\n${qualityFeedbackReasons}`
+          : `${baseInstructions}\n\n${qualityFeedbackInstruction}\n${budgetInstruction}`;
       }
 
       throw new Error("Compaction safeguard exhausted summary attempts without a decision.");
