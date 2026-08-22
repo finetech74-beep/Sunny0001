@@ -609,3 +609,206 @@ describe("persistAllowAlways", () => {
     expect(list.reduce((count, p) => count + (p === "/tmp/x" ? 1 : 0), 0)).toBe(1);
   });
 });
+
+describe("evaluateFilePolicy — bare directory allow entries", () => {
+  it("denies a file inside a bare directory entry with an actionable glob hint", () => {
+    withConfig({
+      n1: { allowReadPaths: ["/Users/x/Desktop/"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/Users/x/Desktop/photo.png",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED", askable: false });
+    expect(r.ok ? "" : r.reason).toContain("/Users/x/Desktop/**");
+  });
+
+  it("allows a file inside a directory when the entry carries a /** glob", () => {
+    withConfig({
+      n1: { allowReadPaths: ["/Users/x/Desktop/**"] },
+    });
+    expectResultFields(
+      evaluateFilePolicy({
+        nodeId: "n1",
+        kind: "read",
+        path: "/Users/x/Desktop/photo.png",
+      }),
+      { ok: true, reason: "matched-allow" },
+    );
+  });
+
+  it("keeps exact-file grants working and adds no hint for a non-ancestor miss", () => {
+    withConfig({
+      n1: { allowReadPaths: ["/Users/x/Desktop/photo.png"] },
+    });
+    expectResultFields(
+      evaluateFilePolicy({
+        nodeId: "n1",
+        kind: "read",
+        path: "/Users/x/Desktop/photo.png",
+      }),
+      { ok: true },
+    );
+    const miss = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/Users/x/Desktop/other.png",
+    });
+    expectResultFields(miss, { ok: false, code: "POLICY_DENIED" });
+    expect(miss.ok ? "" : miss.reason).not.toContain("/**");
+  });
+
+  it("still matches the literal directory itself for dir_list", () => {
+    withConfig({
+      n1: { allowReadPaths: ["/Users/x/Desktop"] },
+    });
+    expectResultFields(
+      evaluateFilePolicy({
+        nodeId: "n1",
+        kind: "read",
+        path: "/Users/x/Desktop",
+      }),
+      { ok: true, reason: "matched-allow" },
+    );
+  });
+
+  it("applies the hint for write allows too", () => {
+    withConfig({
+      n1: { allowWritePaths: ["/Users/x/Downloads/"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "write",
+      path: "/Users/x/Downloads/app.zip",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED" });
+    expect(r.ok ? "" : r.reason).toContain("/Users/x/Downloads/**");
+  });
+
+  it("keeps denyPaths hard-deny and traversal rejection unchanged", () => {
+    withConfig({
+      n1: {
+        allowReadPaths: ["/Users/x/Desktop/**"],
+        denyPaths: ["**/.ssh/**"],
+      },
+    });
+    const denied = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/Users/x/.ssh/keys",
+    });
+    expectResultFields(denied, { ok: false, code: "POLICY_DENIED", askable: false });
+    const traversal = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/Users/x/Desktop/../secret",
+    });
+    expectResultFields(traversal, { ok: false, code: "POLICY_DENIED" });
+  });
+
+  it("keeps on-miss askable and surfaces the hint", () => {
+    withConfig({
+      n1: { ask: "on-miss", allowReadPaths: ["/Users/x/Desktop/"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/Users/x/Desktop/photo.png",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED", askable: true });
+    expect(r.ok ? "" : r.reason).toContain("/Users/x/Desktop/**");
+  });
+
+  it("emits no warning for exact-file allow or deny rules (no false positive)", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // Exact-file allow rule: works as intended, must not be told to widen.
+    withConfig({
+      n1: { allowReadPaths: ["/etc/hosts"] },
+    });
+    expectResultFields(evaluateFilePolicy({ nodeId: "n1", kind: "read", path: "/etc/hosts" }), {
+      ok: true,
+      reason: "matched-allow",
+    });
+    // Exact-file deny rule: also bare-literal, must not warn either.
+    withConfig({
+      n1: { allowReadPaths: ["/**"], denyPaths: ["/etc/hosts"] },
+    });
+    expectResultFields(evaluateFilePolicy({ nodeId: "n1", kind: "read", path: "/etc/hosts" }), {
+      ok: false,
+      code: "POLICY_DENIED",
+      askable: false,
+    });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("hints on a bare-dir ancestor miss without emitting a console warning", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    withConfig({
+      n1: { allowReadPaths: ["/opt/warn-test/Desktop/"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/opt/warn-test/Desktop/a.png",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED" });
+    expect(r.ok ? "" : r.reason).toContain("/opt/warn-test/Desktop/**");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("does not misclassify a brace-only allow entry as a bare literal", () => {
+    // Regression: minimatch's default hasMagic() returns false for brace-only
+    // patterns such as `/vault/{alpha,beta}` unless magicalBraces is enabled.
+    // A hint here would suggest `/vault/{alpha,beta}/**`, which brace-expands
+    // to `/vault/alpha/**` + `/vault/beta/**` — broader than the operator
+    // intended. The entry must be recognized as glob magic and skipped.
+    withConfig({
+      n1: { allowReadPaths: ["/vault/{alpha,beta}"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/vault/{alpha,beta}/foo",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED" });
+    expect(r.ok ? "" : r.reason).not.toContain("/vault/{alpha,beta}/**");
+  });
+
+  it("does not broaden an exact-file grant on a child-shaped request", () => {
+    // Regression (ClawSweeper P2 on PR #125103): a literal allow entry such
+    // as `/etc/hosts` is an exact-file grant, but a child-shaped request like
+    // `/etc/hosts/child` passes the string-prefix ancestor check. Without a
+    // directory fact (trailing slash), the policy cannot distinguish a bare
+    // directory from an exact file, so it must NOT recommend `/**` — that
+    // would prompt the operator to broaden a narrow single-file grant. Only
+    // an informational note is emitted; no `/**` suggestion appears.
+    withConfig({
+      n1: { allowReadPaths: ["/etc/hosts"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/etc/hosts/child",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED" });
+    expect(r.ok ? "" : r.reason).not.toContain("/etc/hosts/**");
+    expect(r.ok ? "" : r.reason).toContain("/etc/hosts");
+  });
+
+  it("still gives the recursive-glob hint when the entry is marked as a directory", () => {
+    // Positive control for the directory-fact gate above: the same bare
+    // literal with a trailing slash is an explicit directory marker, so the
+    // actionable `/**` recommendation is safe to emit.
+    withConfig({
+      n1: { allowReadPaths: ["/etc/hosts/"] },
+    });
+    const r = evaluateFilePolicy({
+      nodeId: "n1",
+      kind: "read",
+      path: "/etc/hosts/child",
+    });
+    expectResultFields(r, { ok: false, code: "POLICY_DENIED" });
+    expect(r.ok ? "" : r.reason).toContain("/etc/hosts/**");
+  });
+});
