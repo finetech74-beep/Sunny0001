@@ -340,4 +340,26 @@ describe("resolveNonInteractiveApiKey", () => {
     expect(runtime.error).not.toHaveBeenCalled();
     expect(runtime.exit).not.toHaveBeenCalled();
   });
+
+  it("emits the options JSON object when a required key is missing with --json", async () => {
+    const runtime = { ...createRuntime(), log: vi.fn() };
+    resolveEnvApiKey.mockReturnValue(null);
+
+    const result = await resolveNonInteractiveApiKey({
+      provider: "zai",
+      cfg: {},
+      flagName: "--zai-api-key",
+      envVar: "ZAI_API_KEY",
+      runtime: runtime as never,
+      json: true,
+    });
+
+    expect(result).toBeNull();
+    expect(runtime.exit).toHaveBeenCalledWith(1);
+    expect(runtime.log).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(String(runtime.log.mock.calls[0]?.[0]));
+    expect(payload.ok).toBe(false);
+    expect(payload.phase).toBe("options");
+    expect(payload.message).toContain("Missing --zai-api-key");
+  });
 });

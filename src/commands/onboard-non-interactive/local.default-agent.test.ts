@@ -132,6 +132,41 @@ describe("runNonInteractiveLocalSetup default-agent ownership", () => {
     expect(mocks.ensureWorkspaceAndSessions).not.toHaveBeenCalled();
   });
 
+  it("emits the options JSON object when ambiguous provider flags reject with --json", async () => {
+    mocks.inferAuthChoice.mockReturnValue({
+      matches: [
+        { optionKey: "openaiApiKey", authChoice: "openai-api-key", label: "--openai-api-key" },
+        {
+          optionKey: "anthropicApiKey",
+          authChoice: "anthropic-api-key",
+          label: "--anthropic-api-key",
+        },
+      ],
+    });
+
+    await runNonInteractiveLocalSetup({
+      opts: {
+        nonInteractive: true,
+        mode: "local",
+        json: true,
+        openaiApiKey: "openai-test-key",
+        anthropicApiKey: "anthropic-test-key",
+        skipHooks: true,
+        skipSkills: true,
+        skipHealth: true,
+      },
+      runtime,
+      baseConfig: {},
+    });
+
+    expect(runtime.exit).toHaveBeenCalledWith(1);
+    const payload = JSON.parse(String(vi.mocked(runtime.log).mock.calls[0]?.[0]));
+    expect(payload.ok).toBe(false);
+    expect(payload.phase).toBe("options");
+    expect(payload.message).toContain("Multiple API key flags were provided");
+    expect(mocks.applyAuthChoice).not.toHaveBeenCalled();
+  });
+
   it("resolves provider auth in the requested first-agent workspace before creating state", async () => {
     const workspace = "/tmp/requested-provider-workspace";
     mocks.ensureOnboardingAgent.mockImplementationOnce(
