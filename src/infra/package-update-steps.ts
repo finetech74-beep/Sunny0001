@@ -5,6 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { formatErrorMessage } from "./errors.js";
 import { pathExists } from "./fs-safe.js";
+import { quiesceLocalTuiProcessesBeforeUpdate } from "./local-tui-processes.js";
 import { readPackageVersion } from "./package-json.js";
 import { movePathWithCopyFallback } from "./replace-file.js";
 import { trimLogTail } from "./restart-sentinel.js";
@@ -874,10 +875,36 @@ export async function runGlobalPackageUpdateSteps(params: {
   timeoutMs: number;
   env?: NodeJS.ProcessEnv;
   installCwd?: string;
+  beforeMutation?: () => Promise<void>;
   postVerifyStep?: (packageRoot: string) => Promise<PackageUpdateStepResult | null>;
 }): Promise<PackageUpdateStepsResult> {
+  const steps: PackageUpdateStepResult[] = [];
   let stagedInstall: StagedNpmInstall | null = null;
   let packedInstallDir: string | null = null;
+  let mutationPrepared = false;
+  let tuiUpdateLock: Awaited<ReturnType<typeof quiesceLocalTuiProcessesBeforeUpdate>>;
+  const prepareMutation = async () => {
+    if (mutationPrepared) {
+      return;
+    }
+    await params.beforeMutation?.();
+    tuiUpdateLock = await quiesceLocalTuiProcessesBeforeUpdate();
+    if (tuiUpdateLock?.stopped.length) {
+      steps.push({
+        name: "close active TUI clients",
+        command: "internal",
+        cwd:
+          params.packageRoot ??
+          params.installTarget.packageRoot ??
+          params.installCwd ??
+          process.cwd(),
+        durationMs: 0,
+        exitCode: 0,
+        stdoutTail: `Closed local TUI clients ${tuiUpdateLock.stopped.join(", ")} before updating.`,
+      });
+    }
+    mutationPrepared = true;
+  };
 
   try {
     const npmPreflight = await resolveNpmUpdateLifecyclePolicy({
@@ -934,7 +961,6 @@ export async function runGlobalPackageUpdateSteps(params: {
       return packageUpdateFailure(preparedInstall.failedStep, params.packageRoot ?? null);
     }
 
-    const steps: PackageUpdateStepResult[] = [];
     const installCommandTarget = stagedInstall?.installTarget ?? resolvedInstallTarget;
     const preparedSpec = await prepareNpmGitSourceInstallSpec({
       installTarget: installCommandTarget,
@@ -968,6 +994,9 @@ export async function runGlobalPackageUpdateSteps(params: {
           preparedSpec.installCwd ?? process.cwd(),
         )
       : preparedSpec.installSpec;
+    if (!stagedInstall) {
+      await prepareMutation();
+    }
     const updateStep = await params.runStep({
       name: "global update",
       argv: globalInstallArgs(
@@ -1011,6 +1040,9 @@ export async function runGlobalPackageUpdateSteps(params: {
         npmPreflight.policy ?? undefined,
       );
       if (fallbackArgv) {
+        if (!stagedInstall) {
+          await prepareMutation();
+        }
         const fallbackStep = await params.runStep({
           name: "global update (omit optional)",
           argv: fallbackArgv,
@@ -1187,6 +1219,7 @@ export async function runGlobalPackageUpdateSteps(params: {
       }
 
       if (stagedInstall && verificationErrors.length === 0) {
+        await prepareMutation();
         const swapStep = await swapStagedNpmInstall({
           stage: stagedInstall,
           installTarget: params.installTarget,
@@ -1228,6 +1261,7 @@ export async function runGlobalPackageUpdateSteps(params: {
       failedStep,
     };
   } finally {
+    await tuiUpdateLock?.release();
     await cleanupStagedNpmInstall(stagedInstall);
     if (packedInstallDir) {
       await removePathBestEffort(packedInstallDir);
