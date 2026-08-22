@@ -1,7 +1,9 @@
+import { DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS } from "@openclaw/gateway-client/browser";
 // Control UI tests cover models behavior.
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import { loadModels } from "./models.ts";
+import { revalidateModels } from "./model-catalog-revalidate.ts";
+import { loadModels, peekModels } from "./model-catalog-store.ts";
 
 describe("loadModels", () => {
   it("requests the configured model list view", async () => {
@@ -50,6 +52,93 @@ describe("loadModels", () => {
 
     expect(request).toHaveBeenCalledTimes(1);
     expect(first).toBe(second);
+  });
+
+  it("stops peeking a prepared catalog after its expiry", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-08-18T00:00:00Z"));
+      const models = [{ id: "prepared", name: "Prepared", provider: "openai" }];
+      const client = {
+        request: vi.fn(async () => ({ models })),
+      } as unknown as GatewayBrowserClient;
+      const scope = { agentId: "main", preparedOnly: true };
+
+      await loadModels(client, scope);
+      expect(peekModels(client, scope)).toEqual(models);
+
+      vi.setSystemTime(new Date("2026-08-19T00:00:00Z"));
+      expect(peekModels(client, scope)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds a startup retry by the remaining retry window", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date(0));
+      const startupError = Object.assign(new Error("gateway starting"), {
+        code: "UNAVAILABLE",
+        details: { reason: "startup-sidecars" },
+        retryable: true,
+        retryAfterMs: 250,
+      });
+      const request = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          vi.setSystemTime(new Date(400));
+          throw startupError;
+        })
+        .mockResolvedValueOnce({ models: [] });
+      const client = { request } as unknown as GatewayBrowserClient;
+
+      const models = revalidateModels(client, {
+        agentId: "main",
+        preparedOnly: true,
+        startupRetryWindowMs: 1_000,
+      });
+      await vi.advanceTimersByTimeAsync(250);
+
+      await expect(models).resolves.toEqual([]);
+      expect(request).toHaveBeenNthCalledWith(
+        1,
+        "models.list",
+        { agentId: "main", preparedOnly: true, view: "configured" },
+        { timeoutMs: 1_000 },
+      );
+      expect(request).toHaveBeenNthCalledWith(
+        2,
+        "models.list",
+        { agentId: "main", preparedOnly: true, view: "configured" },
+        { timeoutMs: 350 },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("caps each startup request inside a longer retry window", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date(0));
+      const request = vi.fn(async () => ({ models: [] }));
+      const client = { request } as unknown as GatewayBrowserClient;
+
+      await revalidateModels(client, {
+        agentId: "main",
+        preparedOnly: true,
+        startupRetryWindowMs: 60_000,
+      });
+
+      expect(request).toHaveBeenCalledWith(
+        "models.list",
+        { agentId: "main", preparedOnly: true, view: "configured" },
+        { timeoutMs: DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps model catalogs scoped by agent", async () => {

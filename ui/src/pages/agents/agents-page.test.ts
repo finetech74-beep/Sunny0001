@@ -7,16 +7,13 @@ import type {
   AgentsListResult,
   CronJob,
   CronJobsListResult,
-  ModelCatalogEntry,
   ToolsEffectiveResult,
 } from "../../api/types.ts";
 import type { ApplicationContext, ApplicationGatewaySnapshot } from "../../app/context.ts";
 import { refreshVisibleToolsEffectiveForCurrentSession } from "../../lib/agents/index.ts";
 import type { AgentsPanel } from "../../lib/agents/panels.ts";
-import { invalidateChatMetadataStore } from "../../lib/chat/chat-metadata-store.ts";
 import { loadCronJobsPage, type CronState } from "../../lib/cron/index.ts";
 import { gatewayHelloForMethods } from "../../test-helpers/gateway-methods.ts";
-import { waitForFast } from "../../test-helpers/wait-for.ts";
 import type { AgentsRouteData } from "./route.ts";
 import "./agents-page.ts";
 
@@ -40,9 +37,6 @@ type TestAgentsPage = HTMLElement & {
   toolsEffectiveError: string | null;
   toolsEffectiveLoading: boolean;
   toolsEffectiveResult: ToolsEffectiveResult | null;
-  chatModelCatalog: ModelCatalogEntry[];
-  chatModelCatalogError: string | null;
-  chatModelCatalogRequest: unknown;
   cron: CronState;
   requestGeneration: number;
   routeDataInitialized: boolean;
@@ -61,7 +55,6 @@ type TestAgentsPage = HTMLElement & {
   };
   ensureAgentIdentities: () => void;
   loadActivePanelData: () => void;
-  ensureModelCatalog: (options?: { refresh?: boolean }) => void;
   refreshCron: () => Promise<void>;
   requestUpdate: () => void;
   runCronTask: <T>(task: (cronState: CronState) => Promise<T>) => Promise<T>;
@@ -113,7 +106,9 @@ function gateway(current: ApplicationGatewaySnapshot): ApplicationContext["gatew
   } as unknown as ApplicationContext["gateway"];
 }
 
-const files = (agentId: string, workspace: string) => ({ agentId, workspace, files: [] });
+function files(agentId: string, workspace: string): AgentsFilesListResult {
+  return { agentId, workspace, files: [] };
+}
 
 function cronJob(id: string, agentId?: string): CronJob {
   return {
@@ -285,7 +280,7 @@ describe("AgentsPage gateway lifecycle", () => {
     page.agentsSelectedId = "main";
 
     page.clearAgentSkills("main");
-    await waitForFast(() => expect(patch).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce());
     const canDispatch = vi.mocked(patch).mock.calls[0]?.[0]?.canDispatch;
     expect(canDispatch?.()).toBe(true);
 
@@ -315,7 +310,7 @@ describe("AgentsPage gateway lifecycle", () => {
 
     page.clearAgentSkills("main");
 
-    await waitForFast(() => expect(page.agentSkillsError).toBe("Gateway rejected the patch."));
+    await vi.waitFor(() => expect(page.agentSkillsError).toBe("Gateway rejected the patch."));
   });
 
   it("does not refresh the agent roster after a rejected config save", async () => {
@@ -335,226 +330,8 @@ describe("AgentsPage gateway lifecycle", () => {
     } as unknown as ApplicationContext;
 
     page.saveAgentConfig();
-    await waitForFast(() => expect(save).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(save).toHaveBeenCalledOnce());
     expect(refreshList).not.toHaveBeenCalled();
-  });
-
-  it("loads the selected agent's configured model catalog once for the overview model picker", async () => {
-    const models = [
-      {
-        id: "claude-opus-4-8",
-        name: "Opus 4.8",
-        alias: "opus",
-        provider: "anthropic",
-      },
-    ];
-    const request = vi.fn(async () => ({ models }));
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    page.loadActivePanelData();
-
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(models));
-    expect(request).toHaveBeenCalledOnce();
-    expect(request).toHaveBeenCalledWith("chat.metadata", { agentId: "main" });
-  });
-
-  it("caches separate configured model catalogs for the default and worker agents", async () => {
-    const defaultModels = [
-      { id: "default-model", name: "Default account model", provider: "openai" },
-    ];
-    const workerModels = [
-      { id: "worker-model", name: "Worker private model", provider: "anthropic" },
-    ];
-    const request = vi.fn(async (_method: string, params?: { agentId?: string }) => ({
-      models: params?.agentId === "worker" ? workerModels : defaultModels,
-    }));
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(defaultModels));
-
-    page.agentsSelectedId = "worker";
-    page.loadActivePanelData();
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(workerModels));
-
-    page.agentsSelectedId = "main";
-    page.loadActivePanelData();
-    expect(page.chatModelCatalog).toEqual(defaultModels);
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenNthCalledWith(1, "chat.metadata", { agentId: "main" });
-    expect(request).toHaveBeenNthCalledWith(2, "chat.metadata", { agentId: "worker" });
-  });
-
-  it("rejects a stale default-agent catalog after switching to a worker agent", async () => {
-    const defaultModels = [
-      { id: "default-model", name: "Default account model", provider: "openai" },
-    ];
-    const workerModels = [
-      { id: "worker-model", name: "Worker private model", provider: "anthropic" },
-    ];
-    const defaultResult = deferred<{ models: ModelCatalogEntry[] }>();
-    const request = vi.fn((_method: string, params?: { agentId?: string }) =>
-      params?.agentId === "worker"
-        ? Promise.resolve({ models: workerModels })
-        : defaultResult.promise,
-    );
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    page.agentsSelectedId = "worker";
-    page.loadActivePanelData();
-
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(workerModels));
-    defaultResult.resolve({ models: defaultModels });
-    await defaultResult.promise;
-    await Promise.resolve();
-
-    expect(page.chatModelCatalog).toEqual(workerModels);
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenNthCalledWith(2, "chat.metadata", { agentId: "worker" });
-  });
-
-  it("re-reads a cached model catalog when the picker asks for a refresh", async () => {
-    const oldModels = [{ id: "old", name: "Old Model", alias: "opus", provider: "anthropic" }];
-    const nextModels = [{ id: "new", name: "Opus 4.8", alias: "opus", provider: "anthropic" }];
-    const request = vi
-      .fn()
-      .mockResolvedValueOnce({ models: oldModels })
-      .mockResolvedValueOnce({ models: nextModels });
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(oldModels));
-
-    // Without refresh the per-agent cache answers; provider-key changes would
-    // stay invisible for the connection lifetime.
-    page.ensureModelCatalog();
-    expect(request).toHaveBeenCalledTimes(1);
-
-    page.ensureModelCatalog({ refresh: true });
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(nextModels));
-    expect(request).toHaveBeenCalledTimes(2);
-  });
-
-  it("rejects an old-client model catalog after the Gateway client changes", async () => {
-    const oldModels = [{ id: "old", name: "Old Model", alias: "opus", provider: "anthropic" }];
-    const nextModels = [{ id: "new", name: "Opus 4.8", alias: "opus", provider: "anthropic" }];
-    const oldResult = deferred<{ models: ModelCatalogEntry[] }>();
-    const oldRequest = vi.fn(() => oldResult.promise);
-    const nextRequest = vi.fn(async () => ({ models: nextModels }));
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request: oldRequest } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    page.gateway.invalidate();
-    setPageGateway(page, { request: nextRequest } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-    page.loadActivePanelData();
-
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(nextModels));
-    oldResult.resolve({ models: oldModels });
-    await oldResult.promise;
-    await Promise.resolve();
-
-    expect(page.chatModelCatalog).toEqual(nextModels);
-    expect(oldRequest).toHaveBeenCalledOnce();
-    expect(nextRequest).toHaveBeenCalledOnce();
-  });
-
-  it("refreshes a stale in-flight model catalog after a same-client reconnect", async () => {
-    const oldModels = [{ id: "old", name: "Old Model", alias: "opus", provider: "anthropic" }];
-    const nextModels = [{ id: "new", name: "Opus 4.8", alias: "opus", provider: "anthropic" }];
-    const oldResult = deferred<{ models: ModelCatalogEntry[] }>();
-    const request = vi
-      .fn()
-      .mockReturnValueOnce(oldResult.promise)
-      .mockResolvedValueOnce({ models: nextModels });
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    page.gateway.invalidate();
-    invalidateChatMetadataStore(page.client as GatewayBrowserClient);
-    page.loadActivePanelData();
-
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(nextModels));
-    oldResult.resolve({ models: oldModels });
-    await oldResult.promise;
-    await Promise.resolve();
-
-    expect(page.chatModelCatalog).toEqual(nextModels);
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenNthCalledWith(2, "chat.metadata", { agentId: "main" });
-  });
-
-  it("refreshes a settled model catalog after a same-client reconnect", async () => {
-    const oldModels = [{ id: "old", name: "Old Model", alias: "opus", provider: "anthropic" }];
-    const nextModels = [{ id: "new", name: "Opus 4.8", alias: "opus", provider: "anthropic" }];
-    const request = vi
-      .fn()
-      .mockResolvedValueOnce({ models: oldModels })
-      .mockResolvedValueOnce({ models: nextModels });
-    const client = { request } as unknown as GatewayBrowserClient;
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, client);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(oldModels));
-
-    setPageGateway(page, client, false);
-    expect(page.chatModelCatalog).toEqual([]);
-    invalidateChatMetadataStore(client);
-    setPageGateway(page, client);
-    page.loadActivePanelData();
-
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(nextModels));
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenNthCalledWith(2, "chat.metadata", { agentId: "main" });
-  });
-
-  it("surfaces a rejected agent-scoped metadata RPC and retries without marking an empty catalog loaded", async () => {
-    const models = [{ id: "new", name: "Opus 4.8", alias: "opus", provider: "anthropic" }];
-    const request = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("model catalog unavailable"))
-      .mockResolvedValueOnce({ models });
-    const page = document.createElement("openclaw-agents-page") as TestAgentsPage;
-    page.routeData = { panel: "overview" } as AgentsRouteData;
-    setPageGateway(page, { request } as unknown as GatewayBrowserClient);
-    page.agentsSelectedId = "main";
-
-    page.loadActivePanelData();
-    await waitForFast(() => {
-      expect(page.chatModelCatalogError).toBe("model catalog unavailable");
-      expect(page.chatModelCatalogRequest).toBeNull();
-    });
-    expect(page.chatModelCatalog).toEqual([]);
-
-    page.loadActivePanelData();
-    await waitForFast(() => expect(page.chatModelCatalog).toEqual(models));
-
-    expect(page.chatModelCatalogError).toBeNull();
-    expect(request).toHaveBeenCalledTimes(2);
-    expect(request).toHaveBeenNthCalledWith(2, "chat.metadata", { agentId: "main" });
   });
 
   it("requests the selected agent's implicit default cron job before the first 50 unrelated jobs", async () => {
@@ -589,7 +366,7 @@ describe("AgentsPage gateway lifecycle", () => {
 
     page.loadActivePanelData();
 
-    await waitForFast(() => {
+    await vi.waitFor(() => {
       expect(page.cron.cronJobs).toEqual([implicitDefaultJob]);
       expect(page.cron.cronScopedTotal).toBe(1);
       expect(page.cron.cronScopedNextWakeAtMs).toBe(scopedNextWakeAtMs);
@@ -635,7 +412,7 @@ describe("AgentsPage gateway lifecycle", () => {
 
     page.loadActivePanelData();
 
-    await waitForFast(() => {
+    await vi.waitFor(() => {
       expect(page.cron.cronJobs).toHaveLength(50);
       expect(page.cron.cronJobsTotal).toBe(51);
       expect(page.cron.cronScopedTotal).toBe(51);
@@ -672,13 +449,13 @@ describe("AgentsPage gateway lifecycle", () => {
     page.cron = { ...page.cron, client, connected: true };
 
     page.loadActivePanelData();
-    await waitForFast(() => expect(page.cron.cronJobs[0]?.id).toBe("main-job"));
+    await vi.waitFor(() => expect(page.cron.cronJobs[0]?.id).toBe("main-job"));
 
     page.agentsSelectedId = "other";
     page.loadActivePanelData();
     expect(page.cron.cronJobs).toEqual([]);
 
-    await waitForFast(() => expect(page.cron.cronJobs[0]?.id).toBe("other-job"));
+    await vi.waitFor(() => expect(page.cron.cronJobs[0]?.id).toBe("other-job"));
     expect(request).toHaveBeenCalledWith(
       "cron.list",
       expect.objectContaining({ agentId: "other" }),
@@ -705,14 +482,14 @@ describe("AgentsPage gateway lifecycle", () => {
     page.cron = { ...page.cron, client, connected: true };
 
     page.loadActivePanelData();
-    await waitForFast(() => expect(page.cron.cronLoading).toBe(true));
+    await vi.waitFor(() => expect(page.cron.cronLoading).toBe(true));
     const inFlightState = page.cron;
 
     setPageGateway(page, client);
     expect(page.cron).toBe(inFlightState);
 
     pendingJobs.resolve(cronListResponse([job]));
-    await waitForFast(() => {
+    await vi.waitFor(() => {
       expect(page.cron.cronJobs).toEqual([job]);
       expect(page.cron.cronLoading).toBe(false);
     });
@@ -966,7 +743,7 @@ describe("AgentsPage gateway lifecycle", () => {
     expect(page.agentFilesLoading).toBe(true);
 
     resolveSecond(files("main", "new"));
-    await waitForFast(() => expect(page.agentFilesList?.workspace).toBe("new"));
+    await vi.waitFor(() => expect(page.agentFilesList?.workspace).toBe("new"));
     expect(page.agentFilesLoading).toBe(false);
   });
 
@@ -1040,7 +817,7 @@ describe("AgentsPage gateway lifecycle", () => {
 
     nextEnsure.resolve();
     await nextEnsure.promise;
-    await waitForFast(() => expect(page.agentIdentityLoading).toBe(false));
+    await vi.waitFor(() => expect(page.agentIdentityLoading).toBe(false));
     page.subscriptions.hostDisconnected();
   });
 
@@ -1083,7 +860,7 @@ describe("AgentsPage gateway lifecycle", () => {
 
     nextResult.resolve({ profile: "new" } as ToolsEffectiveResult);
     await nextResult.promise;
-    await waitForFast(() => expect(page.toolsEffectiveResult?.profile).toBe("new"));
+    await vi.waitFor(() => expect(page.toolsEffectiveResult?.profile).toBe("new"));
     expect(page.toolsEffectiveLoading).toBe(false);
     page.subscriptions.hostDisconnected();
   });
