@@ -8,7 +8,7 @@ const FOREGROUND_QUEUE_PRIORITY = 1;
  * Promote entries that have waited longer than STARVATION_PROMOTION_MS by one
  * tier, capped strictly below foreground so fresh user work still wins.
  */
-function effectivePriority(entry: QueueEntry): number {
+export function effectivePriority(entry: QueueEntry): number {
   if (entry.priority >= FOREGROUND_QUEUE_PRIORITY) {
     return entry.priority;
   }

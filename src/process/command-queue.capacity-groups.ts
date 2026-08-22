@@ -3,6 +3,7 @@ import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 // lanes, with per-member reservations. Split out of command-queue.ts to keep
 // that file within its size budget; the queue supplies its own `drainLane` so
 // this module never has to import back into it.
+import { effectivePriority, pickNextIndex } from "./command-queue.priority.js";
 import { getQueueState, normalizeLane } from "./command-queue.state.js";
 import { CommandLane } from "./lanes.js";
 
@@ -230,23 +231,40 @@ function resolveNextGroupLane(group: LaneGroupState): string | undefined {
     | {
         lane: string;
         priority: number;
+        enqueuedAt: number;
         sequence: number;
       }
     | undefined;
   for (const lane of group.members) {
     const state = getQueueState().lanes.get(lane);
-    const head = state?.queue[0];
-    if (!state || !head || state.draining || resolveLaneBlockReason(lane) !== null) {
+    if (
+      !state ||
+      state.queue.length === 0 ||
+      state.draining ||
+      resolveLaneBlockReason(lane) !== null
+    ) {
       continue;
     }
+    const chosen = state.queue[pickNextIndex(state.queue)];
+    if (!chosen) {
+      continue;
+    }
+    const priority = effectivePriority(chosen);
     if (
       !selected ||
-      head.priority > selected.priority ||
-      (head.priority === selected.priority &&
-        (head.sequence < selected.sequence ||
-          (head.sequence === selected.sequence && lane < selected.lane)))
+      priority > selected.priority ||
+      (priority === selected.priority &&
+        (chosen.enqueuedAt < selected.enqueuedAt ||
+          (chosen.enqueuedAt === selected.enqueuedAt &&
+            (chosen.sequence < selected.sequence ||
+              (chosen.sequence === selected.sequence && lane < selected.lane)))))
     ) {
-      selected = { lane, priority: head.priority, sequence: head.sequence };
+      selected = {
+        lane,
+        priority,
+        enqueuedAt: chosen.enqueuedAt,
+        sequence: chosen.sequence,
+      };
     }
   }
   return selected?.lane;
