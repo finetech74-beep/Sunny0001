@@ -86,10 +86,12 @@ function readConfiguredPluginConfig(config: OpenClawConfig): MemoryWikiPluginCon
 function resolveConfiguredVaultRoots(params: {
   config: OpenClawConfig;
   env: NodeJS.ProcessEnv;
+  stateDir: string;
 }): string[] {
   const homeDir = resolveHomeDir(params.env);
   const resolved = resolveMemoryWikiConfig(readConfiguredPluginConfig(params.config), {
     homedir: homeDir,
+    stateDir: params.stateDir,
   });
   if (resolved.vault.scope === "global") {
     return [resolved.vault.path];
@@ -149,6 +151,7 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       for (const vaultRoot of resolveConfiguredVaultRoots({
         config: params.config,
         env: params.env,
+        stateDir: params.stateDir,
       })) {
         const root = await openExistingVaultRoot(vaultRoot);
         if (!root) {
@@ -174,6 +177,7 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       for (const vaultRoot of resolveConfiguredVaultRoots({
         config: params.config,
         env: params.env,
+        stateDir: params.stateDir,
       })) {
         const root = await openExistingVaultRoot(vaultRoot);
         if (!root) {
@@ -207,6 +211,7 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       for (const vaultRoot of resolveConfiguredVaultRoots({
         config: params.config,
         env: params.env,
+        stateDir: params.stateDir,
       })) {
         const filePath = resolveMemoryWikiSourceSyncStatePath(vaultRoot);
         const state = await readLegacyMemoryWikiSourceSyncState(vaultRoot);
@@ -227,6 +232,7 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       for (const vaultRoot of resolveConfiguredVaultRoots({
         config: params.config,
         env: params.env,
+        stateDir: params.stateDir,
       })) {
         const filePath = resolveMemoryWikiSourceSyncStatePath(vaultRoot);
         if (!(await legacyStateFileExists(filePath))) {
@@ -277,6 +283,7 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       for (const vaultRoot of resolveConfiguredVaultRoots({
         config: params.config,
         env: params.env,
+        stateDir: params.stateDir,
       })) {
         const records = await readLegacyMemoryWikiImportRunRecords(vaultRoot);
         if (records.length === 0) {
@@ -295,6 +302,7 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
       for (const vaultRoot of resolveConfiguredVaultRoots({
         config: params.config,
         env: params.env,
+        stateDir: params.stateDir,
       })) {
         const records = await readLegacyMemoryWikiImportRunRecords(vaultRoot);
         if (records.length === 0) {

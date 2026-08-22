@@ -39,6 +39,21 @@ describe("resolveMemoryWikiConfig", () => {
     expect(config.context.includeCompiledDigestPrompt).toBe(false);
   });
 
+  it("uses the configured state directory for default vaults", () => {
+    const stateDir = "/tmp/openclaw-isolated";
+    const globalConfig = resolveMemoryWikiConfig(undefined, {
+      homedir: "/Users/tester",
+      stateDir,
+    });
+    const agentConfig = resolveMemoryWikiConfig(
+      { vault: { scope: "agent" } },
+      { homedir: "/Users/tester", stateDir },
+    );
+
+    expect(globalConfig.vault.path).toBe(path.join(stateDir, "wiki", "main"));
+    expect(agentConfig.vault.path).toBe(path.join(stateDir, "wiki"));
+  });
+
   it("expands ~/ paths and preserves explicit modes", () => {
     const config = resolveMemoryWikiConfig(
       {

@@ -109,6 +109,22 @@ describe("memory-wiki plugin", () => {
     });
   });
 
+  it("uses the SDK-resolved state directory for the default vault", () => {
+    const stateDir = "/tmp/openclaw-isolated";
+    const { api, registerTool } = createPluginApi();
+    const resolveStateDir = vi.fn(() => stateDir);
+    api.runtime.state.resolveStateDir = resolveStateDir;
+    plugin.register(api);
+
+    const statusFactory = registerTool.mock.calls.find(
+      (call) => call[1]?.name === "wiki_status",
+    )?.[0];
+    expect(resolveStateDir).toHaveBeenCalledWith(process.env);
+    expect(statusFactory?.({ agentId: "main" })).toMatchObject({
+      testConfig: { vault: { path: path.join(stateDir, "wiki", "main") } },
+    });
+  });
+
   it("resolves every tool factory from keyed agent entries", async () => {
     const rootDir = await createTempDir("memory-wiki-index-agents-");
     const appConfig = {

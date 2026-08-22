@@ -218,6 +218,7 @@ export function createMemoryWikiTestHarness() {
         state: {
           openKeyedStore: vi.fn(<T>() => createMemoryKeyedStore<T>()),
           openBlobStore: vi.fn(<T>() => createMemoryBlobStore<T>()),
+          resolveStateDir: vi.fn(() => `${MEMORY_WIKI_TEST_HOME}/.openclaw`),
         },
       } as unknown as OpenClawPluginApi["runtime"],
       registerCli,

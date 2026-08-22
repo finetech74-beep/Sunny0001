@@ -45,21 +45,32 @@ function resolveLegacyImportRunRecordPath(vaultRoot: string, runId: string): str
   return path.join(vaultRoot, ".openclaw-wiki", "import-runs", `${runId}.json`);
 }
 
-function migrationParams(params: { stateDir: string; vaultRoot: string; agentIds?: string[] }) {
-  const env = { ...process.env, HOME: params.stateDir, OPENCLAW_STATE_DIR: params.stateDir };
+function migrationParams(params: {
+  stateDir: string;
+  vaultRoot?: string;
+  agentIds?: string[];
+  homeDir?: string;
+}) {
+  const env = {
+    ...process.env,
+    HOME: params.homeDir ?? params.stateDir,
+    OPENCLAW_STATE_DIR: params.stateDir,
+  };
   return {
     config: {
       ...(params.agentIds ? { agents: { list: params.agentIds.map((id) => ({ id })) } } : {}),
       plugins: {
         entries: {
-          "memory-wiki": {
-            config: {
-              vault: {
-                path: params.vaultRoot,
-                ...(params.agentIds ? { scope: "agent" as const } : {}),
-              },
-            },
-          },
+          "memory-wiki": params.vaultRoot
+            ? {
+                config: {
+                  vault: {
+                    path: params.vaultRoot,
+                    ...(params.agentIds ? { scope: "agent" as const } : {}),
+                  },
+                },
+              }
+            : {},
         },
       },
     },
@@ -83,6 +94,48 @@ describe("memory-wiki doctor source sync migration", () => {
     configureMemoryWikiImportRunStateStore(undefined);
     resetPluginBlobStoreForTests();
     resetPluginStateStoreForTests();
+  });
+
+  it("migrates the default vault under the configured state directory", async () => {
+    const stateDir = await tempDirs.createTempDir("memory-wiki-doctor-state-");
+    const homeDir = await tempDirs.createTempDir("memory-wiki-doctor-home-");
+    const stateCachePath = path.join(
+      stateDir,
+      "wiki",
+      "main",
+      ".openclaw-wiki",
+      "cache",
+      "agent-digest.json",
+    );
+    const homeCachePath = path.join(
+      homeDir,
+      ".openclaw",
+      "wiki",
+      "main",
+      ".openclaw-wiki",
+      "cache",
+      "agent-digest.json",
+    );
+    await Promise.all([
+      fs.mkdir(path.dirname(stateCachePath), { recursive: true }),
+      fs.mkdir(path.dirname(homeCachePath), { recursive: true }),
+    ]);
+    await Promise.all([
+      fs.writeFile(stateCachePath, "stale state cache\n", "utf8"),
+      fs.writeFile(homeCachePath, "real home cache\n", "utf8"),
+    ]);
+    const migration = requireStateMigration("memory-wiki-compiled-cache-file-cleanup");
+    const params = migrationParams({ stateDir, homeDir });
+
+    await expect(migration.detectLegacyState(params)).resolves.toEqual({
+      preview: [expect.stringContaining(stateCachePath)],
+    });
+    await expect(migration.migrateLegacyState(params)).resolves.toEqual({
+      changes: [expect.stringContaining(stateCachePath)],
+      warnings: [],
+    });
+    await expect(fs.stat(stateCachePath)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(fs.readFile(homeCachePath, "utf8")).resolves.toBe("real home cache\n");
   });
 
   it("deletes rebuildable compiled cache files without importing them", async () => {

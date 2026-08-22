@@ -11,7 +11,9 @@ export default definePluginEntry({
         const [{ registerWikiCli }, { resolveMemoryWikiAgentConfig, resolveMemoryWikiConfig }] =
           await Promise.all([import("./src/cli.js"), import("./src/config.js")]);
         const pluginConfig = appConfig.plugins?.entries?.["memory-wiki"]?.config;
-        const config = resolveMemoryWikiConfig(pluginConfig);
+        const config = resolveMemoryWikiConfig(pluginConfig, {
+          stateDir: api.runtime.state.resolveStateDir(process.env),
+        });
         registerWikiCli(program, {
           config,
           getAppConfig: () => appConfig,

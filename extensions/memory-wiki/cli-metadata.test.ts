@@ -38,12 +38,14 @@ describe("memory-wiki cli metadata entry", () => {
     vi.clearAllMocks();
   });
 
-  it("uses the registrar context config instead of reloading global config", async () => {
+  it("uses the registrar context config and SDK-resolved state directory", async () => {
     const registerCli = vi.fn();
+    const resolveStateDir = vi.fn(() => "/tmp/openclaw-isolated");
     const api = createTestPluginApi({
       id: "memory-wiki",
       name: "Memory Wiki",
       registerCli,
+      runtime: { state: { resolveStateDir } } as never,
     });
     const program = new Command();
     const appConfig = {
@@ -72,8 +74,10 @@ describe("memory-wiki cli metadata entry", () => {
       logger: api.logger,
     });
 
+    expect(resolveStateDir).toHaveBeenCalledWith(process.env);
     expect(mocks.resolveMemoryWikiConfig).toHaveBeenCalledWith(
       appConfig.plugins.entries["memory-wiki"].config,
+      { stateDir: "/tmp/openclaw-isolated" },
     );
     expect(mocks.registerWikiCli).toHaveBeenCalledWith(
       program,

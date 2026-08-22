@@ -28,7 +28,7 @@ Put config under `plugins.entries.memory-wiki.config`:
 
   vault: {
     scope: "global", // or "agent"
-    path: "~/.openclaw/wiki/main",
+    path: "~/.openclaw/wiki/main", // optional; omit for the state-directory default
     renderMode: "obsidian", // or "native"
   },
 
@@ -99,10 +99,12 @@ normalized agent id:
 ```
 
 This resolves agents such as `support` and `marketing` to
-`~/.openclaw/wiki/support` and `~/.openclaw/wiki/marketing`. With no explicit
-path, the parent defaults to `~/.openclaw/wiki`; the default `main` agent
-therefore keeps the existing `~/.openclaw/wiki/main` path. In global scope,
-`vault.path` remains the exact shared vault path.
+`<state-dir>/wiki/support` and `<state-dir>/wiki/marketing`. With no explicit
+path, the parent defaults to `<state-dir>/wiki`; the default `main` agent
+therefore uses `<state-dir>/wiki/main`. In global scope, the default is also
+`<state-dir>/wiki/main`, while an explicit `vault.path` remains the exact
+shared vault path. The state directory is OpenClaw's configured state root
+(`OPENCLAW_STATE_DIR` when set, otherwise the normal `~/.openclaw` default).
 
 Wiki tools and compiled prompt/corpus supplements resolve the active runtime
 agent on each call. In bridge mode, an agent vault imports only public memory

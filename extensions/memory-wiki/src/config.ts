@@ -234,19 +234,20 @@ function expandHomePath(inputPath: string, homedir: string): string {
   return inputPath;
 }
 
-function resolveDefaultMemoryWikiVaultPath(homedir = os.homedir()): string {
-  return path.join(homedir, ".openclaw", "wiki", "main");
+function resolveDefaultMemoryWikiVaultPath(stateDir: string): string {
+  return path.join(stateDir, "wiki", "main");
 }
 
-function resolveDefaultMemoryWikiVaultRoot(homedir = os.homedir()): string {
-  return path.join(homedir, ".openclaw", "wiki");
+function resolveDefaultMemoryWikiVaultRoot(stateDir: string): string {
+  return path.join(stateDir, "wiki");
 }
 
 export function resolveMemoryWikiConfig(
   config: MemoryWikiPluginConfig | undefined,
-  options?: { homedir?: string },
+  options?: { homedir?: string; stateDir?: string },
 ): ResolvedMemoryWikiConfig {
   const homedir = options?.homedir ?? os.homedir();
+  const stateDir = options?.stateDir ?? path.join(homedir, ".openclaw");
   const parsed = config ? MemoryWikiConfigSource.safeParse(config) : null;
   const safeConfig = parsed?.success ? parsed.data : (config ?? {});
   const vaultScope = safeConfig.vault?.scope ?? DEFAULT_WIKI_VAULT_SCOPE;
@@ -258,8 +259,8 @@ export function resolveMemoryWikiConfig(
       path: expandHomePath(
         safeConfig.vault?.path ??
           (vaultScope === "agent"
-            ? resolveDefaultMemoryWikiVaultRoot(homedir)
-            : resolveDefaultMemoryWikiVaultPath(homedir)),
+            ? resolveDefaultMemoryWikiVaultRoot(stateDir)
+            : resolveDefaultMemoryWikiVaultPath(stateDir)),
         homedir,
       ),
       renderMode: safeConfig.vault?.renderMode ?? DEFAULT_WIKI_RENDER_MODE,

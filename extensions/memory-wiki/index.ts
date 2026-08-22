@@ -80,7 +80,9 @@ export default definePluginEntry({
   description: "Persistent wiki compiler and Obsidian-friendly knowledge vault for OpenClaw.",
   configSchema: memoryWikiConfigSchema,
   register(api) {
-    const config = resolveMemoryWikiConfig(api.pluginConfig);
+    const config = resolveMemoryWikiConfig(api.pluginConfig, {
+      stateDir: api.runtime.state.resolveStateDir(process.env),
+    });
     const getAppConfig = () =>
       (api.runtime.config?.current?.() ?? api.config) as OpenClawConfig | undefined;
     const resolveConfig: MemoryWikiConfigResolver = (agentId, appConfig = getAppConfig()) =>
