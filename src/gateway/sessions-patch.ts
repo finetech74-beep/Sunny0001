@@ -554,8 +554,14 @@ export async function projectSessionsPatchEntry(params: {
   if ("execNode" in patch) {
     const raw = patch.execNode;
     if (raw === null) {
+      // Clearing the node binding must drop orphan execHost:"node" as well
+      // (same triad as clearExecBinding on reset). Leaving host=node without
+      // execNode breaks Claude CLI ("missing execNode") and keeps node routing.
       delete next.execNode;
       delete next.execCwd;
+      if (next.execHost === "node") {
+        delete next.execHost;
+      }
     } else if (raw !== undefined) {
       const trimmed = normalizeOptionalString(raw) ?? "";
       if (!trimmed) {

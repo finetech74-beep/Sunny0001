@@ -1630,6 +1630,7 @@ describe("gateway sessions patch", () => {
     );
     expect(changed.execNode).toBe("worker-2");
     expect(changed.execCwd).toBeUndefined();
+    expect(changed.execHost).toBe("node");
 
     const cleared = expectPatchOk(
       await runPatch({
@@ -1643,6 +1644,54 @@ describe("gateway sessions patch", () => {
     );
     expect(cleared.execNode).toBeUndefined();
     expect(cleared.execCwd).toBeUndefined();
+    // Must not leave orphan execHost:"node" (Claude CLI / node exec routing).
+    expect(cleared.execHost).toBeUndefined();
+  });
+
+  test("clearing execNode drops orphan execHost node binding (adjacent matrix)", async () => {
+    // execNode:null is the documented unbind path; reset clearExecBinding clears
+    // the same triad. Adjacent cases: host-only clear, and bind without cwd.
+    const unbound = expectPatchOk(
+      await runPatch({
+        store: mainStoreEntry({
+          execHost: "node",
+          execNode: "worker-1",
+        }),
+        patch: { key: MAIN_SESSION_KEY, execNode: null },
+      }),
+    );
+    expect(unbound.execHost).toBeUndefined();
+    expect(unbound.execNode).toBeUndefined();
+    expect(unbound.execCwd).toBeUndefined();
+
+    const hostOnlyClear = expectPatchOk(
+      await runPatch({
+        store: mainStoreEntry({
+          execHost: "node",
+          execNode: "worker-1",
+          execCwd: "/workspace/on-worker-1",
+        }),
+        patch: { key: MAIN_SESSION_KEY, execHost: null },
+      }),
+    );
+    // Explicit host clear still only removes execHost (caller can clear node separately).
+    expect(hostOnlyClear.execHost).toBeUndefined();
+    expect(hostOnlyClear.execNode).toBe("worker-1");
+    expect(hostOnlyClear.execCwd).toBe("/workspace/on-worker-1");
+
+    const bindWithoutCwd = expectPatchOk(
+      await runPatch({
+        store: mainStoreEntry({}),
+        patch: {
+          key: MAIN_SESSION_KEY,
+          execHost: "node",
+          execNode: "worker-9",
+        },
+      }),
+    );
+    expect(bindWithoutCwd.execHost).toBe("node");
+    expect(bindWithoutCwd.execNode).toBe("worker-9");
+    expect(bindWithoutCwd.execCwd).toBeUndefined();
   });
 
   test("rejects invalid execHost values", async () => {
