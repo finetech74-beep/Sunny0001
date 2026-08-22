@@ -1,14 +1,19 @@
 // Gateway health state builds snapshots, caches health probes, and broadcasts health/presence version changes.
 import type { Snapshot } from "../../../packages/gateway-protocol/src/index.js";
+import { buildRuntimeConfigHealth } from "../../commands/health-runtime-config.js";
 import { createConfigIO, getRuntimeConfig } from "../../config/io.js";
 import { STATE_DIR } from "../../config/paths.js";
-import { getRuntimeConfigAppliedHash } from "../../config/runtime-snapshot.js";
+import {
+  getRuntimeConfigAppliedHash,
+  getRuntimeConfigSnapshotMetadata,
+} from "../../config/runtime-snapshot.js";
 import { resolveAgentMainSessionKey } from "../../config/sessions.js";
 import { listSystemPresence } from "../../infra/system-presence.js";
 import { getUpdateAvailable, getUpdateSchedule } from "../../infra/update-startup.js";
 import { normalizeMainKey } from "../../routing/session-key.js";
 import { resolveGatewayAgentSelectionState } from "../agent-list.js";
 import { resolveGatewayAuth } from "../auth.js";
+import { getConfigReloadObservedGeneration } from "../config-reload-observed.js";
 import type { GatewayHotReloadStatus } from "../config-reload-status.types.js";
 import type { GatewayConfigRevisionProjector } from "../config-revision-token.js";
 import { projectUpdateAvailable } from "../events.js";
@@ -20,7 +25,15 @@ import type { GatewayEventLoopHealth } from "./event-loop-health.js";
 let presenceVersion = 1;
 let healthVersion = 1;
 let healthCache: HealthSummary | null = null;
+let healthCacheConfigKey: string | null = null;
 let broadcastHealthUpdate: ((snap: HealthSummary) => void) | null = null;
+
+type RuntimeConfigHealthResolution = {
+  key: string;
+  promise: Promise<HealthSummary["runtimeConfig"]>;
+};
+
+let runtimeConfigHealthResolution: RuntimeConfigHealthResolution | null = null;
 
 type HealthAudience = "public" | "admin";
 type HealthRefreshStrength = "passive" | "probe";
@@ -98,7 +111,19 @@ export function buildGatewaySnapshot(opts: {
 }
 
 export function getHealthCache(): HealthSummary | null {
+  // Disk observations and live runtime publication both invalidate the whole
+  // snapshot. Callers must never mix drift state across either boundary or
+  // independently re-read the config source.
+  if (healthCache && healthCacheConfigKey !== getRuntimeConfigHealthKey()) {
+    return null;
+  }
   return healthCache;
+}
+
+function getRuntimeConfigHealthKey(): string {
+  const observedGeneration = getConfigReloadObservedGeneration();
+  const runtimeRevision = getRuntimeConfigSnapshotMetadata()?.revision ?? -1;
+  return `${observedGeneration}:${runtimeRevision}`;
 }
 
 export function getHealthVersion(): number {
@@ -116,6 +141,38 @@ export function getPresenceVersion(): number {
 
 export function setBroadcastHealthUpdate(fn: ((snap: HealthSummary) => void) | null) {
   broadcastHealthUpdate = fn;
+}
+
+async function resolveRuntimeConfigHealth(): Promise<{
+  key: string;
+  summary: HealthSummary["runtimeConfig"];
+}> {
+  const key = getRuntimeConfigHealthKey();
+  if (!runtimeConfigHealthResolution || runtimeConfigHealthResolution.key !== key) {
+    runtimeConfigHealthResolution = {
+      key,
+      // Snapshot-wide health is observable by read-scoped clients, hello, and
+      // broadcasts, so it never carries fingerprints or detailed disk errors.
+      promise: buildRuntimeConfigHealth(),
+    };
+  }
+  const summary = await runtimeConfigHealthResolution.promise;
+  if (key !== getRuntimeConfigHealthKey()) {
+    return resolveRuntimeConfigHealth();
+  }
+  return { key, summary };
+}
+
+async function preparePublishedHealthSnapshot(snapshot: HealthSummary): Promise<{
+  configKey: string;
+  snapshot: HealthSummary;
+}> {
+  const resolved = await resolveRuntimeConfigHealth();
+  delete snapshot.runtimeConfig;
+  if (resolved.summary) {
+    snapshot.runtimeConfig = resolved.summary;
+  }
+  return { configKey: resolved.key, snapshot };
 }
 
 export async function refreshGatewayHealthSnapshot(opts?: {
@@ -142,21 +199,38 @@ export async function refreshGatewayHealthSnapshot(opts?: {
   const generation = state.nextGeneration + 1;
   state.nextGeneration = generation;
   const promise = (async () => {
-    let runtimeSnapshot: ChannelRuntimeSnapshot | undefined;
-    try {
-      runtimeSnapshot = opts?.getRuntimeSnapshot?.();
-    } catch {
-      runtimeSnapshot = undefined;
-    }
-    const eventLoop = opts?.getEventLoopHealth?.();
-    const configReloadHotReloadStatus = opts?.getConfigReloaderHotReloadStatus?.();
-    const snap = await collectGatewayHealthSnapshot({
-      audience,
-      probe: strength === "probe",
-      runtimeSnapshot,
-      ...(eventLoop ? { eventLoop } : {}),
-      ...(configReloadHotReloadStatus ? { configReloadHotReloadStatus } : {}),
-    });
+    const collectPublishedSnapshot = async () => {
+      while (true) {
+        const configKeyBeforeCollection = getRuntimeConfigHealthKey();
+        let runtimeSnapshot: ChannelRuntimeSnapshot | undefined;
+        try {
+          runtimeSnapshot = opts?.getRuntimeSnapshot?.();
+        } catch {
+          runtimeSnapshot = undefined;
+        }
+        const eventLoop = opts?.getEventLoopHealth?.();
+        const configReloadHotReloadStatus = opts?.getConfigReloaderHotReloadStatus?.();
+        const collected = await collectGatewayHealthSnapshot({
+          audience,
+          probe: strength === "probe",
+          runtimeSnapshot,
+          ...(eventLoop ? { eventLoop } : {}),
+          ...(configReloadHotReloadStatus ? { configReloadHotReloadStatus } : {}),
+        });
+        if (configKeyBeforeCollection !== getRuntimeConfigHealthKey()) {
+          continue;
+        }
+        const prepared = await preparePublishedHealthSnapshot(collected);
+        if (
+          prepared.configKey === configKeyBeforeCollection &&
+          configKeyBeforeCollection === getRuntimeConfigHealthKey()
+        ) {
+          return prepared;
+        }
+      }
+    };
+    const prepared = await collectPublishedSnapshot();
+    const { configKey, snapshot: snap } = prepared;
     if (
       strength === "probe" &&
       state.inFlight.passive &&
@@ -171,6 +245,7 @@ export async function refreshGatewayHealthSnapshot(opts?: {
     if (!includeSensitive && generation > state.committedGeneration) {
       state.committedGeneration = generation;
       healthCache = snap;
+      healthCacheConfigKey = configKey;
       healthVersion += 1;
       if (broadcastHealthUpdate) {
         broadcastHealthUpdate(snap);

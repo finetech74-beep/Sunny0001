@@ -11,6 +11,7 @@ import {
   GATEWAY_HEALTH_REACHABLE_LINE,
 } from "./gateway-health-auth-diagnostic.js";
 import { formatHealthCheckFailure } from "./health-format.js";
+import { formatRuntimeConfigHealthLine } from "./health-runtime-config.js";
 import type { HealthSummary } from "./health.js";
 import {
   formatConfigReloadHealthLine,
@@ -742,6 +743,73 @@ describe("healthCommand", () => {
       [GATEWAY_HEALTH_REACHABLE_LINE],
       [GATEWAY_HEALTH_CREDENTIALS_REQUIRED_MESSAGE],
     ]);
+  });
+});
+
+describe("formatRuntimeConfigHealthLine", () => {
+  it("returns null when runtimeConfig is absent or state is ok", () => {
+    const summary = createHealthSummary({
+      channels: {},
+      channelOrder: [],
+      channelLabels: {},
+    });
+    expect(formatRuntimeConfigHealthLine(summary)).toBeNull();
+
+    summary.runtimeConfig = { state: "ok", liveDefaultModel: "openai/gpt-5.5" };
+    expect(formatRuntimeConfigHealthLine(summary)).toBeNull();
+  });
+
+  it("renders the drift warning with paths and live/disk model labels", () => {
+    const summary = createHealthSummary({
+      channels: {},
+      channelOrder: [],
+      channelLabels: {},
+    });
+    summary.runtimeConfig = {
+      state: "drift",
+      driftPaths: ["gateway.auth"],
+      liveDefaultModel: "openai/gpt-5.5",
+      diskDefaultModel: "openai/gpt-5.5",
+      message: "Live gateway runtime config differs from disk.",
+    };
+
+    expect(formatRuntimeConfigHealthLine(summary)).toBe(
+      "Runtime config: warning (live gateway differs from disk for gateway.auth; restart required or pending; live=openai/gpt-5.5 disk=openai/gpt-5.5)",
+    );
+  });
+
+  it("renders unknown-state messages with a source-neutral prefix", () => {
+    const summary = createHealthSummary({
+      channels: {},
+      channelOrder: [],
+      channelLabels: {},
+    });
+    summary.runtimeConfig = {
+      state: "unknown",
+      message: "Disk config file not found at /tmp/openclaw.json.",
+    };
+
+    expect(formatRuntimeConfigHealthLine(summary)).toBe(
+      "Runtime config: warning (unknown source: Disk config file not found at /tmp/openclaw.json.)",
+    );
+
+    summary.runtimeConfig.message = "Runtime source config snapshot is unavailable.";
+    expect(formatRuntimeConfigHealthLine(summary)).toBe(
+      "Runtime config: warning (unknown source: Runtime source config snapshot is unavailable.)",
+    );
+  });
+
+  it("falls back to a generic reason when the unknown state has no message", () => {
+    const summary = createHealthSummary({
+      channels: {},
+      channelOrder: [],
+      channelLabels: {},
+    });
+    summary.runtimeConfig = { state: "unknown" };
+
+    expect(formatRuntimeConfigHealthLine(summary)).toBe(
+      "Runtime config: warning (unknown source: config source unavailable)",
+    );
   });
 });
 

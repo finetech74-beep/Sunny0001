@@ -32,6 +32,7 @@ import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-l
 import { bumpSkillsSnapshotVersion } from "../skills/runtime/refresh-state.js";
 import { createConfigAppliedRevisionTracker } from "./config-applied-revision.js";
 import { diffConfigPaths, diffGatewayReloadPaths } from "./config-diff.js";
+import { bumpConfigReloadObservedGeneration } from "./config-reload-observed.js";
 import {
   buildGatewayReloadPlan,
   isNoopGatewayReloadPlan,
@@ -1073,6 +1074,9 @@ export function startGatewayConfigReloader(opts: {
         opts.log.error(`config reload failed: ${String(err)}`);
       }
     } finally {
+      // Publish only completed observations. Bumping before the snapshot read
+      // could let health cache a transient file state under the final key.
+      bumpConfigReloadObservedGeneration();
       running = false;
       if (pending) {
         pending = false;

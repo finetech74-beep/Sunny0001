@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import nodePath from "node:path";
 import chokidar from "chokidar";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../test/helpers/promise.js";
 import type { ChannelPlugin } from "../channels/plugins/types.js";
 import { prepareConfigRuntimeEnv } from "../config/config-env-vars.js";
 import { fingerprintConfigSnapshotAuthoredConfig } from "../config/config-journal-snapshot.js";
@@ -28,6 +29,7 @@ import {
 } from "../skills/runtime/refresh-state.js";
 import { createTestRegistry } from "../test-utils/channel-plugins.js";
 import { diffConfigPaths, diffGatewayReloadPaths } from "./config-diff.js";
+import { getConfigReloadObservedGeneration } from "./config-reload-observed.js";
 import {
   buildGatewayReloadPlan,
   type ChannelKind,
@@ -1732,12 +1734,38 @@ describe("startGatewayConfigReloader", () => {
       makeSnapshot({ config: nextConfig, hash: "mode-off-write" }),
     );
     const harness = createReloaderHarness(readSnapshot, { initialConfig });
+    const observedGeneration = getConfigReloadObservedGeneration();
 
     await flushWatcherChange(harness);
 
     expect(harness.onHotReload).not.toHaveBeenCalled();
     expect(harness.onRestart).not.toHaveBeenCalled();
     expect(harness.onConfigCandidateCommitted).toHaveBeenCalledOnce();
+    expect(getConfigReloadObservedGeneration()).toBeGreaterThan(observedGeneration);
+    await harness.reloader.stop();
+  });
+
+  it("advances the observation generation only after the snapshot read completes", async () => {
+    const initialConfig: OpenClawConfig = { gateway: { reload: { mode: "off" } } };
+    const nextConfig: OpenClawConfig = {
+      gateway: { reload: { mode: "off" } },
+      ui: { prefs: { themeMode: "dark" } },
+    };
+    const snapshot = createDeferred<ConfigFileSnapshot>();
+    const readSnapshot = vi.fn(() => snapshot.promise);
+    const harness = createReloaderHarness(readSnapshot, { initialConfig });
+    const observedGeneration = getConfigReloadObservedGeneration();
+
+    harness.watcher.emit("change");
+    await vi.runOnlyPendingTimersAsync();
+
+    expect(readSnapshot).toHaveBeenCalledOnce();
+    expect(getConfigReloadObservedGeneration()).toBe(observedGeneration);
+
+    snapshot.resolve(makeSnapshot({ config: nextConfig, hash: "completed-observation" }));
+    await vi.runAllTimersAsync();
+
+    expect(getConfigReloadObservedGeneration()).toBeGreaterThan(observedGeneration);
     await harness.reloader.stop();
   });
 
@@ -2993,6 +3021,50 @@ describe("startGatewayConfigReloader", () => {
     expect(log.error).not.toHaveBeenCalled();
 
     await reloader.stop();
+  });
+
+  it("honors model runtime restart write intent in hot mode", async () => {
+    const previousConfig: OpenClawConfig = {
+      gateway: { reload: { mode: "hot" } },
+      agents: { defaults: { model: "openai-codex/gpt-5.5" } },
+    };
+    const nextConfig: OpenClawConfig = {
+      gateway: { reload: { mode: "hot" } },
+      agents: { defaults: { model: "openai/gpt-5.5" } },
+    };
+    const readSnapshot = vi.fn<() => Promise<ConfigFileSnapshot>>().mockResolvedValueOnce(
+      makeSnapshot({
+        sourceConfig: nextConfig,
+        runtimeConfig: nextConfig,
+        config: nextConfig,
+        hash: "hot-model-restart",
+      }),
+    );
+    const harness = createReloaderHarness(readSnapshot, {
+      initialConfig: previousConfig,
+      initialCompareConfig: previousConfig,
+    });
+
+    harness.emitWrite({
+      configPath: "/tmp/openclaw.json",
+      sourceConfig: nextConfig,
+      runtimeConfig: nextConfig,
+      persistedHash: "hot-model-restart",
+      revision: 1,
+      fingerprint: "runtime-hot-model-restart",
+      sourceFingerprint: "source-hot-model-restart",
+      writtenAtMs: Date.now(),
+      afterWrite: { mode: "restart", reason: "model/provider runtime changed" },
+    });
+    await vi.runOnlyPendingTimersAsync();
+
+    expect(harness.onHotReload).not.toHaveBeenCalled();
+    const [plan, restartConfig] = getOnlyRestartCall(harness);
+    expect(plan.restartGateway).toBe(true);
+    expect(plan.restartReasons).toEqual(["model/provider runtime changed"]);
+    expect(restartConfig).toBe(nextConfig);
+
+    await harness.reloader.stop();
   });
 
   it("skips invalid external config edits without recovery", async () => {
