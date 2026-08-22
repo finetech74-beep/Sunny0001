@@ -3,10 +3,13 @@ package ai.openclaw.app.ui.chat
 import ai.openclaw.app.GatewayAgentSummary
 import ai.openclaw.app.PendingAssistantAutoSend
 import ai.openclaw.app.chat.ChatComposerOwner
+import ai.openclaw.app.chat.ChatFullMessageLoadResult
+import ai.openclaw.app.chat.ChatMessage
 import ai.openclaw.app.chat.ChatMessageContent
 import ai.openclaw.app.chat.ChatSessionEntry
 import ai.openclaw.app.chat.SessionBranch
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -214,4 +217,136 @@ class ChatScreenTest {
       ),
     )
   }
+
+  @Test
+  fun assistantDisclosureCachesLoadedMessageAcrossCollapseAndReexpand() =
+    runTest {
+      val store = ChatAssistantMessageDisclosureStore()
+      val key = assistantDisclosureKey(messageId = "message-long")
+      val fullMessage = assistantMessage("complete response")
+      var loads = 0
+      val load =
+        suspend {
+          loads += 1
+          ChatFullMessageLoadResult.Loaded(fullMessage)
+        }
+
+      store.toggle(key, load)
+      assertEquals(
+        AssistantMessageDisclosureState.Loaded(fullMessage, expanded = true),
+        store.state(key),
+      )
+      store.toggle(key, load)
+      assertEquals(
+        AssistantMessageDisclosureState.Loaded(fullMessage, expanded = false),
+        store.state(key),
+      )
+      store.toggle(key, load)
+
+      assertEquals(1, loads)
+      assertEquals(
+        AssistantMessageDisclosureState.Loaded(fullMessage, expanded = true),
+        store.state(key),
+      )
+    }
+
+  @Test
+  fun assistantDisclosureFailureRemainsRetryable() =
+    runTest {
+      val store = ChatAssistantMessageDisclosureStore()
+      val key = assistantDisclosureKey(messageId = "message-long")
+      val fullMessage = assistantMessage("recovered response")
+      var loads = 0
+      val load =
+        suspend {
+          loads += 1
+          if (loads == 1) ChatFullMessageLoadResult.RetryableFailure else ChatFullMessageLoadResult.Loaded(fullMessage)
+        }
+
+      store.toggle(key, load)
+      assertEquals(AssistantMessageDisclosureState.Error, store.state(key))
+      store.toggle(key, load)
+
+      assertEquals(2, loads)
+      assertEquals(
+        AssistantMessageDisclosureState.Loaded(fullMessage, expanded = true),
+        store.state(key),
+      )
+    }
+
+  @Test
+  fun assistantDisclosureDoesNotCrossGatewaySessionAgentOrReconnectScope() =
+    runTest {
+      val store = ChatAssistantMessageDisclosureStore()
+      val original = assistantDisclosureKey(messageId = "same-message")
+      store.toggle(original) { ChatFullMessageLoadResult.Loaded(assistantMessage("gateway-a response")) }
+
+      assertTrue(store.state(original) is AssistantMessageDisclosureState.Loaded)
+      assertNull(store.state(original.copy(owner = original.owner.copy(gatewayId = "gateway-b"))))
+      assertNull(store.state(original.copy(owner = original.owner.copy(sessionKey = "session-b"))))
+      assertNull(store.state(original.copy(owner = original.owner.copy(agentId = "agent-b"))))
+      assertNull(store.state(original.copy(owner = original.owner.copy(connectionRevision = 2L))))
+
+      store.clear()
+      assertNull(store.state(original))
+    }
+
+  @Test
+  fun assistantDisclosureUnavailableReasonIsTerminal() =
+    runTest {
+      val store = ChatAssistantMessageDisclosureStore()
+      val key = assistantDisclosureKey(messageId = "message-long")
+      var loads = 0
+      val load =
+        suspend {
+          loads += 1
+          ChatFullMessageLoadResult.Unavailable(ChatFullMessageLoadResult.UnavailableReason.Oversized)
+        }
+
+      store.toggle(key, load)
+      assertEquals(
+        AssistantMessageDisclosureState.Unavailable(ChatFullMessageLoadResult.UnavailableReason.Oversized),
+        store.state(key),
+      )
+      store.toggle(key, load)
+
+      assertEquals(1, loads)
+    }
+
+  @Test
+  fun assistantDisclosureRequiresGatewayMethodSupport() {
+    val preview =
+      ChatMessage(
+        id = "preview",
+        role = "assistant",
+        content = listOf(ChatMessageContent(text = "truncated response")),
+        timestampMs = null,
+        entryId = "message-long",
+        isTruncated = true,
+      )
+
+    assertNull(assistantDisclosureMessageId(preview, supported = false))
+    assertEquals("message-long", assistantDisclosureMessageId(preview, supported = true))
+  }
+
+  private fun assistantMessage(text: String): ChatMessage =
+    ChatMessage(
+      id = "full-message",
+      role = "assistant",
+      content = listOf(ChatMessageContent(text = text)),
+      timestampMs = null,
+      entryId = "message-long",
+    )
+
+  private fun assistantDisclosureKey(messageId: String): ChatAssistantMessageDisclosureKey =
+    ChatAssistantMessageDisclosureKey(
+      owner =
+        ChatAssistantMessageDisclosureOwner(
+          gatewayId = "gateway-a",
+          connectionRevision = 1L,
+          sessionKey = "session-a",
+          agentId = "agent-a",
+        ),
+      messageId = messageId,
+    )
 }

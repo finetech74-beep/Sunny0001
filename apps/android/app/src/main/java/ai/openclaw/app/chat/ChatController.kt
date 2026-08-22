@@ -4,6 +4,7 @@ import ai.openclaw.app.GatewayModelSummary
 import ai.openclaw.app.gateway.GatewayLoadedImage
 import ai.openclaw.app.gateway.GatewayLoadedMedia
 import ai.openclaw.app.gateway.GatewayMediaKind
+import ai.openclaw.app.gateway.GatewayMethod
 import ai.openclaw.app.gateway.GatewayRequestDefinitiveFailure
 import ai.openclaw.app.gateway.GatewayRequestNotEnqueued
 import ai.openclaw.app.gateway.GatewayRequestOutcomeUnknown
@@ -59,6 +60,9 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val SESSION_LIST_FETCH_LIMIT = 200
 private val QUESTION_REFRESH_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L)
 private val SWARM_REFRESH_RETRY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L)
+private const val FULL_CHAT_MESSAGE_MAX_CHARS = 500_000
+private const val LEGACY_CHAT_HISTORY_TEXT_MAX_CHARS = 8_000
+private const val TRUNCATED_CHAT_HISTORY_SUFFIX = "\n...(truncated)..."
 private const val WEAR_AGENT_PULSE_SWARM_MAX_ROWS = 1_000
 private const val WEAR_AGENT_PULSE_SWARM_FETCH_LIMIT = WEAR_AGENT_PULSE_SWARM_MAX_ROWS + 1
 private const val WEAR_AGENT_PULSE_DIRECT_CHILDREN_GROUP = "__wear_agent_pulse_direct_children__"
@@ -66,6 +70,13 @@ private const val SUBAGENT_ACTIVITY_RETENTION_MS = 60_000L
 private const val SESSION_EDITOR_MAX_BASE64_CHARS = ((OUTBOX_MAX_COMMAND_ATTACHMENT_BYTES + 2) / 3) * 4
 private val MANAGED_MEDIA_PATH_REGEX =
   Regex("^/api/chat/media/outgoing/[^/]+/([0-9a-fA-F-]{36})/full(?:\\?.*)?$")
+
+private fun isLegacyTruncatedChatHistoryText(text: String): Boolean {
+  // Released gateways clipped Android previews at 8,000 UTF-16 units before appending the marker.
+  // A surrogate-safe cut may remove one unit; short quoted markers remain ordinary text.
+  return text.length >= LEGACY_CHAT_HISTORY_TEXT_MAX_CHARS + TRUNCATED_CHAT_HISTORY_SUFFIX.length - 1 &&
+    text.endsWith(TRUNCATED_CHAT_HISTORY_SUFFIX)
+}
 
 internal fun chatOutboxQueueFailureText(): NativeText = ChatController.queueFailureText()
 
@@ -109,6 +120,7 @@ class ChatController internal constructor(
   private val requestGateway: suspend (method: String, paramsJson: String?) -> String,
   private val requestGatewayWithTimeout: suspend (method: String, paramsJson: String?, timeoutMs: Long) -> String =
     { method, paramsJson, _ -> requestGateway(method, paramsJson) },
+  private val supportsChatMessageGet: () -> Boolean = { false },
   private val requestGatewayForGateway: suspend (gatewayId: String, method: String, paramsJson: String?) -> String =
     { _, method, paramsJson -> requestGateway(method, paramsJson) },
   private val gatewayAdvertisesMethod: (method: String) -> Boolean? = { null },
@@ -150,6 +162,7 @@ class ChatController internal constructor(
     scope: CoroutineScope,
     session: GatewaySession,
     json: Json,
+    supportsChatMessageGet: () -> Boolean = { false },
     transcriptCache: ChatTranscriptCache? = null,
     cacheScope: () -> ChatCacheScope? = { null },
     currentDefaultAgentId: () -> String? = { "main" },
@@ -167,6 +180,7 @@ class ChatController internal constructor(
     requestGatewayWithTimeout = { method, paramsJson, timeoutMs ->
       session.request(method, paramsJson, timeoutMs)
     },
+    supportsChatMessageGet = supportsChatMessageGet,
     requestGatewayForGateway = { gatewayId, method, paramsJson ->
       session.requestForEndpoint(gatewayId, method, paramsJson)
     },
@@ -1506,6 +1520,61 @@ class ChatController internal constructor(
         BranchRefreshPurpose.ReadOnly
       }
     return refreshSessionBranches(snapshot, previousState = previousState, purpose = purpose)
+  }
+
+  /** Loads the canonical row only when the current transcript identifies it as a truncated assistant preview. */
+  suspend fun loadFullAssistantMessage(entryId: String): ChatFullMessageLoadResult? {
+    val messageId = entryId.trim().takeIf { it.isNotEmpty() } ?: return null
+    val snapshot = currentSessionActionSnapshot(_sessionKey.value) ?: return null
+    val markedPreview =
+      _messages.value.any { message ->
+        message.fullAssistantMessageEntryId() == messageId
+      }
+    if (!markedPreview || !supportsChatMessageGet()) return null
+    val params =
+      buildJsonObject {
+        put("sessionKey", JsonPrimitive(snapshot.sessionKey))
+        put("agentId", JsonPrimitive(snapshot.ownerAgentId))
+        put("messageId", JsonPrimitive(messageId))
+        put("maxChars", JsonPrimitive(FULL_CHAT_MESSAGE_MAX_CHARS))
+      }
+    return try {
+      val root =
+        json
+          .parseToJsonElement(
+            requestGatewayBound(
+              snapshot.gatewayScope?.gatewayId,
+              GatewayMethod.ChatMessageGet.rawValue,
+              params.toString(),
+            ),
+          ).asObjectOrNull()
+      if (!isCurrentSessionAction(snapshot)) return null
+      when (root?.get("ok").asBooleanOrNull()) {
+        false -> {
+          val reason =
+            when (root?.get("unavailableReason").asStringOrNull()) {
+              "not_found" -> ChatFullMessageLoadResult.UnavailableReason.NotFound
+              "oversized" -> ChatFullMessageLoadResult.UnavailableReason.Oversized
+              "not_visible" -> ChatFullMessageLoadResult.UnavailableReason.NotVisible
+              else -> return ChatFullMessageLoadResult.RetryableFailure
+            }
+          ChatFullMessageLoadResult.Unavailable(reason)
+        }
+        true ->
+          root
+            ?.get("message")
+            .asObjectOrNull()
+            ?.let(::parseVisibleChatMessage)
+            ?.takeIf { it.role == "assistant" && !it.isTruncated }
+            ?.let { ChatFullMessageLoadResult.Loaded(it) }
+            ?: ChatFullMessageLoadResult.RetryableFailure
+        null -> ChatFullMessageLoadResult.RetryableFailure
+      }
+    } catch (err: CancellationException) {
+      throw err
+    } catch (_: Throwable) {
+      ChatFullMessageLoadResult.RetryableFailure
+    }
   }
 
   private fun currentSessionActionSnapshot(requestedSessionKey: String): SessionActionSnapshot? {
@@ -6522,19 +6591,7 @@ class ChatController internal constructor(
     val messages =
       array.mapNotNull { item ->
         val obj = item.asObjectOrNull() ?: return@mapNotNull null
-        val role = normalizeVisibleChatMessageRole(obj["role"].asStringOrNull()) ?: return@mapNotNull null
-        val content = parseChatMessageContents(obj)
-        val ts = obj["timestamp"].asLongOrNull()
-        ChatMessage(
-          id = UUID.randomUUID().toString(),
-          role = role,
-          content = content,
-          timestampMs = ts,
-          idempotencyKey = obj["idempotencyKey"].asStringOrNull(),
-          entryId = obj["__openclaw"].asObjectOrNull()?.get("id").asStringOrNull(),
-          provenance = parseChatMessageProvenance(obj["provenance"]),
-          transcriptMarker = parseChatTranscriptMarker(obj["__openclaw"]),
-        )
+        parseVisibleChatMessage(obj)
       }
 
     return ChatHistory(
@@ -6564,6 +6621,26 @@ class ChatController internal constructor(
       id = obj["id"].asJsonStringOrNull(),
       tokensBefore = obj["tokensBefore"].asJsonNumberOrNull(),
       tokensAfter = obj["tokensAfter"].asJsonNumberOrNull(),
+    )
+  }
+
+  private fun parseVisibleChatMessage(obj: JsonObject): ChatMessage? {
+    val role = normalizeVisibleChatMessageRole(obj["role"].asStringOrNull()) ?: return null
+    val metadata = obj["__openclaw"].asObjectOrNull()
+    val content = parseChatMessageContents(obj)
+    return ChatMessage(
+      id = UUID.randomUUID().toString(),
+      role = role,
+      content = content,
+      timestampMs = obj["timestamp"].asLongOrNull(),
+      idempotencyKey = obj["idempotencyKey"].asStringOrNull(),
+      entryId = metadata?.get("id").asStringOrNull(),
+      provenance = parseChatMessageProvenance(obj["provenance"]),
+      transcriptMarker = parseChatTranscriptMarker(metadata),
+      isMessageToolMirror = obj["openclawMessageToolMirror"].asObjectOrNull() != null,
+      isTruncated =
+        metadata?.get("truncated").asBooleanOrNull() == true ||
+          (role == "assistant" && content.any { it.text?.let(::isLegacyTruncatedChatHistoryText) == true }),
     )
   }
 

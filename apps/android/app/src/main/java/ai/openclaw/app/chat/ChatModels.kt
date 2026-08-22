@@ -31,7 +31,31 @@ data class ChatMessage(
   val entryId: String? = null,
   val provenance: ChatMessageProvenance? = null,
   val transcriptMarker: ChatTranscriptMarker? = null,
+  /** True when chat.history projected this row as a bounded preview. */
+  val isTruncated: Boolean = false,
+  /** True for a synthetic visible reply mirrored from a message tool call. */
+  val isMessageToolMirror: Boolean = false,
 )
+
+internal fun ChatMessage.fullAssistantMessageEntryId(): String? = entryId?.takeIf { role == "assistant" && isTruncated && !isMessageToolMirror }
+
+sealed interface ChatFullMessageLoadResult {
+  data class Loaded(
+    val message: ChatMessage,
+  ) : ChatFullMessageLoadResult
+
+  data class Unavailable(
+    val reason: UnavailableReason,
+  ) : ChatFullMessageLoadResult
+
+  data object RetryableFailure : ChatFullMessageLoadResult
+
+  enum class UnavailableReason {
+    NotFound,
+    Oversized,
+    NotVisible,
+  }
+}
 
 data class ChatMessageProvenance(
   val kind: String,

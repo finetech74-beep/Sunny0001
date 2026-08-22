@@ -8,6 +8,7 @@ import ai.openclaw.app.chat.ChatCommandEntry
 import ai.openclaw.app.chat.ChatCommandOutbox
 import ai.openclaw.app.chat.ChatComposerOwner
 import ai.openclaw.app.chat.ChatController
+import ai.openclaw.app.chat.ChatFullMessageLoadResult
 import ai.openclaw.app.chat.ChatMessage
 import ai.openclaw.app.chat.ChatOutboxItem
 import ai.openclaw.app.chat.ChatPendingToolCall
@@ -1262,6 +1263,10 @@ class NodeRuntime private constructor(
   val skillsErrorText: StateFlow<String?> = _skillsErrorText.resolveOptionalNativeText()
   private val _clawHubSkillMethodsAvailable = MutableStateFlow(false)
   val clawHubSkillMethodsAvailable: StateFlow<Boolean> = _clawHubSkillMethodsAvailable.asStateFlow()
+  private val _chatMessageGetAvailable = MutableStateFlow(false)
+  val chatMessageGetAvailable: StateFlow<Boolean> = _chatMessageGetAvailable.asStateFlow()
+  private val _chatMessageGetScopeRevision = MutableStateFlow(0L)
+  val chatMessageGetScopeRevision: StateFlow<Long> = _chatMessageGetScopeRevision.asStateFlow()
   private val systemAgentChatSupported = MutableStateFlow<Boolean?>(null)
   private val _skillMutationKeys = MutableStateFlow<Set<String>>(emptySet())
   val skillMutationKeys: StateFlow<Set<String>> = _skillMutationKeys.asStateFlow()
@@ -1322,8 +1327,8 @@ class NodeRuntime private constructor(
   private val resolvedExecApprovalIds = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
   private val pendingExecApprovalWrites = mutableMapOf<String, PendingExecApprovalWrite>()
 
-  // Each hello pins one approval RPC family. The epoch prevents an old socket's
-  // response from publishing into a replacement socket on the same stable endpoint.
+  // Each hello pins negotiated methods. The epoch prevents state from an old socket
+  // from crossing a reconnect to the same stable endpoint.
   private val gatewayMethodsLock = Any()
   private var gatewayApprovalRpcFamily = GatewayApprovalRpcFamily.Unavailable
   private var gatewayAdvertisedMethods: Set<String>? = null
@@ -1915,6 +1920,7 @@ class NodeRuntime private constructor(
           scope = scope,
           session = operatorSession,
           json = json,
+          supportsChatMessageGet = { chatMessageGetAvailable.value },
           transcriptCache = chatTranscriptCache,
           cacheScope = ::chatCacheScope,
           currentDefaultAgentId = { gatewayDefaultAgentId.value },
@@ -4979,6 +4985,8 @@ class NodeRuntime private constructor(
 
   suspend fun forkChatAtEntry(entryId: String): SessionForkResult? = chat.forkSessionAtEntry(chatSessionKey.value, entryId)
 
+  suspend fun loadFullAssistantMessage(entryId: String): ChatFullMessageLoadResult? = chat.loadFullAssistantMessage(entryId)
+
   suspend fun refreshChatSessionBranches(): Boolean = chat.refreshSessionBranches()
 
   suspend fun switchChatSessionBranch(leafEntryId: String): Boolean = chat.switchSessionBranch(chatSessionKey.value, leafEntryId)
@@ -7404,9 +7412,11 @@ class NodeRuntime private constructor(
       gatewayAdvertisedMethods = methods
       gatewayApprovalRpcFamily = selectGatewayApprovalRpcFamily(advertisedMethods)
       _clawHubSkillMethodsAvailable.value = supportsClawHubSkillManagement(advertisedMethods)
+      _chatMessageGetAvailable.value = GatewayMethod.ChatMessageGet.rawValue in advertisedMethods
       _desktopObserveAvailable.value = GatewayMethod.DesktopObserve.rawValue in advertisedMethods
       systemAgentChatSupported.value = GatewayMethod.OpenclawChat.rawValue in advertisedMethods
       gatewayMethodsEpoch += 1
+      _chatMessageGetScopeRevision.value = gatewayMethodsEpoch
     }
   }
 

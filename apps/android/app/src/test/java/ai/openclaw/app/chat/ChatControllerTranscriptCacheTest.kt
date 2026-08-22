@@ -1,5 +1,6 @@
 package ai.openclaw.app.chat
 
+import ai.openclaw.app.ui.chat.assistantDisclosureMessageId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -9,6 +10,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -18,6 +20,7 @@ class ChatControllerTranscriptCacheTest {
 
   private fun CoroutineScope.createCachedController(
     cache: ChatTranscriptCache,
+    supportsChatMessageGet: () -> Boolean = { true },
     cacheScope: () -> ChatCacheScope? = { gatewayScope },
     currentDefaultAgentId: () -> String? = { "main" },
     currentDefaultAgentRevision: () -> Long = { 0L },
@@ -26,6 +29,7 @@ class ChatControllerTranscriptCacheTest {
     requestGateway: suspend (method: String, paramsJson: String?) -> String,
   ): ChatController =
     createChatController(
+      supportsChatMessageGet = supportsChatMessageGet,
       transcriptCache = cache,
       cacheScope = cacheScope,
       currentDefaultAgentId = currentDefaultAgentId,
@@ -1215,5 +1219,239 @@ class ChatControllerTranscriptCacheTest {
       advanceUntilIdle()
 
       assertEquals(GatewayDefaultAgentOwner("gateway-a", "agent-a"), controller.composerDefaultAgentOwner.value)
+    }
+
+  @Test
+  fun truncatedAssistantMessageLoadsFullContentForItsCurrentOwner() =
+    runTest {
+      val cache = FakeTranscriptCache()
+      val requests = mutableListOf<Pair<String, String?>>()
+      val legacyPreview = "p".repeat(8_000) + "\\n...(truncated)..."
+      val controller =
+        createCachedController(cache) { method, paramsJson ->
+          requests += method to paramsJson
+          when (method) {
+            "chat.history" ->
+              """
+              {
+                "sessionId": "session-global",
+                "messages": [{
+                  "role": "assistant",
+                  "content": "$legacyPreview",
+                  "__openclaw": {"id": "message-long"}
+                }]
+              }
+              """.trimIndent()
+            "chat.message.get" ->
+              """
+              {
+                "ok": true,
+                "message": {
+                  "role": "assistant",
+                  "content": "complete assistant response",
+                  "__openclaw": {"id": "message-long"}
+                }
+              }
+              """.trimIndent()
+            else -> "{}"
+          }
+        }
+
+      controller.load("global", ownerAgentId = "work")
+      advanceUntilIdle()
+
+      val preview = controller.messages.value.single()
+      assertTrue(preview.isTruncated)
+      val full =
+        controller.loadFullAssistantMessage("message-long") as ChatFullMessageLoadResult.Loaded
+
+      assertEquals(
+        "complete assistant response",
+        full.message.content
+          .single()
+          .text,
+      )
+      val params = requests.single { it.first == "chat.message.get" }.second.orEmpty()
+      assertTrue(params.contains("\"sessionKey\":\"global\""))
+      assertTrue(params.contains("\"agentId\":\"work\""))
+      assertTrue(params.contains("\"messageId\":\"message-long\""))
+      assertTrue(params.contains("\"maxChars\":500000"))
+    }
+
+  @Test
+  fun truncatedMessageToolMirrorDoesNotOfferFullContentDisclosure() =
+    runTest {
+      val controller =
+        createCachedController(FakeTranscriptCache()) { method, _ ->
+          when (method) {
+            "chat.history" ->
+              """
+              {
+                "sessionId": "session-global",
+                "messages": [{
+                  "role": "assistant",
+                  "content": "mirrored preview\n...(truncated)...",
+                  "openclawMessageToolMirror": {"toolName": "message", "toolCallId": "call-1"},
+                  "__openclaw": {"id": "message-source", "truncated": true}
+                }]
+              }
+              """.trimIndent()
+            else -> "{}"
+          }
+        }
+
+      controller.load("global", ownerAgentId = "work")
+      advanceUntilIdle()
+
+      val mirror = controller.messages.value.single()
+      assertTrue(mirror.isTruncated)
+      assertNull(assistantDisclosureMessageId(mirror, supported = true))
+    }
+
+  @Test
+  fun stillTruncatedFullMessageRemainsRetryable() =
+    runTest {
+      val controller =
+        createCachedController(FakeTranscriptCache()) { method, _ ->
+          when (method) {
+            "chat.history" ->
+              """
+              {
+                "sessionId": "session-global",
+                "messages": [{
+                  "role": "assistant",
+                  "content": "preview\n...(truncated)...",
+                  "__openclaw": {"id": "message-long", "truncated": true}
+                }]
+              }
+              """.trimIndent()
+            "chat.message.get" ->
+              """
+              {
+                "ok": true,
+                "message": {
+                  "role": "assistant",
+                  "content": "bounded full response\n...(truncated)...",
+                  "__openclaw": {"id": "message-long", "truncated": true}
+                }
+              }
+              """.trimIndent()
+            else -> "{}"
+          }
+        }
+
+      controller.load("global", ownerAgentId = "work")
+      advanceUntilIdle()
+
+      assertEquals(
+        ChatFullMessageLoadResult.RetryableFailure,
+        controller.loadFullAssistantMessage("message-long"),
+      )
+    }
+
+  @Test
+  fun oversizedFullMessagePreservesATerminalOutcome() =
+    runTest {
+      val controller =
+        createCachedController(FakeTranscriptCache()) { method, _ ->
+          when (method) {
+            "chat.history" ->
+              """
+              {
+                "sessionId": "session-global",
+                "messages": [{
+                  "role": "assistant",
+                  "content": "preview\n...(truncated)...",
+                  "__openclaw": {"id": "message-long", "truncated": true}
+                }]
+              }
+              """.trimIndent()
+            "chat.message.get" ->
+              """{"ok":false,"unavailableReason":"oversized"}"""
+            else -> "{}"
+          }
+        }
+
+      controller.load("global", ownerAgentId = "work")
+      advanceUntilIdle()
+
+      assertEquals(
+        ChatFullMessageLoadResult.Unavailable(ChatFullMessageLoadResult.UnavailableReason.Oversized),
+        controller.loadFullAssistantMessage("message-long"),
+      )
+    }
+
+  @Test
+  fun shortAssistantMessageEndingInLegacyMarkerDoesNotRequestFullContent() =
+    runTest {
+      val cache = FakeTranscriptCache()
+      val requests = mutableListOf<Pair<String, String?>>()
+      val controller =
+        createCachedController(cache) { method, paramsJson ->
+          requests += method to paramsJson
+          when (method) {
+            "chat.history" ->
+              """
+              {
+                "sessionId": "session-global",
+                "messages": [{
+                  "role": "assistant",
+                  "content": "The historical marker is quoted below:\n...(truncated)...",
+                  "__openclaw": {"id": "message-complete"}
+                }]
+              }
+              """.trimIndent()
+            else -> "{}"
+          }
+        }
+
+      controller.load("global", ownerAgentId = "work")
+      advanceUntilIdle()
+
+      assertFalse(
+        controller.messages.value
+          .single()
+          .isTruncated,
+      )
+      assertNull(controller.loadFullAssistantMessage("message-complete"))
+      assertFalse(requests.any { it.first == "chat.message.get" })
+    }
+
+  @Test
+  fun markedAssistantMessageDoesNotRequestFullContentWhenGatewayMethodSupportIsRevoked() =
+    runTest {
+      val cache = FakeTranscriptCache()
+      val requests = mutableListOf<Pair<String, String?>>()
+      var supportsChatMessageGet = true
+      val controller =
+        createCachedController(cache, supportsChatMessageGet = { supportsChatMessageGet }) { method, paramsJson ->
+          requests += method to paramsJson
+          when (method) {
+            "chat.history" ->
+              """
+              {
+                "sessionId": "session-global",
+                "messages": [{
+                  "role": "assistant",
+                  "content": "preview\n...(truncated)...",
+                  "__openclaw": {"id": "message-long", "truncated": true}
+                }]
+              }
+              """.trimIndent()
+            else -> "{}"
+          }
+        }
+
+      controller.load("global", ownerAgentId = "work")
+      advanceUntilIdle()
+
+      assertTrue(
+        controller.messages.value
+          .single()
+          .isTruncated,
+      )
+      supportsChatMessageGet = false
+      assertNull(controller.loadFullAssistantMessage("message-long"))
+      assertFalse(requests.any { it.first == "chat.message.get" })
     }
 }

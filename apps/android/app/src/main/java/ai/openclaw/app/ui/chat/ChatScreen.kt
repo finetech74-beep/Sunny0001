@@ -12,6 +12,7 @@ import ai.openclaw.app.SHARED_VIDEO_MIME_TYPES
 import ai.openclaw.app.chat.ChatCommandEntry
 import ai.openclaw.app.chat.ChatComposerOwner
 import ai.openclaw.app.chat.ChatDiffStat
+import ai.openclaw.app.chat.ChatFullMessageLoadResult
 import ai.openclaw.app.chat.ChatMessage
 import ai.openclaw.app.chat.ChatMessageContent
 import ai.openclaw.app.chat.ChatOutboxItem
@@ -31,6 +32,7 @@ import ai.openclaw.app.chat.MessageSpeechState
 import ai.openclaw.app.chat.SessionBranch
 import ai.openclaw.app.chat.VoiceNoteRecorderState
 import ai.openclaw.app.chat.chatOutboxQueueFailureText
+import ai.openclaw.app.chat.fullAssistantMessageEntryId
 import ai.openclaw.app.chat.questionsForSession
 import ai.openclaw.app.chat.resolveChatComposerOwner
 import ai.openclaw.app.chat.resolveGatewayDefaultAgentId
@@ -142,6 +144,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -270,6 +273,74 @@ internal fun shouldUseUserMessageDisclosure(
     content.all { it.type == "text" } &&
     ChatUserMessageDisclosurePolicy.collapsedPreview(chatMessagePlainText(content)) != null
 
+internal sealed interface AssistantMessageDisclosureState {
+  data object Loading : AssistantMessageDisclosureState
+
+  data object Error : AssistantMessageDisclosureState
+
+  data class Unavailable(
+    val reason: ChatFullMessageLoadResult.UnavailableReason,
+  ) : AssistantMessageDisclosureState
+
+  data class Loaded(
+    val message: ChatMessage,
+    val expanded: Boolean,
+  ) : AssistantMessageDisclosureState
+}
+
+internal data class ChatAssistantMessageDisclosureOwner(
+  val gatewayId: String?,
+  val connectionRevision: Long,
+  val sessionKey: String,
+  val agentId: String,
+)
+
+internal data class ChatAssistantMessageDisclosureKey(
+  val owner: ChatAssistantMessageDisclosureOwner,
+  val messageId: String,
+)
+
+internal class ChatAssistantMessageDisclosureStore {
+  private val states = mutableStateMapOf<ChatAssistantMessageDisclosureKey, AssistantMessageDisclosureState>()
+
+  fun state(key: ChatAssistantMessageDisclosureKey): AssistantMessageDisclosureState? = states[key]
+
+  fun clear() = states.clear()
+
+  suspend fun toggle(
+    key: ChatAssistantMessageDisclosureKey,
+    load: suspend () -> ChatFullMessageLoadResult?,
+  ) {
+    when (val current = states[key]) {
+      is AssistantMessageDisclosureState.Loaded -> {
+        states[key] = current.copy(expanded = !current.expanded)
+        return
+      }
+      AssistantMessageDisclosureState.Loading -> return
+      // Gateway unavailability is stable for this stored row; retrying cannot recover it.
+      is AssistantMessageDisclosureState.Unavailable -> return
+      AssistantMessageDisclosureState.Error, null -> Unit
+    }
+
+    states[key] = AssistantMessageDisclosureState.Loading
+    states[key] =
+      try {
+        when (val result = load()) {
+          is ChatFullMessageLoadResult.Loaded ->
+            AssistantMessageDisclosureState.Loaded(result.message, expanded = true)
+          is ChatFullMessageLoadResult.Unavailable ->
+            AssistantMessageDisclosureState.Unavailable(result.reason)
+          ChatFullMessageLoadResult.RetryableFailure, null -> AssistantMessageDisclosureState.Error
+        }
+      } catch (err: CancellationException) {
+        states.remove(key)
+        throw err
+      } catch (_: Throwable) {
+        AssistantMessageDisclosureState.Error
+      }
+  }
+}
+
 /** Full chat surface that wires MainViewModel state to messages, attachments, voice, and composer actions. */
 @Composable
 fun ChatScreen(
@@ -283,6 +354,8 @@ fun ChatScreen(
   onOpenGatewaySettings: () -> Unit,
 ) {
   val messages by viewModel.chatMessages.collectAsState()
+  val chatMessageGetAvailable by viewModel.chatMessageGetAvailable.collectAsState()
+  val chatMessageGetScopeRevision by viewModel.chatMessageGetScopeRevision.collectAsState()
   val transcriptAnchor by viewModel.chatTranscriptAnchor.collectAsState()
   val historyLoading by viewModel.chatHistoryLoading.collectAsState()
   val errorText by viewModel.chatError.collectAsState()
@@ -714,7 +787,10 @@ fun ChatScreen(
     }
 
     ChatMessageList(
+      gatewayId = activeGatewayStableId,
+      connectionRevision = chatMessageGetScopeRevision,
       sessionKey = sessionKey,
+      sessionAgentId = activeAgentId,
       session = activeSession,
       messages = messages,
       transcriptAnchor = transcriptAnchor,
@@ -779,6 +855,8 @@ fun ChatScreen(
           )
         }
       },
+      assistantMessageDisclosureSupported = chatMessageGetAvailable,
+      loadFullAssistantMessage = viewModel::loadFullAssistantMessage,
       speechState = messageSpeechState,
       onToggleListen = viewModel::toggleChatMessageSpeech,
       inlineMediaPlaybackBlocked = inlineMediaPlaybackBlocked,
@@ -1291,7 +1369,10 @@ private fun HeaderIcon(
 
 @Composable
 private fun ChatMessageList(
+  gatewayId: String?,
+  connectionRevision: Long,
   sessionKey: String,
+  sessionAgentId: String,
   session: ChatSessionEntry?,
   messages: List<ChatMessage>,
   transcriptAnchor: ChatTranscriptAnchorState?,
@@ -1317,6 +1398,8 @@ private fun ChatMessageList(
   sessionActionsEnabled: Boolean,
   onRewindMessage: (String) -> Unit,
   onForkMessage: (String) -> Unit,
+  assistantMessageDisclosureSupported: Boolean,
+  loadFullAssistantMessage: suspend (String) -> ChatFullMessageLoadResult?,
   speechState: MessageSpeechState?,
   onToggleListen: (String, String) -> Unit,
   inlineMediaPlaybackBlocked: Boolean,
@@ -1369,6 +1452,21 @@ private fun ChatMessageList(
       timeline = timeline,
       historyLoading = historyLoading,
     )
+  val assistantDisclosureOwner =
+    remember(gatewayId, connectionRevision, sessionKey, sessionAgentId) {
+      ChatAssistantMessageDisclosureOwner(
+        gatewayId = gatewayId,
+        connectionRevision = connectionRevision,
+        sessionKey = sessionKey,
+        agentId = sessionAgentId,
+      )
+    }
+  val assistantDisclosureStore =
+    remember(assistantDisclosureOwner) { ChatAssistantMessageDisclosureStore() }
+  val disclosureScope = rememberCoroutineScope()
+  DisposableEffect(assistantDisclosureStore) {
+    onDispose(assistantDisclosureStore::clear)
+  }
   DisposableEffect(sessionKey, turnRecapResolver) {
     onDispose { turnRecapResolver.abandonActiveWatch(sessionKey) }
   }
@@ -1386,13 +1484,34 @@ private fun ChatMessageList(
     ) {
       itemsIndexed(items = timeline.items, key = { _, item -> chatTimelineItemKey(item) }) { _, item ->
         when (item) {
-          is ChatTimelineItem.Message ->
+          is ChatTimelineItem.Message -> {
+            val disclosureMessageId =
+              assistantDisclosureMessageId(
+                item.message,
+                supported = assistantMessageDisclosureSupported,
+              )
+            val disclosureKey =
+              disclosureMessageId?.let {
+                ChatAssistantMessageDisclosureKey(assistantDisclosureOwner, it)
+              }
             ChatBubble(
               messageId = item.message.id,
               entryId = item.message.entryId,
               role = item.message.role,
               live = false,
               content = item.message.content,
+              isTruncated = disclosureMessageId != null,
+              assistantDisclosureState = disclosureKey?.let(assistantDisclosureStore::state),
+              onToggleAssistantDisclosure =
+                disclosureKey?.let { key ->
+                  {
+                    disclosureScope.launch {
+                      assistantDisclosureStore.toggle(key) {
+                        loadFullAssistantMessage(key.messageId)
+                      }
+                    }
+                  }
+                },
               timestampMs = item.message.timestampMs,
               onReplyMessage = onReplyMessage,
               sessionActionsEnabled = sessionActionsEnabled,
@@ -1406,6 +1525,7 @@ private fun ChatMessageList(
               loadImageArtifact = loadImageArtifact,
               loadMediaArtifact = loadMediaArtifact,
             )
+          }
           is ChatTimelineItem.OutboxCommand ->
             ChatOutboxBubble(
               item = item.item,
@@ -1518,6 +1638,11 @@ private fun ChatMessageList(
     }
   }
 }
+
+internal fun assistantDisclosureMessageId(
+  message: ChatMessage,
+  supported: Boolean,
+): String? = if (supported) message.fullAssistantMessageEntryId() else null
 
 internal data class ChatWorkingRun(
   val clockKey: String,
@@ -1710,6 +1835,9 @@ internal fun ChatBubble(
   resolveInlineWidgetResource: suspend (String, ChatWidgetResource?) -> ChatWidgetResource?,
   loadImageArtifact: suspend (String) -> GatewayLoadedImage?,
   loadMediaArtifact: suspend (String, GatewayMediaKind, Boolean) -> GatewayLoadedMedia?,
+  isTruncated: Boolean = false,
+  assistantDisclosureState: AssistantMessageDisclosureState? = null,
+  onToggleAssistantDisclosure: (() -> Unit)? = null,
 ) {
   val normalizedRole = role.trim().lowercase(Locale.US)
   val isUser = normalizedRole == "user"
@@ -1726,8 +1854,14 @@ internal fun ChatBubble(
       else -> null
     }
   var visibleImageCount = 0
+  val visibleContent =
+    (assistantDisclosureState as? AssistantMessageDisclosureState.Loaded)
+      ?.takeIf { it.expanded }
+      ?.message
+      ?.content
+      ?: content
   val displayableContent =
-    content.filter { part ->
+    visibleContent.filter { part ->
       when (part.type) {
         "text" -> !part.text.isNullOrBlank()
         "image" -> {
@@ -1846,6 +1980,18 @@ internal fun ChatBubble(
               else -> Text(text = part.fileName ?: nativeString("Attachment"), style = ClawTheme.type.body, color = ClawTheme.colors.textMuted)
             }
           }
+          if (
+            normalizedRole == "assistant" &&
+            !live &&
+            isTruncated &&
+            entryId != null &&
+            onToggleAssistantDisclosure != null
+          ) {
+            ChatAssistantMessageDisclosure(
+              state = assistantDisclosureState,
+              onToggle = onToggleAssistantDisclosure,
+            )
+          }
           if (omittedImageCount > 0) {
             Text(
               text = nativeString("Additional images hidden: \${omittedImageCount}", omittedImageCount),
@@ -1874,6 +2020,41 @@ internal fun ChatBubble(
       }
     }
   }
+}
+
+@Composable
+private fun ChatAssistantMessageDisclosure(
+  state: AssistantMessageDisclosureState?,
+  onToggle: () -> Unit,
+) {
+  if (state is AssistantMessageDisclosureState.Unavailable) {
+    Text(
+      text =
+        when (state.reason) {
+          ChatFullMessageLoadResult.UnavailableReason.Oversized ->
+            nativeString("Full content is unavailable because the stored transcript entry is too large to return safely.")
+          ChatFullMessageLoadResult.UnavailableReason.NotVisible ->
+            nativeString("Full content is unavailable because this transcript entry has no visible chat projection.")
+          ChatFullMessageLoadResult.UnavailableReason.NotFound ->
+            nativeString("Full content is no longer available for this transcript entry.")
+        },
+      style = ClawTheme.type.body,
+      color = ClawTheme.colors.textMuted,
+    )
+    return
+  }
+  val label =
+    when (state) {
+      is AssistantMessageDisclosureState.Loaded -> if (state.expanded) nativeString("Close") else nativeString("View all")
+      AssistantMessageDisclosureState.Error -> nativeString("Retry")
+      AssistantMessageDisclosureState.Loading -> nativeString("Loading")
+      null -> nativeString("View all")
+    }
+  ChatDisclosureButton(
+    label = label,
+    enabled = state != AssistantMessageDisclosureState.Loading,
+    onClick = onToggle,
+  )
 }
 
 @Composable
@@ -1935,19 +2116,29 @@ private fun ChatUserMessageText(
 
   if (preview != null) {
     val toggleLabel = if (expanded) nativeString("Close") else nativeString("View all")
-    Surface(
-      onClick = onToggleExpanded,
-      shape = RoundedCornerShape(8.dp),
-      color = ClawTheme.colors.surfaceRaised.copy(alpha = 0.72f),
-      contentColor = ClawTheme.colors.textMuted,
-      border = BorderStroke(1.dp, ClawTheme.colors.border.copy(alpha = 0.6f)),
-    ) {
-      Text(
-        text = toggleLabel,
-        style = ClawTheme.type.body.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold),
-        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-      )
-    }
+    ChatDisclosureButton(label = toggleLabel, onClick = onToggleExpanded)
+  }
+}
+
+@Composable
+private fun ChatDisclosureButton(
+  label: String,
+  enabled: Boolean = true,
+  onClick: () -> Unit,
+) {
+  Surface(
+    onClick = onClick,
+    enabled = enabled,
+    shape = RoundedCornerShape(8.dp),
+    color = ClawTheme.colors.surfaceRaised.copy(alpha = 0.72f),
+    contentColor = ClawTheme.colors.textMuted,
+    border = BorderStroke(1.dp, ClawTheme.colors.border.copy(alpha = 0.6f)),
+  ) {
+    Text(
+      text = label,
+      style = ClawTheme.type.body.copy(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold),
+      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+    )
   }
 }
 
