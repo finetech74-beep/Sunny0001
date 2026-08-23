@@ -217,9 +217,21 @@ async function updateConfiguredMcpServerTools(
         const include = normalizeToolSelectionList(params.tools.include);
         const exclude = normalizeToolSelectionList(params.tools.exclude);
         if (include || exclude) {
+          // tools is an update: one list must not replace the sibling list.
+          const current = isRecord(server.toolFilter) ? server.toolFilter : {};
+          const currentInclude = normalizeToolSelectionList(
+            Array.isArray(current.include)
+              ? current.include.filter((entry): entry is string => typeof entry === "string")
+              : undefined,
+          );
+          const currentExclude = normalizeToolSelectionList(
+            Array.isArray(current.exclude)
+              ? current.exclude.filter((entry): entry is string => typeof entry === "string")
+              : undefined,
+          );
           server.toolFilter = {
-            ...(include ? { include } : {}),
-            ...(exclude ? { exclude } : {}),
+            ...(include ? { include } : currentInclude ? { include: currentInclude } : {}),
+            ...(exclude ? { exclude } : currentExclude ? { exclude: currentExclude } : {}),
           };
         } else {
           delete server.toolFilter;

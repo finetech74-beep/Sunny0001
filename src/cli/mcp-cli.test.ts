@@ -341,6 +341,70 @@ describe("mcp cli", () => {
     });
   });
 
+  it.each([
+    {
+      name: "configure --include",
+      args: ["mcp", "configure", "docs", "--include", "search,read_*"],
+      include: ["search", "read_*"],
+    },
+    {
+      name: "tools --include",
+      args: ["mcp", "tools", "docs", "--include", "search,read_*"],
+      include: ["read_*", "search"],
+    },
+  ])("preserves exclude when $name updates include", async ({ args, include }) => {
+    await withTempHome("openclaw-cli-mcp-home-", async () => {
+      const workspaceDir = await createWorkspace();
+      vi.spyOn(process, "cwd").mockReturnValue(workspaceDir);
+
+      await runMcpCommand([
+        "mcp",
+        "set",
+        "docs",
+        '{"command":"node","args":["server.mjs"],"toolFilter":{"include":["old_*"],"exclude":["admin_*"]}}',
+      ]);
+      await runMcpCommand(args);
+
+      mockLog.mockClear();
+      await runMcpCommand(["mcp", "show", "docs", "--json"]);
+      expect(JSON.parse(lastLogLine()).toolFilter).toEqual({
+        include,
+        exclude: ["admin_*"],
+      });
+    });
+  });
+
+  it.each([
+    {
+      name: "configure --exclude",
+      args: ["mcp", "configure", "docs", "--exclude", "write_*"],
+    },
+    {
+      name: "tools --exclude",
+      args: ["mcp", "tools", "docs", "--exclude", "write_*"],
+    },
+  ])("preserves include when $name updates exclude", async ({ args }) => {
+    await withTempHome("openclaw-cli-mcp-home-", async () => {
+      const workspaceDir = await createWorkspace();
+      vi.spyOn(process, "cwd").mockReturnValue(workspaceDir);
+
+      await runMcpCommand([
+        "mcp",
+        "set",
+        "docs",
+        '{"command":"node","args":["server.mjs"],"toolFilter":{"include":["search"],"exclude":["admin_*"]}}',
+      ]);
+      await runMcpCommand(args);
+
+      mockLog.mockClear();
+      await runMcpCommand(["mcp", "show", "docs", "--json"]);
+      expect(JSON.parse(lastLogLine()).toolFilter).toEqual({
+        include: ["search"],
+        exclude: ["write_*"],
+      });
+    });
+  });
+
   it("requires an explicit MCP tool filter operation", async () => {
     await withTempHome("openclaw-cli-mcp-home-", async () => {
       const workspaceDir = await createWorkspace();

@@ -196,6 +196,71 @@ describe("mcp cli OAuth", () => {
     });
   });
 
+  it.each([
+    {
+      name: "per-requester identity and redirect metadata",
+      initial:
+        '{"url":"https://mcp.example.com","transport":"streamable-http","auth":"oauth","oauth":{"identity":"per-requester","scope":"docs.read","redirectUrl":"https://gateway.example.com/oauth/mcp/callback","clientMetadataUrl":"https://gateway.example.com/oauth/mcp.json"}}',
+      expected: {
+        identity: "per-requester",
+        scope: "docs.write",
+        redirectUrl: "https://gateway.example.com/oauth/mcp/callback",
+        clientMetadataUrl: "https://gateway.example.com/oauth/mcp.json",
+      },
+    },
+    {
+      name: "auth-profile binding",
+      initial:
+        '{"url":"https://mcp.example.com","transport":"streamable-http","auth":"oauth","oauth":{"authProfileId":"docs:mcp","scope":"docs.read"}}',
+      expected: {
+        authProfileId: "docs:mcp",
+        scope: "docs.write",
+      },
+    },
+  ])("preserves nested OAuth $name when configure updates scope", async ({ initial, expected }) => {
+    await withTempHome("openclaw-cli-mcp-home-", async () => {
+      const workspaceDir = await createWorkspace();
+      vi.spyOn(process, "cwd").mockReturnValue(workspaceDir);
+
+      await runMcpCommand(["mcp", "set", "docs", initial]);
+      await runMcpCommand(["mcp", "configure", "docs", "--oauth-scope", "docs.write"]);
+
+      mockLog.mockClear();
+      await runMcpCommand(["mcp", "show", "docs", "--json"]);
+      expect(JSON.parse(lastLogLine()).oauth).toEqual(expected);
+    });
+  });
+
+  it("preserves OAuth identity and exclude during a combined configure patch", async () => {
+    await withTempHome("openclaw-cli-mcp-home-", async () => {
+      const workspaceDir = await createWorkspace();
+      vi.spyOn(process, "cwd").mockReturnValue(workspaceDir);
+
+      await runMcpCommand([
+        "mcp",
+        "set",
+        "docs",
+        '{"url":"https://mcp.example.com","transport":"streamable-http","auth":"oauth","oauth":{"identity":"per-requester","scope":"docs.read"},"toolFilter":{"include":["old_*"],"exclude":["admin_*"]}}',
+      ]);
+      await runMcpCommand([
+        "mcp",
+        "configure",
+        "docs",
+        "--oauth-scope",
+        "docs.write",
+        "--include",
+        "search",
+      ]);
+
+      mockLog.mockClear();
+      await runMcpCommand(["mcp", "show", "docs", "--json"]);
+      expect(JSON.parse(lastLogLine())).toMatchObject({
+        oauth: { identity: "per-requester", scope: "docs.write" },
+        toolFilter: { include: ["search"], exclude: ["admin_*"] },
+      });
+    });
+  });
+
   it("rejects operator login and logout for per-requester OAuth", async () => {
     await withTempHome("openclaw-cli-mcp-home-", async () => {
       const workspaceDir = await createWorkspace();

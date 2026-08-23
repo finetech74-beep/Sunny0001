@@ -1244,9 +1244,17 @@ export function registerMcpCli(program: Command) {
           const include = parseCsvList(opts.include);
           const exclude = parseCsvList(opts.exclude);
           if (include || exclude) {
+            // configure is a patch: one filter list must not replace the sibling list.
+            const currentFilter = asRecord(next.toolFilter);
+            const currentInclude = Array.isArray(currentFilter?.include)
+              ? currentFilter.include
+              : undefined;
+            const currentExclude = Array.isArray(currentFilter?.exclude)
+              ? currentFilter.exclude
+              : undefined;
             next.toolFilter = {
-              ...(include ? { include } : {}),
-              ...(exclude ? { exclude } : {}),
+              ...(include ? { include } : currentInclude ? { include: currentInclude } : {}),
+              ...(exclude ? { exclude } : currentExclude ? { exclude: currentExclude } : {}),
             };
           }
         }
@@ -1301,7 +1309,9 @@ export function registerMcpCli(program: Command) {
           clientMetadataUrl: opts.oauthClientMetadataUrl,
         });
         if (oauth) {
-          next.oauth = oauth;
+          // configure is a patch: scope/redirect flags must not drop identity or authProfileId.
+          const currentOauth = asRecord(next.oauth);
+          next.oauth = currentOauth ? { ...currentOauth, ...oauth } : oauth;
         }
         if (opts.clearTls) {
           delete next.sslVerify;
