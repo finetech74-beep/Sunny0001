@@ -20434,6 +20434,7 @@ public struct ChatHistoryDeltaResult: Codable, Sendable {
     public let messages: [AnyCodable]
     public let deltacursor: String
     public let sessioninfo: AnyCodable
+    public let inflightrun: AnyCodable?
     public let agentslist: AnyCodable?
     public let metadata: AnyCodable?
 
@@ -20442,6 +20443,7 @@ public struct ChatHistoryDeltaResult: Codable, Sendable {
         messages: [AnyCodable],
         deltacursor: String,
         sessioninfo: AnyCodable,
+        inflightrun: AnyCodable? = nil,
         agentslist: AnyCodable? = nil,
         metadata: AnyCodable? = nil)
     {
@@ -20449,6 +20451,7 @@ public struct ChatHistoryDeltaResult: Codable, Sendable {
         self.messages = messages
         self.deltacursor = deltacursor
         self.sessioninfo = sessioninfo
+        self.inflightrun = inflightrun
         self.agentslist = agentslist
         self.metadata = metadata
     }
@@ -20458,6 +20461,7 @@ public struct ChatHistoryDeltaResult: Codable, Sendable {
         case messages
         case deltacursor = "deltaCursor"
         case sessioninfo = "sessionInfo"
+        case inflightrun = "inFlightRun"
         case agentslist = "agentsList"
         case metadata
     }

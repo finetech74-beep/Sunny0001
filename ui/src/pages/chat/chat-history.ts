@@ -296,6 +296,7 @@ export type ChatHistoryResult = {
     runId: string;
     text?: string;
     startedAt?: number;
+    sessionAbortable?: boolean;
     events?: Array<{
       runId: string;
       seq: number;
@@ -305,6 +306,7 @@ export type ChatHistoryResult = {
       agentId?: string;
       data: Record<string, unknown>;
     }>;
+    plan?: { steps: Array<{ step: string; status: string }>; explanation?: string };
   };
 };
 
@@ -313,6 +315,7 @@ type ChatHistoryDeltaResult = {
   messages: unknown[];
   deltaCursor: string;
   sessionInfo: GatewaySessionRow;
+  inFlightRun?: ChatHistoryResult["inFlightRun"];
   agentsList?: AgentsListResult;
   metadata?: ChatMetadataResult;
 };
@@ -338,6 +341,84 @@ function replayInFlightRunEvents(
       continue;
     }
     handleAgentEvent(state as never, event as never);
+  }
+}
+
+// Adopt an in-flight run (identity, abortability, start time, activity replay)
+// from a chat history response. Both the page-load and cursor-delta branches
+// supply `inFlightRun` when an embedded run is still live, so cached-cursor
+// reloads can adopt it without a full page load.
+function adoptInFlightRunFromHistory(
+  state: ChatState,
+  response: { inFlightRun?: ChatHistoryResult["inFlightRun"]; sessionInfo?: GatewaySessionRow },
+  context: {
+    historyProjection?: { runs: ReturnType<typeof getChatSessionProjection>["runs"] };
+    previousRunProjections: ReturnType<typeof getChatSessionProjection>["runs"];
+    runProjectionsBeforeApply: ReturnType<typeof getChatSessionProjection>["runs"];
+    resetStream: boolean;
+    activeStreamBeforeReset: string | null;
+  },
+): void {
+  const inFlightRunId = response.inFlightRun?.runId?.trim();
+  const activeRunIds = response.sessionInfo?.activeRunIds;
+  const projectionRuns = context.historyProjection?.runs;
+  const projectedInFlightRun = inFlightRunId ? projectionRuns?.[inFlightRunId] : undefined;
+  const sameRunContinued = Boolean(
+    inFlightRunId &&
+    state.chatRunId === inFlightRunId &&
+    projectedInFlightRun?.status === "streaming" &&
+    projectionRuns &&
+    onlyInFlightRunProjectionChanged(context.previousRunProjections, projectionRuns, inFlightRunId),
+  );
+  const inFlightRunIsActive = Boolean(
+    inFlightRunId &&
+    isSessionRunActive(response.sessionInfo ?? {}) &&
+    (!Array.isArray(activeRunIds) || activeRunIds.includes(inFlightRunId)) &&
+    (!projectedInFlightRun || projectedInFlightRun.status === "streaming"),
+  );
+  const canAdoptInFlightRun = Boolean(
+    inFlightRunId &&
+    inFlightRunIsActive &&
+    ((context.resetStream &&
+      !state.chatRunId &&
+      runProjectionsUnchanged(context.previousRunProjections, context.runProjectionsBeforeApply)) ||
+      sameRunContinued),
+  );
+  if (inFlightRunId && canAdoptInFlightRun) {
+    state.chatRunId = inFlightRunId;
+    state.chatRunSessionAbortable = response.inFlightRun?.sessionAbortable === true;
+  }
+  if (inFlightRunIsActive && response.inFlightRun && state.chatRunId === inFlightRunId) {
+    const snapshotStartedAt =
+      typeof response.inFlightRun.startedAt === "number" &&
+      Number.isFinite(response.inFlightRun.startedAt)
+        ? response.inFlightRun.startedAt
+        : null;
+    const snapshotTail = resolveInFlightAssistantTail(
+      state.chatMessages,
+      response.inFlightRun?.text,
+      inFlightRunId,
+    );
+    const liveTail = sameRunContinued
+      ? resolveInFlightAssistantTail(
+          state.chatMessages,
+          extractText(projectedInFlightRun?.message),
+          inFlightRunId,
+        )
+      : context.activeStreamBeforeReset;
+    const tail = mergeInFlightAssistantTails(snapshotTail, liveTail);
+    state.chatStream = tail;
+    state.chatStreamStartedAt = snapshotStartedAt ?? state.chatStreamStartedAt ?? Date.now();
+    const persistedBoundary = latestPersistedSteerBoundary(state.chatMessages, inFlightRunId);
+    if (tail && persistedBoundary) {
+      markChatStreamAfterBoundary(state, {
+        runId: inFlightRunId,
+        boundaryRunId: persistedBoundary.runId,
+        timestamp: state.chatStreamStartedAt,
+      });
+    }
+    state.chatRunStartup = { state: "activity", runId: inFlightRunId };
+    replayInFlightRunEvents(state, response.inFlightRun);
   }
 }
 
@@ -1574,6 +1655,23 @@ async function loadChatHistoryUncached(
       state.chatQueueModeOverride = response.sessionInfo.queueMode;
       state.chatEffectiveQueueMode = response.sessionInfo.effectiveQueueMode;
       replaceCachedChatMessages(state, sessionKey, requestAgentId, response.deltaCursor);
+      // Delta responses also carry `inFlightRun` when an embedded run is live.
+      const deltaRunProjectionsBeforeApply = getChatSessionProjection(
+        state,
+        state.chatMessages,
+        readChatSessionProjectionScope(state, {
+          sessionKey,
+          ...(requestAgentId ? { agentId: requestAgentId } : {}),
+        }),
+      ).runs;
+      const deltaActiveStreamBeforeReset = state.chatRunId ? state.chatStream : null;
+      const deltaResetStream = !state.chatRunId || state.chatRunId === previousRunId;
+      adoptInFlightRunFromHistory(state, response, {
+        previousRunProjections,
+        runProjectionsBeforeApply: deltaRunProjectionsBeforeApply,
+        resetStream: deltaResetStream,
+        activeStreamBeforeReset: deltaActiveStreamBeforeReset,
+      });
       recordChatHistoryTiming(state, "applied", startedAtMs, {
         requestSessionKey: sessionKey,
         requestAgentId,
@@ -1757,73 +1855,13 @@ async function loadChatHistoryUncached(
       }
     }
 
-    const inFlightRunId = res.inFlightRun?.runId?.trim();
-    const activeRunIds = res.sessionInfo?.activeRunIds;
-    const projectedInFlightRun = inFlightRunId ? historyProjection.runs[inFlightRunId] : undefined;
-    const sameRunContinued = Boolean(
-      inFlightRunId &&
-      state.chatRunId === inFlightRunId &&
-      projectedInFlightRun?.status === "streaming" &&
-      onlyInFlightRunProjectionChanged(
-        previousRunProjections,
-        historyProjection.runs,
-        inFlightRunId,
-      ),
-    );
-    const inFlightRunIsActive = Boolean(
-      inFlightRunId &&
-      isSessionRunActive(res.sessionInfo ?? {}) &&
-      (!Array.isArray(activeRunIds) || activeRunIds.includes(inFlightRunId)) &&
-      (!projectedInFlightRun || projectedInFlightRun.status === "streaming"),
-    );
-    const canAdoptInFlightRun = Boolean(
-      inFlightRunId &&
-      inFlightRunIsActive &&
-      ((resetStream &&
-        !state.chatRunId &&
-        runProjectionsUnchanged(previousRunProjections, runProjectionsBeforeApply)) ||
-        sameRunContinued),
-    );
-    if (inFlightRunId && canAdoptInFlightRun) {
-      // Canonical run projections change on every live delta or terminal.
-      // Their identity fences ABA races where a run starts and finishes while
-      // history is pending; deltas from this same live run must still merge.
-      state.chatRunId = inFlightRunId;
-    }
-    if (inFlightRunIsActive && res.inFlightRun && state.chatRunId === inFlightRunId) {
-      const snapshotStartedAt =
-        typeof res.inFlightRun.startedAt === "number" && Number.isFinite(res.inFlightRun.startedAt)
-          ? res.inFlightRun.startedAt
-          : null;
-      const snapshotTail = resolveInFlightAssistantTail(
-        state.chatMessages,
-        res.inFlightRun?.text,
-        inFlightRunId,
-      );
-      const liveTail = sameRunContinued
-        ? resolveInFlightAssistantTail(
-            state.chatMessages,
-            extractText(projectedInFlightRun?.message),
-            inFlightRunId,
-          )
-        : activeStreamBeforeReset;
-      const tail = mergeInFlightAssistantTails(snapshotTail, liveTail);
-      state.chatStream = tail;
-      state.chatStreamStartedAt = snapshotStartedAt ?? state.chatStreamStartedAt ?? Date.now();
-      const persistedBoundary = latestPersistedSteerBoundary(state.chatMessages, inFlightRunId);
-      if (tail && persistedBoundary) {
-        markChatStreamAfterBoundary(state, {
-          runId: inFlightRunId,
-          boundaryRunId: persistedBoundary.runId,
-          timestamp: state.chatStreamStartedAt,
-        });
-      }
-      state.chatRunStartup = { state: "activity", runId: inFlightRunId };
-      // Disconnect cleanup intentionally removes transient activity rows while
-      // retaining the owned run. Replay fills that gap; per-identity sequence
-      // fences keep a delayed snapshot from replacing newer live progress.
-      replayInFlightRunEvents(state, res.inFlightRun);
-    }
+    adoptInFlightRunFromHistory(state, res, {
+      historyProjection,
+      previousRunProjections,
+      runProjectionsBeforeApply,
+      resetStream,
+      activeStreamBeforeReset,
+    });
 
     recordChatHistoryTiming(state, "applied", startedAtMs, {
       requestSessionKey: sessionKey,
