@@ -35,6 +35,9 @@ export function describeExecTool(params?: {
   const base = [
     ...continuation,
     params?.hasCronTool ? "No sleep/delay loops for reminders/follow-ups; use cron." : undefined,
+    process.platform === "win32"
+      ? undefined
+      : "Quote arguments containing shell metacharacters, including URL query strings with `?` or `&`.",
     "TTY CLI/UI/coding agent: pty=true.",
   ]
     .filter(Boolean)
