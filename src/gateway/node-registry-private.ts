@@ -17,6 +17,7 @@ import {
 import type { NodeWorkerBundleStatus } from "../shared/node-list-types.js";
 import { sameWorkerProtocolFeatures } from "../worker/worker-build-identity.js";
 import { NODE_INVOKE_PAIRING_CHANGED_ABORT } from "./node-registry-private-token.js";
+import { resolveDispatchTimeoutMs, startNodeInvokeBudget } from "./node-registry.invoke-budget.js";
 import type {
   NodeInvokeStreamController,
   PendingInvoke,
@@ -290,6 +291,7 @@ async function invokeNodeRegistryCore(
   if (params.signal?.aborted) {
     return { ok: false, error: { code: "ABORTED", message: "node invoke cancelled" } };
   }
+  const budget = startNodeInvokeBudget(params.timeoutMs);
   let node = state.context.getNode(params.nodeId);
   if (!node) {
     return { ok: false, error: { code: "NOT_CONNECTED", message: "node not connected" } };
@@ -355,21 +357,27 @@ async function invokeNodeRegistryCore(
     command: params.command,
     params: params.params,
   });
-  const timeoutMs = resolveTimerTimeoutMs(params.timeoutMs, 30_000, 0);
-  const payload = {
-    id: requestId,
-    nodeId: params.nodeId,
-    command: params.command,
-    paramsJSON:
-      "params" in params && invokeParams !== undefined ? JSON.stringify(invokeParams) : null,
-    timeoutMs,
-    idempotencyKey: params.idempotencyKey,
-    sessionKey: normalizeOptionalString(params.sessionKey),
-  };
+  // Tool parameters are unbounded, so serializing them is as much of a budget
+  // spender as the awaits above.
+  const paramsJSON =
+    "params" in params && invokeParams !== undefined ? JSON.stringify(invokeParams) : null;
   const systemRunEvent = resolvePendingSystemRunEvent({
     command: params.command,
     params: invokeParams,
   });
+  const timeoutMs = resolveDispatchTimeoutMs(budget);
+  if (budget.dispatchDeadlineAtMs !== undefined && timeoutMs === 0) {
+    return { ok: false, error: { code: "TIMEOUT", message: "node invoke timed out" } };
+  }
+  const payload = {
+    id: requestId,
+    nodeId: params.nodeId,
+    command: params.command,
+    paramsJSON,
+    timeoutMs,
+    idempotencyKey: params.idempotencyKey,
+    sessionKey: normalizeOptionalString(params.sessionKey),
+  };
   const result = new Promise<NodeInvokeResult>((resolve, reject) => {
     const pending: PendingInvoke = {
       nodeId: params.nodeId,
