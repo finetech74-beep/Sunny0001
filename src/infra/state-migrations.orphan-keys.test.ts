@@ -727,6 +727,31 @@ describe("migrateOrphanedSessionKeys", () => {
     });
   });
 
+  it("checks each configured missing store without comparing every prior path", async () => {
+    await withStateFixture(async ({ tmpDir, stateDir }) => {
+      const agentCount = 100;
+      const cfg = {
+        session: { store: path.join(tmpDir, "stores", "{agentId}", "sessions.json") },
+        agents: {
+          list: Array.from({ length: agentCount }, (_, index) => ({ id: `agent-${index}` })),
+        },
+      } as OpenClawConfig;
+      const statSpy = vi.spyOn(fs, "statSync");
+
+      try {
+        const result = await migrateFixtureState(stateDir, cfg);
+
+        expect(result).toEqual({ changes: [], warnings: [] });
+        const storePathProbes = statSpy.mock.calls.filter(([candidate]) =>
+          candidate.toString().endsWith("sessions.json"),
+        );
+        expect(storePathProbes.length).toBeLessThanOrEqual(agentCount);
+      } finally {
+        statSpy.mockRestore();
+      }
+    });
+  });
+
   it("is idempotent — running twice produces same result", async () => {
     await withStateFixture(async ({ stateDir }) => {
       const storePath = opsSessionStorePath(stateDir);

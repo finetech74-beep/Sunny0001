@@ -636,6 +636,17 @@ export async function migrateOrphanedSessionKeys(params: {
   const storeMap = new Map<string, Set<string>>();
   const storeAliasCandidates = new Map<string, Set<string>>();
   const addToStoreMap = (p: string, id: string) => {
+    try {
+      if (!fs.statSync(p).isFile()) {
+        return;
+      }
+    } catch (err) {
+      const code = err instanceof Error && "code" in err ? err.code : undefined;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return;
+      }
+      // Keep inaccessible paths in the fail-closed alias group below.
+    }
     // A fixed-store owner is durable migration provenance. Keep other configured
     // agents from making that store's unscoped rows look ambiguous.
     const ownerId =
