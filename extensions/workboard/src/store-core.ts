@@ -780,12 +780,30 @@ export class WorkboardCoreStore {
       effectivePatch.sessionKey === undefined
         ? existing.sessionKey
         : normalizeOptionalString(effectivePatch.sessionKey);
-    const execution =
+    let execution =
       effectivePatch.execution === undefined
         ? effectivePatch.sessionKey === undefined
           ? existing.execution
           : syncExecutionSessionKey(existing.execution, sessionKey)
         : normalizeExecution(effectivePatch.execution);
+    // Terminal status transitions must close a still-running execution so the
+    // card's lifecycle and its worker execution record stay consistent.
+    // complete/block/reclaim pass an explicit execution patch and bypass this;
+    // releaseClaim, generic update, move, and reassign rely on updateCard to
+    // finalize the execution they leave untouched. syncExecutionAttemptMetadata
+    // below then closes the matching attempt without a separate pass.
+    // done/review are successful worker outcomes (attempt succeeds, failureCount
+    // resets); only explicit failure or abandonment paths map to blocked.
+    if (
+      effectivePatch.execution === undefined &&
+      existing.status === "running" &&
+      status !== "running" &&
+      execution?.status === "running"
+    ) {
+      const finalizedExecutionStatus =
+        status === "done" ? "done" : status === "review" ? "review" : "blocked";
+      execution = { ...execution, status: finalizedExecutionStatus, updatedAt: now };
+    }
     let metadata = normalizeMetadata(effectivePatch.metadata, existing.metadata, {
       allowAutomationLaunch: options.allowAutomationLaunch,
       allowDependencyLinks: options.allowMetadataDependencyLinks !== false,

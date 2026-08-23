@@ -36,13 +36,11 @@ export function isWorkboardClaimReclaimable(
 
 export function workboardCardConsumesOwnerSlot(card: WorkboardCard, now: number): boolean {
   const claim = card.metadata?.claim;
-  const activeClaim = claim && isFutureDateTimestampMs(claim.expiresAt, { nowMs: now });
+  const activeClaim = Boolean(claim && isFutureDateTimestampMs(claim.expiresAt, { nowMs: now }));
   return (
     !card.metadata?.archivedAt &&
     !isWorkboardClaimReclaimable(claim, now) &&
-    (card.status === "running" ||
-      (card.status !== "done" && activeClaim) ||
-      card.execution?.status === "running")
+    (card.status === "running" || (card.status !== "done" && activeClaim))
   );
 }
 
