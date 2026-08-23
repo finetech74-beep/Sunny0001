@@ -5737,7 +5737,40 @@ td.data-table-key-col {
    aside stacks transient state, relative time, and management actions in one
    grid cell, so hovering swaps state for actions without any layout shift. */
 .session-row-host {
+  /* One size and one stroke for every glyph the row draws. Seven different
+     values used to land on the same line, which read as broken alignment.
+     Surfaces outside a row keep their own sizes through the fallbacks. */
+  --session-row-glyph-size: 14px;
+  --session-row-glyph-stroke: 1.6px;
+
+  /* The run ring is optically sized, not box-matched: it inks its whole box
+     while the line icons beside it only ink 9-10px of theirs (measured: pin
+     9.3, menu dots 10.0), so a box-matched ring reads a size larger than
+     everything on its line. Rows outside this host keep the ring's own size. */
+  --session-row-ring-size: calc(var(--session-row-glyph-size) - 3px);
+
+  /* One grid for everything in the trailing column. The 24px action target and
+     its hair of separation set the desktop pitch; bare endcap glyphs borrow
+     that pitch and the button's inset so both lines share one trailing axis. */
+  --session-row-action-size: 24px;
+  --session-row-action-gap: 1px;
+  --session-row-glyph-pitch: calc(var(--session-row-action-size) + var(--session-row-action-gap));
+  --session-row-glyph-gap: calc(var(--session-row-glyph-pitch) - var(--session-row-glyph-size));
+  --session-row-glyph-inset: calc(
+    (var(--session-row-action-size) - var(--session-row-glyph-size)) / 2
+  );
+
+  /* What the title gives up so the actions have somewhere to land: both boxes,
+     the gap between them, and a hair of clearance from the ellipsis. */
+  --session-row-actions-reserve: calc(
+    var(--session-row-action-size) * 2 + var(--session-row-action-gap) + 3px
+  );
+
   position: relative;
+}
+
+.session-row-host[data-session-row-action-count="1"] {
+  --session-row-actions-reserve: calc(var(--session-row-action-size) + 3px);
 }
 
 .session-row-host--draft {
@@ -5809,14 +5842,20 @@ td.data-table-key-col {
   pointer-events: none;
 }
 
+/* Sized to its glyphs. The old 24px box matched the action button this used to
+   trade places with, which padded a 7px unread dot with 8.5px a side and broke
+   the endcap's even 6px rhythm. Nothing trades now, so it sizes to content. */
 .session-row-state {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  min-width: 24px;
-  min-height: 24px;
-  transition: opacity var(--duration-fast) ease;
+  gap: var(--session-row-glyph-gap, 6px);
+  /* The ring and the unread dot are bare shapes, not icons in a box, so
+     right-flush they hung 2-4px past the icon column above them. One glyph-wide
+     floor plus the centring above puts whatever the row is showing on the same
+     axis as the icons. No fallback on purpose: outside a row host the token is
+     undefined, min-width falls back to auto, and other surfaces are unchanged. */
+  min-width: var(--session-row-glyph-size);
   pointer-events: none;
 }
 
@@ -5828,11 +5867,11 @@ td.data-table-key-col {
 }
 
 .sidebar-session-fork-indicator svg {
-  width: 14px;
-  height: 14px;
+  width: var(--session-row-glyph-size, 14px);
+  height: var(--session-row-glyph-size, 14px);
   fill: none;
   stroke: currentColor;
-  stroke-width: 1.6px;
+  stroke-width: var(--session-row-glyph-stroke, 1.6px);
 }
 
 /* Attribute badges (attached automation, approval, cloud placement):
@@ -5840,7 +5879,7 @@ td.data-table-key-col {
 .session-row-badges {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--session-row-glyph-gap, 6px);
   flex: 0 0 auto;
 }
 
@@ -5900,11 +5939,11 @@ td.data-table-key-col {
 }
 
 .session-row-badge svg {
-  width: 12px;
-  height: 12px;
+  width: var(--session-row-glyph-size, 12px);
+  height: var(--session-row-glyph-size, 12px);
   stroke: currentColor;
   fill: none;
-  stroke-width: 1.6px;
+  stroke-width: var(--session-row-glyph-stroke, 1.6px);
   stroke-linecap: round;
   stroke-linejoin: round;
 }
@@ -5912,15 +5951,16 @@ td.data-table-key-col {
 .session-row-actions {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: var(--session-row-action-gap, 1px);
 }
 
 .session-action {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: var(--session-row-action-size, 24px);
+  height: var(--session-row-action-size, 24px);
   padding: 0;
   border: none;
   border-radius: var(--radius-sm);
@@ -5930,22 +5970,36 @@ td.data-table-key-col {
   pointer-events: none;
   transition:
     opacity var(--duration-fast) ease,
-    background var(--duration-fast) ease,
     color var(--duration-fast) ease;
 }
 
+.session-action::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+  pointer-events: none;
+  transition: background var(--duration-fast) ease;
+}
+
 .session-action svg {
-  width: 14px;
-  height: 14px;
+  position: relative;
+  z-index: 1;
+  width: var(--session-row-glyph-size, 14px);
+  height: var(--session-row-glyph-size, 14px);
   stroke: currentColor;
   fill: none;
-  stroke-width: 1.6px;
+  stroke-width: var(--session-row-glyph-stroke, 1.6px);
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 
-.session-action:hover:not(:disabled) {
+.session-action:hover:not(:disabled)::before {
   background: color-mix(in srgb, var(--bg-hover) 92%, transparent);
+}
+
+.session-action:hover:not(:disabled) {
   color: var(--text);
 }
 
@@ -5967,13 +6021,23 @@ td.data-table-key-col {
   pointer-events: auto;
 }
 
-.session-row-host:is(:hover, :focus-within) :is(.session-row-trail, .session-row-state) {
-  opacity: 0;
-}
+/* Nothing in the row trades places with the actions any more. Two-line rows put
+   them on the title line; single-line rows reserve their width in the text
+   column, which slides the endcap clear. Fading state here used to prevent an
+   overlap that no longer happens, and it took the unread dot with it the moment
+   the pointer arrived — while the badges beside it stayed, which read as a
+   glitch rather than a deliberate swap. */
 
 /* Sidebar rows are now the direct management surface after removing the
    duplicate picker; touch users need pin/menu controls without hover. */
 @media (hover: none), (pointer: coarse) {
+  .sidebar-recent-session.session-row-host {
+    --session-row-action-size: 44px;
+    /* Keep semantic endcap glyphs compact while their trailing axis follows
+       the larger touch target through --session-row-glyph-inset. */
+    --session-row-glyph-pitch: 25px;
+  }
+
   .sidebar-recent-session .session-action {
     opacity: 1;
     pointer-events: auto;
@@ -5981,22 +6045,6 @@ td.data-table-key-col {
 
   .sidebar-recent-session .session-action:disabled {
     opacity: 0.35;
-  }
-
-  .sidebar-recent-session .session-row-trail {
-    opacity: 0;
-  }
-
-  .sidebar-recent-session .session-row-aside:has(> .session-row-state) {
-    column-gap: 1px;
-  }
-
-  .sidebar-recent-session .session-row-state {
-    grid-area: 1 / 1;
-  }
-
-  .sidebar-recent-session .session-row-actions {
-    grid-area: 1 / 2;
   }
 }
 
@@ -6007,8 +6055,8 @@ td.data-table-key-col {
 .session-run-spinner {
   box-sizing: border-box;
   display: inline-block;
-  width: 12px;
-  height: 12px;
+  width: var(--session-row-ring-size, 12px);
+  height: var(--session-row-ring-size, 12px);
   flex: 0 0 auto;
   border: 1.5px solid color-mix(in srgb, var(--run) 28%, transparent);
   border-top-color: var(--run);

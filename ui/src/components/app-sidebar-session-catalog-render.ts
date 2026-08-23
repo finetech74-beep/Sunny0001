@@ -461,6 +461,7 @@ function renderCatalogSessionRow(
         ? "session-row-host--running"
         : ""}"
       data-session-key=${key}
+      data-session-row-action-count="1"
       role="listitem"
       @contextmenu=${openMenuFromEvent}
       @keydown=${openMenuFromEvent}
@@ -484,7 +485,9 @@ function renderCatalogSessionRow(
       >
         <span class="sidebar-session-indicator"></span>
         <span class="sidebar-recent-session__text">
-          <span class="sidebar-recent-session__name hover-marquee">${label}</span>
+          <span class="sidebar-recent-session__title-row">
+            <span class="sidebar-recent-session__name hover-marquee">${label}</span>
+          </span>
           <span class="sidebar-recent-session__details">
             <span class="sidebar-recent-session__details-endcap">
               ${renderSessionRowBadges({
