@@ -7,7 +7,8 @@ import { normalizeAnyChannelId } from "../../channels/registry.js";
 import { getLoadedChannelThreadingAdapter } from "../../channels/thread-addressing.js";
 import type { ReplyToMode } from "../../config/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { DEFAULT_ACCOUNT_ID } from "../../routing/account-id.js";
+import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "../../routing/account-id.js";
+import { resolveNormalizedAccountEntry } from "../../routing/account-lookup.js";
 import {
   copyReplyPayloadMetadata,
   isReplyPayloadStatusNotice,
@@ -20,6 +21,7 @@ import { isSingleUseReplyToMode } from "./reply-reference.js";
 type ReplyToModeChannelConfig = {
   replyToMode?: ReplyToMode;
   replyToModeByChatType?: Partial<Record<"direct" | "group" | "channel", ReplyToMode>>;
+  accounts?: Record<string, ReplyToModeChannelConfig | undefined>;
 };
 
 function normalizeReplyToModeChatType(
@@ -35,6 +37,7 @@ function resolveConfiguredReplyToMode(
   cfg: OpenClawConfig,
   channel?: OriginatingChannelType,
   chatType?: string | null,
+  accountId?: string | null,
 ): ReplyToMode {
   const provider = normalizeAnyChannelId(channel) ?? normalizeOptionalLowercaseString(channel);
   if (!provider) {
@@ -43,14 +46,38 @@ function resolveConfiguredReplyToMode(
   const channelConfig = (cfg.channels as Record<string, ReplyToModeChannelConfig> | undefined)?.[
     provider
   ];
+  // Channels that register a threading adapter resolve account scope themselves;
+  // this generic fallback serves the rest, which still accept accounts.<id> in
+  // their schema, so the account value must win here or it is silently ignored.
+  // Routed account ids arrive canonicalized, so an exact-key lookup misses a
+  // preserved config key like "Ops Team" and silently falls back to the root
+  // mode. Normalize both sides, the same way streaming resolution does.
+  const trimmedAccountId = accountId?.trim();
+  const accountConfig = trimmedAccountId
+    ? resolveNormalizedAccountEntry(
+        channelConfig?.accounts,
+        normalizeAccountId(trimmedAccountId),
+        normalizeAccountId,
+      )
+    : undefined;
+  // Account scope wins entirely before root is consulted, matching the ordering
+  // Signal's own account resolver uses. Checking the root chat-type map first let
+  // a channel policy override the account default this fallback exists to honor.
   const normalizedChatType = normalizeReplyToModeChatType(chatType);
   if (normalizedChatType) {
-    const scopedMode = channelConfig?.replyToModeByChatType?.[normalizedChatType];
-    if (scopedMode !== undefined) {
-      return scopedMode;
+    const accountScoped = accountConfig?.replyToModeByChatType?.[normalizedChatType];
+    if (accountScoped !== undefined) {
+      return accountScoped;
+    }
+    if (accountConfig?.replyToMode !== undefined) {
+      return accountConfig.replyToMode;
+    }
+    const channelScoped = channelConfig?.replyToModeByChatType?.[normalizedChatType];
+    if (channelScoped !== undefined) {
+      return channelScoped;
     }
   }
-  return channelConfig?.replyToMode ?? "all";
+  return accountConfig?.replyToMode ?? channelConfig?.replyToMode ?? "all";
 }
 
 /** Resolve reply-to mode using channel threading adapter override when present. */
@@ -68,7 +95,9 @@ function resolveReplyToModeWithThreading(
     accountId: params.accountId,
     chatType: params.chatType,
   });
-  return resolved ?? resolveConfiguredReplyToMode(cfg, params.channel, params.chatType);
+  return (
+    resolved ?? resolveConfiguredReplyToMode(cfg, params.channel, params.chatType, params.accountId)
+  );
 }
 
 /** Resolve effective reply-to mode for a channel/account/chat tuple. */

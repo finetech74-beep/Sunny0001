@@ -134,6 +134,90 @@ describe("resolveReplyToMode", () => {
     expect(resolveReplyDeliveryAccountId(emptyCfg, "whatsapp")).toBe("work");
     expect(resolveReplyDeliveryAccountId(emptyCfg, "whatsapp", "personal")).toBe("personal");
   });
+
+  it("prefers account-scoped config when the channel registers no threading resolver", () => {
+    // irc has no threading adapter, so the generic config fallback owns account scope.
+    setActivePluginRegistry(createTestRegistry([]));
+    const cfg = {
+      channels: {
+        irc: {
+          replyToMode: "off",
+          replyToModeByChatType: { channel: "off" },
+          accounts: {
+            work: {
+              replyToMode: "all",
+              replyToModeByChatType: { channel: "first" },
+            },
+            sparse: {},
+          },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    // Account wins for both the chat-type map and the plain mode.
+    expect(resolveReplyToMode(cfg, "irc", "work", "channel")).toBe("first");
+    expect(resolveReplyToMode(cfg, "irc", "work", "direct")).toBe("all");
+    // Root still applies for an account that sets nothing, an unknown account, or no account.
+    expect(resolveReplyToMode(cfg, "irc", "sparse", "channel")).toBe("off");
+    expect(resolveReplyToMode(cfg, "irc", "missing", "channel")).toBe("off");
+    expect(resolveReplyToMode(cfg, "irc", null, "channel")).toBe("off");
+  });
+
+  it("lets an account default outrank a root chat-type policy", () => {
+    // Account scope has to be exhausted before root is consulted; otherwise a
+    // channel-wide chat-type policy silently overrides the account setting.
+    setActivePluginRegistry(createTestRegistry([]));
+    const cfg = {
+      channels: {
+        irc: {
+          replyToMode: "off",
+          replyToModeByChatType: { channel: "off" },
+          accounts: { work: { replyToMode: "all" } },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    expect(resolveReplyToMode(cfg, "irc", "work", "channel")).toBe("all");
+    // An account chat-type entry still beats the account default.
+    const scopedCfg = {
+      channels: {
+        irc: {
+          replyToModeByChatType: { channel: "off" },
+          accounts: { work: { replyToMode: "all", replyToModeByChatType: { channel: "first" } } },
+        },
+      },
+    } as unknown as OpenClawConfig;
+    expect(resolveReplyToMode(scopedCfg, "irc", "work", "channel")).toBe("first");
+    // With no account entry at all the root chat-type policy still applies.
+    expect(resolveReplyToMode(cfg, "irc", "other", "channel")).toBe("off");
+  });
+
+  it("matches a human-form account key against the canonicalized routed id", () => {
+    // Routing hands this resolver canonical ids, so a preserved config key like
+    // "Ops Team" must still match "ops-team" or the override is silently dropped.
+    setActivePluginRegistry(createTestRegistry([]));
+    const cfg = {
+      channels: {
+        irc: {
+          replyToMode: "off",
+          replyToModeByChatType: { channel: "off" },
+          accounts: {
+            "Ops Team": {
+              replyToMode: "all",
+              replyToModeByChatType: { channel: "first" },
+            },
+          },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    for (const accountId of ["ops-team", "Ops Team", "OPS TEAM"]) {
+      expect(resolveReplyToMode(cfg, "irc", accountId, "channel")).toBe("first");
+      expect(resolveReplyToMode(cfg, "irc", accountId, "direct")).toBe("all");
+    }
+    // An unrelated account still falls back to the root mode.
+    expect(resolveReplyToMode(cfg, "irc", "other-team", "channel")).toBe("off");
+  });
 });
 
 describe("createReplyToModeFilterForChannel", () => {
