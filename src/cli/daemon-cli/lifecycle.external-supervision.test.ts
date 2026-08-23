@@ -58,6 +58,7 @@ vi.mock("../../infra/gateway-lock.js", async (importOriginal) => {
 });
 
 vi.mock("../../infra/restart-intent.js", () => ({
+  GATEWAY_LAUNCHD_RESTART_REASON: "gateway.restart.launchd",
   writeGatewayRestartIntentSync: (params: unknown) => writeGatewayRestartIntentSync(params),
   clearGatewayRestartIntentSync: () => clearGatewayRestartIntentSync(),
 }));

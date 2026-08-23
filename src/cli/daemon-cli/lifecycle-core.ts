@@ -20,6 +20,7 @@ import { isSystemdUserServiceAvailable } from "../../daemon/systemd.js";
 import { isGatewaySecretRefUnavailableError } from "../../gateway/credentials.js";
 import {
   clearGatewayRestartIntentSync,
+  GATEWAY_LAUNCHD_RESTART_REASON,
   type GatewayRestartIntent,
   writeGatewayRestartIntentSync,
 } from "../../infra/restart-intent.js";
@@ -495,7 +496,7 @@ export async function runServiceRestart(params: {
     const runtime = await params.service.readRuntime(process.env).catch(() => null);
     wroteRestartIntent = writeGatewayRestartIntentSync({
       targetPid: runtime?.pid,
-      reason: "gateway.restart",
+      reason: process.platform === "darwin" ? GATEWAY_LAUNCHD_RESTART_REASON : "gateway.restart",
       ...(restartIntent ? { intent: restartIntent } : {}),
     });
   };

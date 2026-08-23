@@ -123,6 +123,7 @@ vi.mock("../../infra/gateway-lock.js", () => ({
 vi.mock("../../infra/restart-intent.js", () => ({
   writeGatewayRestartIntentSync: (params: unknown) => writeGatewayRestartIntentSync(params),
   clearGatewayRestartIntentSync: () => clearGatewayRestartIntentSync(),
+  GATEWAY_LAUNCHD_RESTART_REASON: "gateway.restart.launchd",
 }));
 
 vi.mock("../../gateway/probe.js", () => ({
@@ -851,7 +852,7 @@ describe("runDaemonRestart health checks", () => {
     expect(callGatewayCli).toHaveBeenCalledWith({
       method: "gateway.restart.request",
       params: {
-        reason: "gateway.restart",
+        reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
         target: {
           pid: 4200,
           ownerId: "gateway-owner-old",
@@ -894,7 +895,7 @@ describe("runDaemonRestart health checks", () => {
     expect(callGatewayCli).toHaveBeenCalledWith({
       method: "gateway.restart.request",
       params: {
-        reason: "gateway.restart",
+        reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
         skipDeferral: true,
       },
       localPortOverride: 18_789,
@@ -904,7 +905,7 @@ describe("runDaemonRestart health checks", () => {
     expect(signalVerifiedGatewayPidSync).not.toHaveBeenCalled();
     expect(writeGatewayRestartIntentSync).toHaveBeenCalledWith({
       targetPid: 4200,
-      reason: "gateway.restart",
+      reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
       intent: { waitMs: 30_000 },
     });
     expect(clearGatewayRestartIntentSync).not.toHaveBeenCalled();

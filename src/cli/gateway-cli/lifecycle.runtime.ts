@@ -28,6 +28,7 @@ export {
 export {
   consumeGatewayRestartIntentPayloadSync,
   consumeGatewayRestartIntentSync,
+  GATEWAY_LAUNCHD_RESTART_REASON,
 } from "../../infra/restart-intent.js";
 export { writeGatewayRestartHandoffSync } from "../../infra/restart-handoff.js";
 export { resetGatewaySuspendCoordinatorForLifecycleRestart } from "../../infra/gateway-suspend-coordinator.js";
@@ -36,6 +37,7 @@ export { markUpdateRestartSentinelFailure } from "../../infra/restart-sentinel.j
 export {
   detectGatewayRespawnSupervisor,
   detectRespawnSupervisor,
+  resolveGatewayLaunchdExitTimeoutMs,
 } from "../../infra/supervisor-markers.js";
 export { writeDiagnosticStabilityBundleForFailureSync } from "../../logging/diagnostic-stability-bundle.js";
 export {

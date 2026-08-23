@@ -1,5 +1,12 @@
 // Defines process supervisor marker labels for gateway diagnostics.
+import { readFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { GATEWAY_LAUNCH_AGENT_LABEL, resolveGatewayLaunchAgentLabel } from "../daemon/constants.js";
+import {
+  LAUNCH_AGENT_EXIT_TIMEOUT_SECONDS,
+  parseLaunchdPlistExitTimeoutSeconds,
+} from "../daemon/launchd-plist.js";
 import { isGatewayExternallySupervised } from "./gateway-supervision.js";
 
 const SUPERVISOR_HINTS = {
@@ -92,4 +99,29 @@ export function detectGatewayRespawnSupervisor(
     return "external";
   }
   return detectRespawnSupervisor(env, platform, options);
+}
+
+export function resolveGatewayLaunchdExitTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number | undefined {
+  const label =
+    env.OPENCLAW_LAUNCHD_LABEL?.trim() || resolveGatewayLaunchAgentLabel(env.OPENCLAW_PROFILE);
+  const home = env.HOME?.trim() || os.homedir();
+  try {
+    const contents = readFileSync(
+      path.join(home, "Library", "LaunchAgents", `${label}.plist`),
+      "utf8",
+    );
+    const seconds = parseLaunchdPlistExitTimeoutSeconds(contents);
+    if (seconds === 0) {
+      return undefined;
+    }
+    if (seconds !== null) {
+      return seconds * 1_000;
+    }
+  } catch {
+    // Generated LaunchAgents always contain ExitTimeOut. Fall back to the
+    // generated default for a missing or temporarily unreadable plist.
+  }
+  return LAUNCH_AGENT_EXIT_TIMEOUT_SECONDS * 1_000;
 }

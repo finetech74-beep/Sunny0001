@@ -36,6 +36,7 @@ const LAUNCHD_SUPERVISED_RESTART_EXIT_DELAY_MS = 1500;
 const DEFAULT_RESTART_DRAIN_TIMEOUT_MS = 300_000;
 const RESTART_DRAIN_STILL_PENDING_WARN_MS = 30_000;
 const RESTART_CLOSE_REPLY_DRAIN_SHUTDOWN_RESERVE_MS = 10_000;
+const LAUNCHD_SHUTDOWN_RESERVE_MS = 5_000;
 const UPDATE_RESPAWN_HEALTH_TIMEOUT_MS = 10_000;
 const UPDATE_RESPAWN_HEALTH_POLL_MS = 200;
 const LOG_FLUSH_EXIT_TIMEOUT_MS = 4_000;
@@ -502,8 +503,26 @@ export async function runGatewayLoop(params: {
   };
 
   const runAcceptedRequest = (acceptedRequest: GatewayRunSignalRequest) => {
-    const { action, restartIntent } = acceptedRequest;
+    const { action, signal, restartIntent } = acceptedRequest;
     const isRestart = action === "restart";
+    const isLaunchdManagedSigtermRestart =
+      isRestart &&
+      signal === "SIGTERM" &&
+      restartIntent?.reason === eagerLifecycleRuntime.GATEWAY_LAUNCHD_RESTART_REASON &&
+      process.ppid === 1 &&
+      eagerLifecycleRuntime.detectGatewayRespawnSupervisor(process.env, process.platform) ===
+        "launchd";
+    const launchdExitTimeoutMs = isLaunchdManagedSigtermRestart
+      ? eagerLifecycleRuntime.resolveGatewayLaunchdExitTimeoutMs(process.env)
+      : undefined;
+    const hasBoundedLaunchdExitTimeout = launchdExitTimeoutMs !== undefined;
+    const launchdShutdownDeadlineAt = hasBoundedLaunchdExitTimeout
+      ? Date.now() + Math.max(0, launchdExitTimeoutMs - LAUNCHD_SHUTDOWN_RESERVE_MS)
+      : undefined;
+    const resolveShutdownTimeoutMs = () =>
+      launchdShutdownDeadlineAt === undefined
+        ? SHUTDOWN_TIMEOUT_MS
+        : Math.max(0, launchdShutdownDeadlineAt - Date.now());
     if (isRestart) {
       activeRestartRequest = acceptedRequest;
     }
@@ -553,23 +572,39 @@ export async function runGatewayLoop(params: {
     if (isRestart) {
       forceActiveRestartExit = () => {
         clearForceExitTimer();
-        armForceExitTimer(SHUTDOWN_TIMEOUT_MS);
+        armForceExitTimer(resolveShutdownTimeoutMs());
       };
     }
 
     void (async () => {
-      const restartDrainTimeoutMs = isRestart
+      const shutdownTimeoutMs = resolveShutdownTimeoutMs();
+      const requestedRestartDrainTimeoutMs = isRestart
         ? await resolveRestartDrainTimeoutMs(restartIntent)
         : 0;
+      const launchdRestartDrainTimeoutMs = Math.max(
+        0,
+        shutdownTimeoutMs - RESTART_CLOSE_REPLY_DRAIN_SHUTDOWN_RESERVE_MS,
+      );
+      const restartDrainTimeoutMs = hasBoundedLaunchdExitTimeout
+        ? Math.min(
+            requestedRestartDrainTimeoutMs ?? launchdRestartDrainTimeoutMs,
+            launchdRestartDrainTimeoutMs,
+          )
+        : requestedRestartDrainTimeoutMs;
       const restartDrainDeadlineAt =
         isRestart && restartDrainTimeoutMs !== undefined
           ? Date.now() + restartDrainTimeoutMs
           : undefined;
       if (!isRestart) {
-        armForceExitTimer(SHUTDOWN_TIMEOUT_MS);
+        armForceExitTimer(shutdownTimeoutMs);
+      } else if (hasBoundedLaunchdExitTimeout) {
+        // launchd sends SIGKILL once ExitTimeOut elapses. Keep both the active-work
+        // drain and the process watchdog inside that external deadline so the
+        // Gateway can release owned resources before launchd replaces it.
+        armForceExitTimer(shutdownTimeoutMs);
       } else if (restartDrainTimeoutMs !== undefined) {
         // Allow extra time for draining active turns on explicitly capped restarts.
-        armForceExitTimer(restartDrainTimeoutMs + SHUTDOWN_TIMEOUT_MS);
+        armForceExitTimer(restartDrainTimeoutMs + shutdownTimeoutMs);
       }
 
       const formatRestartDrainBudget = () =>
@@ -578,7 +613,7 @@ export async function runGatewayLoop(params: {
           : `with timeout ${restartDrainTimeoutMs}ms`;
       const armCloseForceExitTimerForIndefiniteRestart = () => {
         if (isRestart && restartDrainTimeoutMs === undefined) {
-          armForceExitTimer(SHUTDOWN_TIMEOUT_MS);
+          armForceExitTimer(shutdownTimeoutMs);
         }
       };
       const resolveRestartCloseDrainTimeoutMs = () => {
@@ -586,7 +621,7 @@ export async function runGatewayLoop(params: {
           return null;
         }
         if (restartDrainTimeoutMs === undefined) {
-          return Math.max(0, SHUTDOWN_TIMEOUT_MS - RESTART_CLOSE_REPLY_DRAIN_SHUTDOWN_RESERVE_MS);
+          return Math.max(0, shutdownTimeoutMs - RESTART_CLOSE_REPLY_DRAIN_SHUTDOWN_RESERVE_MS);
         }
         return Math.max(0, (restartDrainDeadlineAt ?? Date.now()) - Date.now());
       };

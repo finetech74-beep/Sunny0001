@@ -45,6 +45,7 @@ vi.mock("../../runtime.js", () => ({
 
 vi.mock("../../infra/restart-intent.js", () => ({
   clearGatewayRestartIntentSync: () => clearGatewayRestartIntentSync(),
+  GATEWAY_LAUNCHD_RESTART_REASON: "gateway.restart.launchd",
   writeGatewayRestartIntentSync: (opts: unknown) => writeGatewayRestartIntentSync(opts),
 }));
 
@@ -467,7 +468,7 @@ describe("runServiceRestart token drift", () => {
     expect(service.restart).not.toHaveBeenCalled();
     expect(writeGatewayRestartIntentSync).toHaveBeenCalledWith({
       targetPid: 1234,
-      reason: "gateway.restart",
+      reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
       intent: { waitMs: 2_500 },
     });
     expect(readJsonLog<{ result?: string; message?: string }>()).toMatchObject({
@@ -696,7 +697,7 @@ describe("runServiceRestart token drift", () => {
 
     expect(writeGatewayRestartIntentSync).toHaveBeenCalledWith({
       targetPid: 1234,
-      reason: "gateway.restart",
+      reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
     });
     expect(clearGatewayRestartIntentSync).not.toHaveBeenCalled();
     expect(service.restart).toHaveBeenCalledTimes(1);
@@ -736,7 +737,7 @@ describe("runServiceRestart token drift", () => {
 
     expect(writeGatewayRestartIntentSync).toHaveBeenCalledWith({
       targetPid: 1234,
-      reason: "gateway.restart",
+      reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
       intent: {
         waitMs: 2_500,
       },
@@ -752,7 +753,7 @@ describe("runServiceRestart token drift", () => {
 
     expect(writeGatewayRestartIntentSync).toHaveBeenCalledWith({
       targetPid: 1234,
-      reason: "gateway.restart",
+      reason: process.platform === "darwin" ? "gateway.restart.launchd" : "gateway.restart",
     });
     expect(clearGatewayRestartIntentSync).toHaveBeenCalledOnce();
   });
