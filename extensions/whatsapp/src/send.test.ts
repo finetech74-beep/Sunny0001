@@ -14,6 +14,7 @@ const hoisted = vi.hoisted(() => ({
   loadOutboundMediaFromUrl: vi.fn(),
   controllerListeners: new Map<string, ActiveWebListener>(),
   transcodeAudioBufferToOpus: vi.fn(),
+  rememberWhatsAppOwnPollCreation: vi.fn(),
 }));
 const loadWebMediaMock = vi.fn();
 let sendMessageWhatsApp: typeof import("./send.js").sendMessageWhatsApp;
@@ -26,6 +27,9 @@ let setLoggerOverride: typeof import("openclaw/plugin-sdk/runtime-env").setLogge
 
 const WHATSAPP_TEST_CFG: OpenClawConfig = {
   channels: { whatsapp: {} },
+};
+const WHATSAPP_TEST_CFG_WITH_POLL_HOOK: OpenClawConfig = {
+  channels: { whatsapp: { pluginHooks: { pollVoteReceived: true } } },
 };
 
 vi.mock("./connection-controller-runtime-context.js", async () => {
@@ -62,6 +66,15 @@ vi.mock("openclaw/plugin-sdk/media-runtime", async () => {
   return {
     ...actual,
     transcodeAudioBufferToOpus: hoisted.transcodeAudioBufferToOpus,
+  };
+});
+
+vi.mock("./inbound/poll-votes.js", async () => {
+  const actual =
+    await vi.importActual<typeof import("./inbound/poll-votes.js")>("./inbound/poll-votes.js");
+  return {
+    ...actual,
+    rememberWhatsAppOwnPollCreation: hoisted.rememberWhatsAppOwnPollCreation,
   };
 });
 
@@ -937,24 +950,38 @@ describe("web outbound", () => {
     });
   });
 
-  it("sends polls via active listener", async () => {
-    const result = await sendPollWhatsApp(
-      "+1555",
-      { question: "Lunch?", options: ["Pizza", "Sushi"], maxSelections: 2 },
-      { verbose: false, cfg: WHATSAPP_TEST_CFG },
-    );
-    expect(result).toEqual({
-      messageId: "poll123",
-      toJid: "1555@s.whatsapp.net",
-    });
-    expect(sendPoll).toHaveBeenCalledWith("+1555", {
-      question: "Lunch?",
-      options: ["Pizza", "Sushi"],
-      maxSelections: 2,
-      durationSeconds: undefined,
-      durationHours: undefined,
-    });
-  });
+  it.each([
+    { cfg: WHATSAPP_TEST_CFG_WITH_POLL_HOOK, ownsPoll: true },
+    { cfg: WHATSAPP_TEST_CFG, ownsPoll: false },
+  ])(
+    "sends polls and records ownership only when the hook is enabled",
+    async ({ cfg, ownsPoll }) => {
+      const result = await sendPollWhatsApp(
+        "+1555",
+        { question: "Lunch?", options: ["Pizza", "Sushi"], maxSelections: 2 },
+        { verbose: false, cfg },
+      );
+      expect(result).toEqual({
+        messageId: "poll123",
+        toJid: "1555@s.whatsapp.net",
+      });
+      expect(sendPoll).toHaveBeenCalledWith("+1555", {
+        question: "Lunch?",
+        options: ["Pizza", "Sushi"],
+        maxSelections: 2,
+        durationSeconds: undefined,
+        durationHours: undefined,
+      });
+      expect(hoisted.rememberWhatsAppOwnPollCreation).toHaveBeenCalledTimes(ownsPoll ? 1 : 0);
+      if (ownsPoll) {
+        expect(hoisted.rememberWhatsAppOwnPollCreation).toHaveBeenCalledWith(
+          "default",
+          "1555@s.whatsapp.net",
+          "poll123",
+        );
+      }
+    },
+  );
 
   it("rejects polls without an accepted provider message key", async () => {
     sendPoll.mockResolvedValueOnce({
