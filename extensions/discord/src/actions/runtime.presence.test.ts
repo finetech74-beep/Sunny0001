@@ -1,5 +1,5 @@
 // Discord tests cover runtime.presence plugin behavior.
-import type { DiscordActionConfig } from "openclaw/plugin-sdk/config-contracts";
+import type { DiscordActionConfig, OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GatewayPlugin } from "../internal/gateway.js";
 import { clearGateways, registerGateway } from "../monitor/gateway-registry.js";
@@ -15,18 +15,22 @@ function createMockGateway(connected = true): GatewayPlugin {
 const presenceEnabled: ActionGate<DiscordActionConfig> = (key) => key === "presence";
 const presenceDisabled: ActionGate<DiscordActionConfig> = () => false;
 
+const DISCORD_TEST_CFG = {
+  channels: { discord: { token: "token" } },
+} as OpenClawConfig;
+
 describe("handleDiscordPresenceAction", () => {
   async function setPresence(
     params: Record<string, unknown>,
     actionGate: ActionGate<DiscordActionConfig> = presenceEnabled,
   ) {
-    return await handleDiscordPresenceAction("setPresence", params, actionGate);
+    return await handleDiscordPresenceAction("setPresence", params, actionGate, DISCORD_TEST_CFG);
   }
 
   beforeEach(() => {
     mockUpdatePresence.mockClear();
     clearGateways();
-    registerGateway(undefined, createMockGateway());
+    registerGateway("default", createMockGateway());
   });
 
   it("sets playing activity", async () => {
@@ -34,6 +38,7 @@ describe("handleDiscordPresenceAction", () => {
       "setPresence",
       { activityType: "playing", activityName: "with fire", status: "online" },
       presenceEnabled,
+      DISCORD_TEST_CFG,
     );
     expect(mockUpdatePresence).toHaveBeenCalledWith({
       since: null,
@@ -141,7 +146,7 @@ describe("handleDiscordPresenceAction", () => {
 
   it("errors when gateway is not connected", async () => {
     clearGateways();
-    registerGateway(undefined, createMockGateway(false));
+    registerGateway("default", createMockGateway(false));
     await expect(setPresence({ status: "dnd" })).rejects.toThrow(/not connected/);
   });
 
@@ -159,8 +164,8 @@ describe("handleDiscordPresenceAction", () => {
   });
 
   it("rejects unknown presence actions", async () => {
-    await expect(handleDiscordPresenceAction("unknownAction", {}, presenceEnabled)).rejects.toThrow(
-      /Unknown presence action/,
-    );
+    await expect(
+      handleDiscordPresenceAction("unknownAction", {}, presenceEnabled, DISCORD_TEST_CFG),
+    ).rejects.toThrow(/Unknown presence action/);
   });
 });
