@@ -13,6 +13,7 @@ import {
 import {
   cleanTsdownOutputRoots,
   createTsdownOutputScanner,
+  describeInsufficientTsdownHeap,
   listTsdownOutputRoots,
   parseTsdownBuildArgs,
   pruneSourceCheckoutBundledPluginNodeModules,
@@ -21,15 +22,17 @@ import {
   pruneUntrackedGeneratedSourceDeclarations,
   resolveTsdownBuildInvocation,
   resolveTsdownBuildInvocations,
+  resolveTsdownBuildPlan,
   resolveTsdownCleanOutputRoots,
   runTsdownBuildInvocation,
 } from "../../scripts/tsdown-build.mts";
 import { createScriptTestHarness } from "./test-helpers.js";
 
 const { createTempDir } = createScriptTestHarness();
+const TEST_HOST_MEMORY_BYTES = 16 * 1024 * 1024 * 1024;
 const NO_MEMORY_LIMIT = {
   cgroupMemoryLimitPaths: [],
-  procMeminfoPath: "/openclaw-test-missing-proc-meminfo",
+  procMemTotalBytes: TEST_HOST_MEMORY_BYTES,
 };
 
 async function expectPathMissing(targetPath: string) {
@@ -290,6 +293,140 @@ describe("resolveTsdownBuildInvocation", () => {
     expect(results[0]?.args.slice(-args.length)).toEqual(args);
   });
 
+  it("freezes one heap budget for admission and every full-build invocation", () => {
+    let memoryReads = 0;
+    const result = resolveTsdownBuildPlan({
+      platform: "linux",
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      cgroupMemoryLimitPaths: ["/test/memory.max"],
+      fs: {
+        readFileSync(filePath: string) {
+          if (filePath !== "/test/memory.max") {
+            throw new Error(`unexpected path ${filePath}`);
+          }
+          memoryReads += 1;
+          return `${(memoryReads === 1 ? 5 : 4) * 1024 * 1024 * 1024}\n`;
+        },
+      },
+    });
+
+    expect(memoryReads).toBe(1);
+    expect(result.heapShortfall).toBeNull();
+    expect(result.invocations).not.toHaveLength(0);
+    for (const invocation of result.invocations) {
+      expect(invocation.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+    }
+  });
+
+  it.each([
+    ["custom config", ["--config", "custom.tsdown.config.ts"]],
+    ["package-only filtered build", ["--filter", TSDOWN_PACKAGE_CONFIG_GROUP]],
+  ])("does not apply full-build admission to a %s", (_label, args) => {
+    const result = resolveTsdownBuildPlan({
+      args,
+      platform: "linux",
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.heapShortfall).toBeNull();
+  });
+
+  it("applies admission to the direct unified declaration plan", () => {
+    const result = resolveTsdownBuildPlan({
+      args: ["--config", "tsdown.config.ts", "--filter", TSDOWN_UNIFIED_CONFIG_GROUP],
+      env: {},
+      cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.heapShortfall?.fatal).toBe(true);
+    expect(result.invocations).toHaveLength(1 + TSDOWN_UNIFIED_DTS_CONFIG_GROUPS.length);
+    expect(
+      resolveTsdownBuildPlan({
+        args: ["--filter", TSDOWN_UNIFIED_CONFIG_GROUP],
+        env: {},
+        cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+      }).heapShortfall?.fatal,
+    ).toBe(true);
+  });
+
+  it.each([
+    [TSDOWN_PACKAGE_CONFIG_GROUP, TSDOWN_UNIFIED_CONFIG_GROUP],
+    [TSDOWN_UNIFIED_CONFIG_GROUP, TSDOWN_PACKAGE_CONFIG_GROUP],
+  ])("admits repeated filters in either order", (first, second) => {
+    const args = ["--filter", first, "--filter", second];
+    const result = resolveTsdownBuildPlan({
+      args,
+      env: {},
+      cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.heapShortfall?.fatal).toBe(true);
+    expect(resolveTsdownCleanOutputRoots(args)).toEqual(
+      expect.arrayContaining(["dist", "packages/agent-core/dist", "packages/ai/dist"]),
+    );
+  });
+
+  it("applies admission to the unfiltered canonical config but not a package-only selector", () => {
+    const full = resolveTsdownBuildPlan({
+      args: ["--config", "tsdown.config.ts"],
+      env: {},
+      cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+    });
+    const packages = resolveTsdownBuildPlan({
+      args: ["--config", "tsdown.config.ts", "--filter", TSDOWN_PACKAGE_CONFIG_GROUP],
+      env: {},
+      cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    expect(full.heapShortfall?.fatal).toBe(true);
+    expect(full.invocations).toHaveLength(2 + TSDOWN_UNIFIED_DTS_CONFIG_GROUPS.length);
+    expect(
+      full.invocations.map((invocation) => {
+        const filterIndex = invocation.args.indexOf("--filter");
+        return invocation.args[filterIndex + 1];
+      }),
+    ).toEqual([
+      TSDOWN_PACKAGE_CONFIG_GROUP,
+      TSDOWN_UNIFIED_CONFIG_GROUP,
+      ...TSDOWN_UNIFIED_DTS_CONFIG_GROUPS,
+    ]);
+    expect(packages.heapShortfall).toBeNull();
+    expect(packages.invocations).toHaveLength(1);
+  });
+
+  it.each([
+    ["Docker default", [], { OPENCLAW_RUN_NODE_SKIP_DTS_BUILD: "1" }],
+    ["CLI override", ["--no-dts"], {}],
+  ])("applies the unified-runtime threshold to a %s plan", (_label, args, env) => {
+    const result = resolveTsdownBuildPlan({
+      args,
+      platform: "linux",
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env,
+      cgroupMemoryLimitBytes: 2 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.maxOldSpaceMb).toBe(1280);
+    expect(result.heapShortfall?.fatal).toBe(true);
+    expect(result.invocations).toHaveLength(2);
+  });
+
+  it("restores declaration-build admission when --dts overrides the Docker default", () => {
+    const result = resolveTsdownBuildPlan({
+      args: ["--dts"],
+      env: { OPENCLAW_RUN_NODE_SKIP_DTS_BUILD: "1" },
+      cgroupMemoryLimitBytes: 2 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.heapShortfall?.fatal).toBe(true);
+  });
+
   it("routes Windows tsdown builds through the pnpm runner instead of shell=true", () => {
     const rootDir = createTempDir("openclaw-pnpm-runner-");
     const npmExecPath = path.join(rootDir, "pnpm.cjs");
@@ -385,6 +522,509 @@ describe("resolveTsdownBuildInvocation", () => {
       cgroupMemoryLimitBytes: 7 * 1024 * 1024 * 1024,
     });
 
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=6400");
+  });
+
+  it("refuses to start when the host budget cannot fit the build", () => {
+    // 1500MiB minus the 768MiB headroom leaves 732MB, well under what the packages pass needs.
+    const shortfall = describeInsufficientTsdownHeap({
+      env: {},
+      cgroupMemoryLimitBytes: 1500 * 1024 * 1024,
+    });
+
+    expect(shortfall?.fatal).toBe(true);
+    expect(shortfall?.message).toContain("resolved OpenClaw build heap is 732MB");
+    expect(shortfall?.message).toContain("OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB=<MB>");
+  });
+
+  it("refuses a host whose slice cannot hold the whole-build peak", () => {
+    // A 4GiB slice resolves a 3328MB heap and clears the early invocations, then dies partway
+    // through the third: the binding constraint is the 4730MiB whole-build peak, not one pass.
+    expect(
+      describeInsufficientTsdownHeap({ env: {}, cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024 })
+        ?.fatal,
+    ).toBe(true);
+  });
+
+  it("admits the smallest slice measured to complete a full build", () => {
+    expect(
+      describeInsufficientTsdownHeap({ env: {}, cgroupMemoryLimitBytes: 5 * 1024 * 1024 * 1024 }),
+    ).toBeNull();
+  });
+
+  it("treats an explicit heap override as the operator's opt-in", () => {
+    const shortfall = describeInsufficientTsdownHeap({
+      env: { OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB: "4096" },
+      cgroupMemoryLimitBytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    expect(shortfall?.fatal).toBe(false);
+    expect(shortfall?.message).toContain(
+      "Continuing because OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB explicitly requests 4096MB",
+    );
+    expect(shortfall?.message).not.toContain("Stopping");
+  });
+
+  it("stays silent when the host budget fits the build", () => {
+    expect(
+      describeInsufficientTsdownHeap({ env: {}, cgroupMemoryLimitBytes: 8 * 1024 * 1024 * 1024 }),
+    ).toBeNull();
+  });
+
+  it("never sizes the heap above a cgroup limit smaller than the old floor", () => {
+    // A floor applied on top of a real limit yields a heap the cgroup cannot honour, so the
+    // build is OOM-killed instead of merely running smaller.
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      cgroupMemoryLimitBytes: 1500 * 1024 * 1024,
+    });
+
+    // 1500 MiB budget minus the 768 MiB headroom, not the former 2048 MiB floor.
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=732");
+  });
+
+  it.each([0, 4096, 1024 * 1024 - 1])(
+    "keeps a %i-byte cgroup limit bounded instead of treating it as unbounded",
+    (cgroupMemoryLimitBytes) => {
+      const result = resolveTsdownBuildInvocation({
+        nodeExecPath: "/usr/bin/node",
+        npmExecPath: "/tmp/pnpm.cjs",
+        env: {},
+        cgroupMemoryLimitBytes,
+      });
+
+      expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=1");
+    },
+  );
+
+  it("does not let Node's advisory cgroup-v1 result override the hard-limit policy", () => {
+    const constrainedMemory = vi
+      .spyOn(process, "constrainedMemory")
+      .mockReturnValue(5 * 1024 * 1024 * 1024);
+
+    try {
+      const result = resolveTsdownBuildInvocation({
+        nodeExecPath: "/usr/bin/node",
+        npmExecPath: "/tmp/pnpm.cjs",
+        env: {},
+        cgroupMemoryLimitPaths: [],
+        procMemTotalBytes: TEST_HOST_MEMORY_BYTES,
+      });
+
+      expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=12288");
+    } finally {
+      constrainedMemory.mockRestore();
+    }
+  });
+
+  it("caps an oversized cgroup limit by host memory", () => {
+    const result = resolveTsdownBuildPlan({
+      env: {},
+      cgroupMemoryLimitBytes: 64 * 1024 * 1024 * 1024,
+      procMemTotalBytes: 4 * 1024 * 1024 * 1024,
+    });
+
+    expect(result.maxOldSpaceMb).toBe(3328);
+    expect(result.heapShortfall?.fatal).toBe(true);
+  });
+
+  it("caps the tsdown heap using the process's own cgroup slice budget", () => {
+    const slicePath = "/user.slice/user-999.slice/user@999.service";
+    // Only the ancestor slice carries a budget; the leaf unit and the v2 root
+    // are unlimited, which is what a systemd-managed build actually looks like.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `0::${slicePath}/app.slice/openclaw-main-update.service\n`],
+      [`/sys/fs/cgroup${slicePath}/memory.high`, `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    // 5 GiB slice budget minus the 768 MiB build headroom.
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("uses the tightest finite cgroup ancestor when the leaf is also bounded", () => {
+    const leafPath = "/user.slice/openclaw.service";
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `0::${leafPath}\n`],
+      [`/sys/fs/cgroup${leafPath}/memory.max`, `${6 * 1024 * 1024 * 1024}\n`],
+      ["/sys/fs/cgroup/user.slice/memory.max", `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("caps the tsdown heap using the legacy v1 memory controller slice budget", () => {
+    const slicePath = "/user.slice/user-999.slice";
+    // A legacy/hybrid host publishes the budget through the v1 memory controller, and the
+    // unified record carries no controllers, so only the v1 walk can find this limit.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `0::/\n7:memory:${slicePath}/openclaw-main-update.service\n`],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 / /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n",
+      ],
+      [`/sys/fs/cgroup/memory${slicePath}/memory.use_hierarchy`, "1\n"],
+      [`/sys/fs/cgroup/memory${slicePath}/memory.limit_in_bytes`, `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("uses the visible ancestor limit from an inherited namespace mount", () => {
+    // cgroup_namespaces(7): an inherited mount rooted at "/.." exposes an ancestor of the
+    // namespace root. The hidden leaf name is unavailable, but the visible root limit still
+    // constrains this process.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", "0::/\n"],
+      ["/proc/self/mountinfo", "30 25 0:26 /.. /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"],
+      ["/sys/fs/cgroup/memory.max", `${5 * 1024 * 1024 * 1024}\n`],
+      ["/proc/meminfo", `MemTotal:       ${16 * 1024 * 1024} kB\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("rejects parent segments in a cgroup record instead of escaping the mount", () => {
+    const pathsRead: string[] = [];
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", "0::/../peer.slice\n"],
+      ["/proc/self/mountinfo", "30 25 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n"],
+      ["/proc/meminfo", `MemTotal:       ${7 * 1024 * 1024} kB\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          pathsRead.push(filePath);
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=6400");
+    expect(pathsRead.some((filePath) => filePath.includes("/sys/fs/peer.slice"))).toBe(false);
+  });
+
+  it("ignores an unrelated mounted subtree for a namespace-root record", () => {
+    // A "/" record plus a mount rooted elsewhere is not a kernel-proven match, so the
+    // limit behind that subtree may belong to an unrelated cgroup. Sizing must fall back
+    // to host memory rather than adopt it.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", "0::/\n"],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 /docker/2f1a9c /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      ],
+      ["/sys/fs/cgroup/memory.max", `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    // Host MemTotal sizing, not the unrelated 5 GiB limit behind that mount.
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=12288");
+  });
+
+  it("caps the tsdown heap when the cgroup mount point is octal-escaped in mountinfo", () => {
+    const slicePath = "/user.slice/user-999.slice/user@999.service";
+    // The kernel escapes a space in the mount point as \040. Matching the field
+    // verbatim misses this mount, and heap sizing silently falls back to host memory.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `0::${slicePath}/app.slice/openclaw-main-update.service\n`],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 / /sys/fs/cgroup\\040dir rw,nosuid - cgroup2 cgroup2 rw\n",
+      ],
+      [`/sys/fs/cgroup dir${slicePath}/memory.high`, `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    // 5 GiB slice budget minus the 768 MiB build headroom.
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("caps the tsdown heap when v1 controllers are co-mounted at the cgroup root", () => {
+    const slicePath = "/user.slice/user-999.slice";
+    // Co-mounted v1 puts memory.limit_in_bytes under the slice directly, with no
+    // per-controller directory, so the mount point has to come from mountinfo.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `2:memory,cpu,cpuacct:${slicePath}/openclaw-main-update.service\n`],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 / /sys/fs/cgroup rw,nosuid - cgroup cgroup rw,memory,cpu,cpuacct\n",
+      ],
+      [`/sys/fs/cgroup${slicePath}/memory.use_hierarchy`, "1\n"],
+      [`/sys/fs/cgroup${slicePath}/memory.limit_in_bytes`, `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("ignores a co-mounted cgroup-v1 soft limit when the hard limit is unbounded", () => {
+    const slicePath = "/user.slice/user-999.slice";
+    const cgroupFiles = new Map([
+      [`/proc/self/cgroup`, `2:memory,cpu:${slicePath}/openclaw-main-update.service\n`],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 / /sys/fs/cgroup rw,nosuid - cgroup cgroup rw,memory,cpu\n",
+      ],
+      [`/sys/fs/cgroup${slicePath}/memory.use_hierarchy`, "1\n"],
+      [`/sys/fs/cgroup${slicePath}/memory.soft_limit_in_bytes`, `${5 * 1024 * 1024 * 1024}\n`],
+      [`/sys/fs/cgroup${slicePath}/memory.limit_in_bytes`, "9223372036854771712\n"],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      procMemTotalBytes: 16 * 1024 * 1024 * 1024,
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=12288");
+  });
+
+  it("ignores a cgroup-v1 parent limit when hierarchy accounting is disabled", () => {
+    const leafPath = "/parent/leaf";
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", `2:memory:${leafPath}\n`],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 / /sys/fs/cgroup/memory rw,nosuid - cgroup cgroup rw,memory\n",
+      ],
+      [`/sys/fs/cgroup/memory${leafPath}/memory.limit_in_bytes`, `${8 * 1024 * 1024 * 1024}\n`],
+      ["/sys/fs/cgroup/memory/parent/memory.use_hierarchy", "0\n"],
+      ["/sys/fs/cgroup/memory/parent/memory.limit_in_bytes", `${4 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=7424");
+  });
+
+  it("caps the tsdown heap when the cgroup mount exposes only a subtree", () => {
+    // A container mount roots cgroupfs at the container's own cgroup, so /proc/self/cgroup
+    // records stay host-absolute and only translate to a visible path via the mount root.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", "0::/docker/abc123/openclaw-main-update.service\n"],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 /docker/abc123 /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      ],
+      ["/sys/fs/cgroup/openclaw-main-update.service/memory.max", `${5 * 1024 * 1024 * 1024}\n`],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("keeps a representable cgroup mount when a later view cannot represent it", () => {
+    // Several mounts can expose one hierarchy; only the first covers this process here, so
+    // retaining just the last-seen view would lose the budget entirely.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", "0::/docker/abc123/openclaw-main-update.service\n"],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 /docker/abc123 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n" +
+          "31 25 0:26 /other/branch /mnt/peer-cgroup rw - cgroup2 cgroup2 rw\n",
+      ],
+      ["/sys/fs/cgroup/openclaw-main-update.service/memory.max", `${5 * 1024 * 1024 * 1024}\n`],
+      ["/test/meminfo", "MemTotal: 7340032 kB\n"],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      procMeminfoPath: "/test/meminfo",
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=4352");
+  });
+
+  it("ignores a cgroup mount that cannot represent this process's cgroup", () => {
+    // An inherited namespace can leave a mount whose subtree holds someone else's cgroup.
+    // Sizing the build from it would apply an unrelated limit, so it must be skipped.
+    const cgroupFiles = new Map([
+      ["/proc/self/cgroup", "0::/other/branch/openclaw-main-update.service\n"],
+      [
+        "/proc/self/mountinfo",
+        "30 25 0:26 /docker/abc123 /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n",
+      ],
+      ["/sys/fs/cgroup/memory.max", `${1024 * 1024 * 1024}\n`],
+      ["/test/meminfo", "MemTotal: 7340032 kB\n"],
+    ]);
+
+    const result = resolveTsdownBuildInvocation({
+      nodeExecPath: "/usr/bin/node",
+      npmExecPath: "/tmp/pnpm.cjs",
+      env: {},
+      procMeminfoPath: "/test/meminfo",
+      fs: {
+        readFileSync(filePath: string) {
+          const contents = cgroupFiles.get(filePath);
+          if (contents === undefined) {
+            throw new Error(`ENOENT: ${filePath}`);
+          }
+          return contents;
+        },
+      },
+    });
+
+    // 7 GiB host total minus headroom, not the unrelated 1 GiB cgroup below the mount.
     expect(result.options.env.NODE_OPTIONS).toBe("--max-old-space-size=6400");
   });
 

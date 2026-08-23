@@ -18,6 +18,7 @@ import {
   terminateManagedChild,
   waitForManagedProcessGroupExit,
 } from "./lib/managed-child-process.mts";
+import { decodeMountInfoPath } from "./lib/mountinfo-path.mjs";
 import { parsePositiveInt } from "./lib/numeric-options.mjs";
 import { assertRealOutputRoot } from "./lib/output-root-guard.mjs";
 import {
@@ -44,13 +45,21 @@ const DEFAULT_CAPTURE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_HEARTBEAT_MS = 30_000;
 const DEFAULT_TSDOWN_MAX_OLD_SPACE_MB = 12288;
 const DEFAULT_WINDOWS_TSDOWN_MAX_OLD_SPACE_MB = 8192;
-const TSDOWN_MAX_OLD_SPACE_MB_ENV = "OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB";
-const MIN_TSDOWN_MAX_OLD_SPACE_MB = 2048;
+export const TSDOWN_MAX_OLD_SPACE_MB_ENV = "OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB";
 const TSDOWN_CGROUP_MEMORY_HEADROOM_MB = 768;
-const CGROUP_MEMORY_LIMIT_PATHS = [
-  "/sys/fs/cgroup/memory.max",
-  "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+const DEFAULT_CGROUP_V2_MOUNT_PATH = "/sys/fs/cgroup";
+const DEFAULT_CGROUP_V1_MEMORY_MOUNT_PATH = "/sys/fs/cgroup/memory";
+const PROC_SELF_CGROUP_PATH = "/proc/self/cgroup";
+const PROC_SELF_MOUNTINFO_PATH = "/proc/self/mountinfo";
+const SERIALIZED_MAIN_CONFIG_GROUPS = [
+  TSDOWN_PACKAGE_CONFIG_GROUP,
+  TSDOWN_UNIFIED_CONFIG_GROUP,
+  ...TSDOWN_UNIFIED_DTS_CONFIG_GROUPS,
 ];
+// The v2 high limit throttles reclaim, so a heap sized above it can stall the build instead of
+// OOM-ing. Cgroup v1's soft limit is only advisory and must not reject an otherwise viable build.
+const CGROUP_V2_MEMORY_LIMIT_FILES = ["memory.max", "memory.high"];
+const CGROUP_V1_MEMORY_LIMIT_FILES = ["memory.limit_in_bytes"];
 const PROC_MEMINFO_PATH = "/proc/meminfo";
 const tsdownStdio = () => ["ignore", "pipe", "pipe"] satisfies ["ignore", "pipe", "pipe"];
 // Build descendants get a short cleanup window; a timed-out build must not hold CI for seconds.
@@ -71,7 +80,7 @@ type OutputRootParams = {
   roots?: string[];
 };
 
-type MemoryLimitParams = {
+export type MemoryLimitParams = {
   cgroupMemoryLimitBytes?: number;
   cgroupMemoryLimitPaths?: string[];
   env?: NodeJS.ProcessEnv;
@@ -79,7 +88,12 @@ type MemoryLimitParams = {
   platform?: string;
   procMeminfoPath?: string;
   procMemTotalBytes?: number;
+  procSelfCgroupPath?: string;
+  procSelfMountinfoPath?: string;
+  resolvedMaxOldSpaceMb?: number;
 };
+
+type CgroupMount = { mountPoint: string; root: string };
 
 type TsdownBuildParams = MemoryLimitParams & {
   args?: string[];
@@ -296,52 +310,64 @@ export function listTsdownOutputRoots() {
   return [...ROOT_TSDOWN_OUTPUT_ROOTS, ...TSDOWN_PACKAGE_OUTPUT_ROOTS];
 }
 
-function readForwardedOption(args: string[], names: string[]) {
+function readForwardedOptions(args: string[], names: string[]) {
+  const values: string[] = [];
   for (const [index, arg] of args.entries()) {
     for (const name of names) {
       if (arg === name) {
-        return args[index + 1];
-      }
-      if (arg.startsWith(`${name}=`)) {
-        return arg.slice(name.length + 1);
+        const value = args[index + 1];
+        if (value !== undefined) {
+          values.push(value);
+        }
+      } else if (arg.startsWith(`${name}=`)) {
+        values.push(arg.slice(name.length + 1));
       }
     }
   }
-  return undefined;
+  return values;
 }
+const readForwardedOption = (args: string[], names: string[]) =>
+  readForwardedOptions(args, names)[0];
 const isFilterFlag = (arg: string | undefined) => arg === "--filter" || arg === "-F";
 const isFilterArg = (arg: string) =>
   isFilterFlag(arg) || arg.startsWith("--filter=") || arg.startsWith("-F=");
+const isConfigArg = (arg: string) =>
+  arg === "--config" ||
+  arg.startsWith("--config=") ||
+  arg === "-c" ||
+  arg.startsWith("-c=") ||
+  arg === "--no-config";
 const isUnifiedDtsGroup = (value: string | undefined) =>
   TSDOWN_UNIFIED_DTS_CONFIG_GROUPS.some((group) => group === value);
 
 /** Limits cleanup to the output roots owned by an explicitly filtered build. */
 export function resolveTsdownCleanOutputRoots(args: string[] = []) {
   const config = readForwardedOption(args, ["--config", "-c"]);
-  const filter = readForwardedOption(args, ["--filter", "-F"]);
+  const filters = readForwardedOptions(args, ["--filter", "-F"]);
   const configPath = config ? path.resolve(config) : undefined;
   const aiConfigPath = path.resolve("tsdown.ai.config.ts");
   const mainConfigPath = path.resolve("tsdown.config.ts");
   const aiRoot = tsdownPackageOutputRoot("ai");
   const packageRoots = TSDOWN_PACKAGE_OUTPUT_ROOTS.filter((root) => root !== aiRoot);
+  const selectedMainRoots = [
+    ...(filters.includes(TSDOWN_PACKAGE_CONFIG_GROUP) ? packageRoots : []),
+    ...(filters.some(
+      (filter) => filter === TSDOWN_UNIFIED_CONFIG_GROUP || isUnifiedDtsGroup(filter),
+    )
+      ? ROOT_TSDOWN_OUTPUT_ROOTS
+      : []),
+  ];
 
   if (configPath === aiConfigPath) {
     return [aiRoot];
   }
   if (configPath === mainConfigPath) {
-    if (filter === TSDOWN_PACKAGE_CONFIG_GROUP) {
-      return packageRoots;
-    }
-    if (filter === TSDOWN_UNIFIED_CONFIG_GROUP || isUnifiedDtsGroup(filter)) {
-      return [...ROOT_TSDOWN_OUTPUT_ROOTS];
-    }
-    return [...ROOT_TSDOWN_OUTPUT_ROOTS, ...packageRoots];
+    return filters.length === 0 || selectedMainRoots.length === 0
+      ? [...ROOT_TSDOWN_OUTPUT_ROOTS, ...packageRoots]
+      : selectedMainRoots;
   }
-  if (!config && filter === TSDOWN_PACKAGE_CONFIG_GROUP) {
-    return [aiRoot, ...packageRoots];
-  }
-  if (!config && (filter === TSDOWN_UNIFIED_CONFIG_GROUP || isUnifiedDtsGroup(filter))) {
-    return [aiRoot, ...ROOT_TSDOWN_OUTPUT_ROOTS];
+  if (!config && filters.length > 0 && selectedMainRoots.length > 0) {
+    return [aiRoot, ...selectedMainRoots];
   }
   return listTsdownOutputRoots();
 }
@@ -470,32 +496,199 @@ function parseCgroupMemoryLimitBytes(value: string) {
     return null;
   }
   const parsed = BigInt(trimmed);
-  if (parsed <= 0n || parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (parsed < 0n || parsed > BigInt(Number.MAX_SAFE_INTEGER)) {
     return null;
   }
   return Number(parsed);
 }
 
+// Controller mount points are host layout, not constants: v1 controllers may be co-mounted at
+// the cgroup root instead of a per-controller directory. Read them where the kernel records
+// them so a slice budget is never missed because a path was assumed.
+function resolveCgroupMountPoints(params: MemoryLimitParams = {}) {
+  const fsImpl = params.fs ?? fs;
+  let rawMountinfo = "";
+  try {
+    rawMountinfo = fsImpl.readFileSync(
+      params.procSelfMountinfoPath ?? PROC_SELF_MOUNTINFO_PATH,
+      "utf8",
+    );
+  } catch {
+    // Unreadable off Linux; the documented defaults still apply.
+  }
+
+  // One hierarchy can be visible through several mounts, and only some of them expose a subtree
+  // containing this process, so every view is kept as a candidate rather than the last one seen.
+  const unified: CgroupMount[] = [];
+  const v1Memory: CgroupMount[] = [];
+  for (const line of rawMountinfo.split("\n")) {
+    // mountinfo separates its variable optional fields from the fstype with a lone "-".
+    const [fields, describe] = line.split(" - ");
+    // mountinfo fields 4 and 5 are the mount root and mount point.
+    const mountFields = (fields ?? "").split(" ");
+    const rawRoot = mountFields[3];
+    const rawMountPoint = mountFields[4];
+    const [fsType, , superOptions] = (describe ?? "").split(" ");
+    if (!rawMountPoint || !rawRoot) {
+      continue;
+    }
+    // The kernel escapes space, tab, newline, and backslash in these two fields, so
+    // matching them verbatim would miss any cgroup path containing one of them.
+    const root = decodeMountInfoPath(rawRoot);
+    const mountPoint = decodeMountInfoPath(rawMountPoint);
+    if (fsType === "cgroup2") {
+      unified.push({ mountPoint, root });
+    } else if (fsType === "cgroup" && (superOptions ?? "").split(",").includes("memory")) {
+      v1Memory.push({ mountPoint, root });
+    }
+  }
+  return {
+    unified:
+      unified.length > 0 ? unified : [{ mountPoint: DEFAULT_CGROUP_V2_MOUNT_PATH, root: "/" }],
+    v1Memory:
+      v1Memory.length > 0
+        ? v1Memory
+        : [{ mountPoint: DEFAULT_CGROUP_V1_MEMORY_MOUNT_PATH, root: "/" }],
+  };
+}
+
+// mountinfo field 4 is the subtree a cgroupfs mount exposes, so /proc/self/cgroup records are
+// relative to it: under a container mount the visible leaf is the mount point itself, not the
+// host-absolute path. A record outside that subtree is not reachable through this mount, and
+// probing the mount root instead would size the build from an unrelated cgroup's limit.
+function relativeCgroupPath(mountRoot: string, cgroupPath: string) {
+  if (cgroupPath.split("/").includes("..")) {
+    return null;
+  }
+  if (mountRoot === "/") {
+    return cgroupPath;
+  }
+  const mountRootSegments = mountRoot.split("/").filter(Boolean);
+  if (mountRootSegments.length > 0 && mountRootSegments.every((segment) => segment === "..")) {
+    // cgroup_namespaces(7): an inherited mount rooted at /.. exposes a real ancestor of
+    // the namespace root. Its root limit still constrains this process even when the hidden
+    // leaf name cannot be reconstructed.
+    return "/";
+  }
+  if (mountRootSegments.includes("..")) {
+    return null;
+  }
+  // A namespace-root record proves nothing about a mount rooted elsewhere: the kernel
+  // contract does not make "/" plus an arbitrary subtree a match, so adopting that pair
+  // could cap the heap from an unrelated cgroup. Fail closed to host sizing instead.
+  if (cgroupPath === "/") {
+    return null;
+  }
+  if (cgroupPath === mountRoot) {
+    return "/";
+  }
+  return cgroupPath.startsWith(`${mountRoot}/`) ? cgroupPath.slice(mountRoot.length) : null;
+}
+
+// A systemd slice budget lives on the process's own cgroup, never on a hierarchy root, so
+// probing only the root misses every limit outside a namespaced container. Legacy and hybrid
+// hosts publish that same budget through the v1 memory controller instead of the `0::` record,
+// so both hierarchies are walked leaf-to-root; depth 0 is the root probe.
+function resolveCgroupMemoryLimitPaths(params: MemoryLimitParams = {}) {
+  const fsImpl = params.fs ?? fs;
+  let rawCgroup = "";
+  try {
+    rawCgroup = fsImpl.readFileSync(params.procSelfCgroupPath ?? PROC_SELF_CGROUP_PATH, "utf8");
+  } catch {
+    // Unreadable off Linux; the hierarchy roots below still apply.
+  }
+
+  const paths: string[] = [];
+  const addHierarchy = (
+    mounts: CgroupMount[],
+    limitFiles: string[],
+    cgroupPath: string,
+    hierarchyFile?: string,
+  ) => {
+    for (const mount of mounts) {
+      const relative = relativeCgroupPath(mount.root, cgroupPath ?? mount.root);
+      if (relative === null) {
+        continue;
+      }
+      const segments = relative.split("/").filter(Boolean);
+      for (let depth = segments.length; depth >= 0; depth -= 1) {
+        if (hierarchyFile && depth < segments.length) {
+          try {
+            const hierarchyPath = path.join(
+              mount.mountPoint,
+              ...segments.slice(0, depth),
+              hierarchyFile,
+            );
+            if (fsImpl.readFileSync(hierarchyPath, "utf8").trim() !== "1") {
+              continue;
+            }
+          } catch {
+            continue;
+          }
+        }
+        for (const limitFile of limitFiles) {
+          paths.push(path.join(mount.mountPoint, ...segments.slice(0, depth), limitFile));
+        }
+      }
+    }
+  };
+
+  const mounts = resolveCgroupMountPoints(params);
+  let sawMemoryRecord = false;
+  for (const line of rawCgroup.split("\n")) {
+    const record = /^\d+:([^:]*):(.*)$/u.exec(line);
+    if (!record) {
+      continue;
+    }
+    const controllers = record[1] ?? "";
+    if (controllers === "") {
+      sawMemoryRecord = true;
+      addHierarchy(mounts.unified, CGROUP_V2_MEMORY_LIMIT_FILES, record[2] ?? "");
+    } else if (controllers.split(",").includes("memory")) {
+      sawMemoryRecord = true;
+      addHierarchy(
+        mounts.v1Memory,
+        CGROUP_V1_MEMORY_LIMIT_FILES,
+        record[2] ?? "",
+        "memory.use_hierarchy",
+      );
+    }
+  }
+  // Only probe the mounts blind when this process has no memory cgroup record at all; a record
+  // that no mount can represent means the limit is unreadable here, not that the root applies.
+  if (!sawMemoryRecord) {
+    for (const mount of mounts.unified) {
+      addHierarchy([mount], CGROUP_V2_MEMORY_LIMIT_FILES, mount.root);
+    }
+    for (const mount of mounts.v1Memory) {
+      addHierarchy([mount], CGROUP_V1_MEMORY_LIMIT_FILES, mount.root);
+    }
+  }
+  return paths;
+}
+
 function readCgroupMemoryLimitBytes(params: MemoryLimitParams = {}) {
   const configuredLimit = params.cgroupMemoryLimitBytes;
-  if (configuredLimit && Number.isFinite(configuredLimit) && configuredLimit > 0) {
+  if (configuredLimit !== undefined && Number.isFinite(configuredLimit) && configuredLimit >= 0) {
     return Math.trunc(configuredLimit);
   }
 
   const fsImpl = params.fs ?? fs;
-  const paths = params.cgroupMemoryLimitPaths ?? CGROUP_MEMORY_LIMIT_PATHS;
+  const paths = params.cgroupMemoryLimitPaths ?? resolveCgroupMemoryLimitPaths(params);
+  // An ancestor may bound the leaf, so the tightest limit in the chain wins.
+  let tightestLimitBytes: number | null = null;
   for (const limitPath of paths) {
     try {
       const limitBytes = parseCgroupMemoryLimitBytes(fsImpl.readFileSync(limitPath, "utf8"));
-      if (limitBytes !== null) {
-        return limitBytes;
+      if (limitBytes !== null && (tightestLimitBytes === null || limitBytes < tightestLimitBytes)) {
+        tightestLimitBytes = limitBytes;
       }
     } catch {
       // Missing cgroup files are expected outside Linux containers.
     }
   }
 
-  return null;
+  return tightestLimitBytes;
 }
 
 function parseProcMemTotalBytes(value: string) {
@@ -528,6 +721,9 @@ function readProcMemTotalBytes(params: MemoryLimitParams = {}) {
 }
 
 function resolveTsdownMaxOldSpaceMb(params: MemoryLimitParams = {}) {
+  if (params.resolvedMaxOldSpaceMb !== undefined) {
+    return params.resolvedMaxOldSpaceMb;
+  }
   const defaultMaxOldSpaceMb =
     (params.platform ?? process.platform) === "win32"
       ? DEFAULT_WINDOWS_TSDOWN_MAX_OLD_SPACE_MB
@@ -540,21 +736,68 @@ function resolveTsdownMaxOldSpaceMb(params: MemoryLimitParams = {}) {
     return envOverride;
   }
 
-  const limitBytes = readCgroupMemoryLimitBytes(params) ?? readProcMemTotalBytes(params);
+  const cgroupLimitBytes = readCgroupMemoryLimitBytes(params);
+  const physicalLimitBytes = readProcMemTotalBytes(params);
+  const limitBytes =
+    cgroupLimitBytes === null || physicalLimitBytes === null
+      ? (cgroupLimitBytes ?? physicalLimitBytes)
+      : Math.min(cgroupLimitBytes, physicalLimitBytes);
   if (limitBytes === null) {
     return defaultMaxOldSpaceMb;
   }
 
   const limitMb = Math.floor(limitBytes / 1024 / 1024);
-  if (limitMb <= 0) {
-    return defaultMaxOldSpaceMb;
-  }
-
-  const cgroupCap = Math.max(
-    MIN_TSDOWN_MAX_OLD_SPACE_MB,
-    limitMb - TSDOWN_CGROUP_MEMORY_HEADROOM_MB,
-  );
+  // Never exceed the budget just discovered: a floor applied on top of a real limit produces
+  // a heap the cgroup cannot honour, which is an OOM kill rather than a smaller build.
+  const cgroupCap = Math.max(1, limitMb - TSDOWN_CGROUP_MEMORY_HEADROOM_MB);
   return Math.min(defaultMaxOldSpaceMb, cgroupCap);
+}
+
+/**
+ * Measured against this repo by running the full eleven-invocation build inside real cgroups.
+ * A 5GiB slice resolves this heap, completes, and peaks at 4730MiB. A 4GiB slice (3328MB heap)
+ * and a 2816MiB slice (2048MB heap) are both killed in the third, unified-runtime invocation,
+ * which also runs when declarations are disabled. Roughly 380MiB of the peak is rolldown, a
+ * native addon which --max-old-space-size does not govern at all.
+ */
+const MEASURED_MIN_TSDOWN_HEAP_MB = 4352;
+
+/**
+ * Describes a host that cannot fit the build, or null when it can. Reported before any
+ * output is cleaned: a host that cannot rebuild must not also lose the build it already
+ * has. Fatal by default because continuing either aborts partway through the invocation
+ * list or, when the heap outruns a container limit, thrashes at the ceiling instead of
+ * failing, which starves every other process on the machine.
+ */
+export function describeInsufficientTsdownHeap(params: MemoryLimitParams = {}) {
+  const maxOldSpaceMb = resolveTsdownMaxOldSpaceMb(params);
+  if (maxOldSpaceMb >= MEASURED_MIN_TSDOWN_HEAP_MB) {
+    return null;
+  }
+  const env = params.env ?? process.env;
+  const explicitHeapMb = parsePositiveIntegerEnv(
+    env[TSDOWN_MAX_OLD_SPACE_MB_ENV],
+    TSDOWN_MAX_OLD_SPACE_MB_ENV,
+  );
+  const fatal = explicitHeapMb === null;
+  const outcome = fatal
+    ? [
+        "Stopping before any build output is removed. Pick one:",
+        "  - give this machine or container more memory",
+        `  - set ${TSDOWN_MAX_OLD_SPACE_MB_ENV}=<MB> to explicitly attempt the build anyway`,
+      ]
+    : [
+        `Continuing because ${TSDOWN_MAX_OLD_SPACE_MB_ENV} explicitly requests ${explicitHeapMb}MB. Existing build output will now be cleaned; the build may stall or fail.`,
+      ];
+  return {
+    fatal,
+    message: [
+      `[tsdown-build] The resolved OpenClaw build heap is ${maxOldSpaceMb}MB, ` +
+        `and a full build needs ${MEASURED_MIN_TSDOWN_HEAP_MB}MB, peaking near 4.7GB once rolldown's ` +
+        `native allocations are counted; those are not covered by --max-old-space-size.`,
+      ...outcome,
+    ].join("\n"),
+  };
 }
 
 function parseMaxOldSpaceSizeMb(value: unknown, fallbackMb: number) {
@@ -739,6 +982,11 @@ export function resolveTsdownBuildInvocation(
   };
 }
 
+function selectsMainConfig(args: string[]) {
+  const config = readForwardedOption(args, ["--config", "-c"]);
+  return config !== undefined && path.resolve(config) === path.resolve("tsdown.config.ts");
+}
+
 /** Builds declarations in dependency order without overlapping the largest graphs. */
 export function resolveTsdownBuildInvocations(params: TsdownBuildParams = {}) {
   const forwardedArgs = params.args ?? [];
@@ -752,36 +1000,33 @@ export function resolveTsdownBuildInvocations(params: TsdownBuildParams = {}) {
   const declarationsEnabled = dtsArg
     ? dtsArg === "--dts"
     : env[RUN_NODE_SKIP_DTS_BUILD_ENV] !== "1";
-  const hasForwardedConfig = aiArgs.some(
-    (arg) =>
-      arg === "--config" ||
-      arg.startsWith("--config=") ||
-      arg === "-c" ||
-      arg.startsWith("-c=") ||
-      arg === "--no-config",
-  );
+  const hasForwardedConfig = aiArgs.some(isConfigArg);
 
-  const forwardedConfig = readForwardedOption(forwardedArgs, ["--config", "-c"]);
-  const forwardedFilter = readForwardedOption(forwardedArgs, ["--filter", "-F"]);
-  const mainConfigPath = path.resolve("tsdown.config.ts");
-  const selectsMainUnifiedBuild =
-    forwardedConfig !== undefined &&
-    path.resolve(forwardedConfig) === mainConfigPath &&
-    forwardedFilter === TSDOWN_UNIFIED_CONFIG_GROUP;
   const declarationEnv =
     declarationsEnabled && env[RUN_NODE_SKIP_DTS_BUILD_ENV] === "1"
       ? { ...env, [RUN_NODE_SKIP_DTS_BUILD_ENV]: "0" }
       : env;
 
   if (hasForwardedConfig) {
-    if (declarationsEnabled && selectsMainUnifiedBuild) {
-      return [TSDOWN_UNIFIED_CONFIG_GROUP, ...TSDOWN_UNIFIED_DTS_CONFIG_GROUPS].map((group) =>
-        resolveTsdownBuildInvocation({
-          ...params,
-          args: ["--filter", group, ...aiArgs],
-          env: declarationEnv,
-        }),
-      );
+    if (declarationsEnabled && selectsMainConfig(forwardedArgs)) {
+      const filters = readForwardedOptions(forwardedArgs, ["--filter", "-F"]);
+      const firstGroupIndex =
+        filters.length === 0
+          ? 0
+          : filters.includes(TSDOWN_UNIFIED_CONFIG_GROUP)
+            ? filters.includes(TSDOWN_PACKAGE_CONFIG_GROUP)
+              ? 0
+              : 1
+            : -1;
+      if (firstGroupIndex >= 0) {
+        return SERIALIZED_MAIN_CONFIG_GROUPS.slice(firstGroupIndex).map((group) =>
+          resolveTsdownBuildInvocation({
+            ...params,
+            args: ["--filter", group, ...aiArgs],
+            env: declarationEnv,
+          }),
+        );
+      }
     }
     return [resolveTsdownBuildInvocation(params)];
   }
@@ -802,11 +1047,7 @@ export function resolveTsdownBuildInvocations(params: TsdownBuildParams = {}) {
     return invocations;
   }
 
-  for (const group of [
-    TSDOWN_PACKAGE_CONFIG_GROUP,
-    TSDOWN_UNIFIED_CONFIG_GROUP,
-    ...TSDOWN_UNIFIED_DTS_CONFIG_GROUPS,
-  ]) {
+  for (const group of SERIALIZED_MAIN_CONFIG_GROUPS) {
     invocations.push(
       resolveTsdownBuildInvocation({
         ...params,
@@ -816,6 +1057,28 @@ export function resolveTsdownBuildInvocations(params: TsdownBuildParams = {}) {
     );
   }
   return invocations;
+}
+
+function isFullTsdownBuildPlan(args: string[]) {
+  const filters = readForwardedOptions(args, ["--filter", "-F"]);
+  const selectsUnifiedRuntime =
+    filters.length === 0 || filters.includes(TSDOWN_UNIFIED_CONFIG_GROUP);
+  return selectsUnifiedRuntime && (!args.some(isConfigArg) || selectsMainConfig(args));
+}
+
+export function resolveTsdownBuildPlan(params: TsdownBuildParams = {}) {
+  const maxOldSpaceMb = resolveTsdownMaxOldSpaceMb(params);
+  const preparedParams = {
+    ...params,
+    resolvedMaxOldSpaceMb: maxOldSpaceMb,
+  };
+  return {
+    maxOldSpaceMb,
+    heapShortfall: isFullTsdownBuildPlan(params.args ?? [])
+      ? describeInsufficientTsdownHeap(preparedParams)
+      : null,
+    invocations: resolveTsdownBuildInvocations(preparedParams),
+  };
 }
 
 type TaskkillRunner = (
@@ -1027,19 +1290,27 @@ if (isMainModule()) {
     console.log(tsdownBuildUsage());
     process.exit(0);
   }
+  const plan = resolveTsdownBuildPlan({ args: args.forwardedArgs });
+  const heapShortfall = plan.heapShortfall;
+  if (heapShortfall) {
+    if (heapShortfall.fatal) {
+      console.error(heapShortfall.message);
+      process.exit(1);
+    }
+    console.warn(heapShortfall.message);
+  }
   pruneSourceCheckoutBundledPluginNodeModules();
   pruneUntrackedGeneratedSourceDeclarations();
   pruneStaleRuntimeSymlinks();
   cleanTsdownOutputRoots({ roots: resolveTsdownCleanOutputRoots(args.forwardedArgs) });
-  const invocations = resolveTsdownBuildInvocations({ args: args.forwardedArgs });
   let result: TsdownBuildResult | undefined;
-  for (const [index, invocation] of invocations.entries()) {
+  for (const [index, invocation] of plan.invocations.entries()) {
     const startedAt = performance.now();
     result = await runTsdownBuildInvocation(invocation);
     // Per-invocation timing separates the AI-declarations pass from the main
     // graph in CI logs; the combined step is otherwise a single opaque cost.
     console.log(
-      `[tsdown-build] invocation ${index + 1}/${invocations.length} finished in ${((performance.now() - startedAt) / 1000).toFixed(1)}s`,
+      `[tsdown-build] invocation ${index + 1}/${plan.invocations.length} finished in ${((performance.now() - startedAt) / 1000).toFixed(1)}s`,
     );
     if (result.status !== 0 || result.hasIneffectiveDynamicImport || result.fatalUnresolvedImport) {
       break;
