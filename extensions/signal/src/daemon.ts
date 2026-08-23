@@ -4,6 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+import {
+  ensurePortAvailable,
+  extractErrorCode,
+  formatErrorMessage,
+} from "openclaw/plugin-sdk/security-runtime";
+import { waitForTransportReady } from "openclaw/plugin-sdk/transport-ready-runtime";
+import { signalCheck } from "./client-adapter.js";
 
 type SignalDaemonOpts = {
   cliPath: string;
@@ -33,8 +40,85 @@ type SignalDaemonExitEvent = {
   signal: NodeJS.Signals | null;
 };
 
+export type SignalJsonRpcProcess = SignalDaemonHandle & {
+  stdin: NodeJS.WritableStream;
+  stdout: NodeJS.ReadableStream;
+};
+
 export function formatSignalDaemonExit(exit: SignalDaemonExitEvent): string {
   return `signal daemon exited (source=${exit.source} code=${exit.code ?? "null"} signal=${exit.signal ?? "null"})`;
+}
+
+function formatSignalDaemonEndpoint(httpHost: string, httpPort: number): string {
+  return `${httpHost.includes(":") ? `[${httpHost}]` : httpHost}:${httpPort}`;
+}
+
+export async function assertSignalDaemonEndpointAvailable(params: {
+  httpHost: string;
+  httpPort: number;
+  abortSignal?: AbortSignal;
+}): Promise<void> {
+  try {
+    await ensurePortAvailable(params.httpPort, params.httpHost, params.abortSignal);
+  } catch (error) {
+    if (params.abortSignal?.aborted) {
+      throw params.abortSignal.reason;
+    }
+    const isPortCollision =
+      extractErrorCode(error) === "EADDRINUSE" ||
+      (error instanceof Error && error.name === "PortInUseError");
+    if (!isPortCollision) {
+      // The operator-selected signal-cli may have stronger bind permissions than OpenClaw.
+      // Only a confirmed collision is authoritative from this parent-process probe.
+      return;
+    }
+    const endpoint = formatSignalDaemonEndpoint(params.httpHost, params.httpPort);
+    throw new Error(
+      `Signal managed native endpoint ${endpoint} is unavailable: ${formatErrorMessage(error)} Stop the conflicting service, configure this Signal account with a different transport.httpPort, or use external-native for an intentionally operator-managed daemon.`,
+      {
+        cause: error,
+      },
+    );
+  }
+}
+
+export async function waitForSignalDaemonReady(params: {
+  baseUrl: string;
+  abortSignal?: AbortSignal;
+  startupDeadlineMs: number;
+  logAfterMs: number;
+  logIntervalMs?: number;
+  runtime: RuntimeEnv;
+  waitForTransportReadyFn?: typeof waitForTransportReady;
+}): Promise<void> {
+  const waitForTransportReadyFn = params.waitForTransportReadyFn ?? waitForTransportReady;
+  const timeoutMs = Math.max(0, params.startupDeadlineMs - Date.now());
+  await waitForTransportReadyFn({
+    label: "signal daemon",
+    timeoutMs,
+    logAfterMs: params.logAfterMs,
+    logIntervalMs: params.logIntervalMs,
+    pollIntervalMs: 150,
+    abortSignal: params.abortSignal,
+    runtime: params.runtime,
+    check: async () => {
+      const remainingMs = params.startupDeadlineMs - Date.now();
+      if (remainingMs <= 0) {
+        return { ok: false, error: "startup deadline exceeded" };
+      }
+      const res = await signalCheck(params.baseUrl, Math.min(1_000, remainingMs));
+      if (Date.now() >= params.startupDeadlineMs) {
+        return { ok: false, error: "startup deadline exceeded" };
+      }
+      if (res.ok) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: res.error ?? (res.status ? `HTTP ${res.status}` : "unreachable"),
+      };
+    },
+  });
 }
 
 function isRecoverableSignalCliReceiveException(line: string): boolean {
@@ -121,15 +205,14 @@ function buildDaemonArgs(opts: SignalDaemonOpts): string[] {
   return args;
 }
 
-export function spawnSignalDaemon(opts: SignalDaemonOpts): SignalDaemonHandle {
-  const args = buildDaemonArgs(opts);
-  // The executable is operator-selected or setup-discovered signal-cli.
-  // Runtime message content only flows through the daemon HTTP API, not argv.
-  const child = spawn(opts.cliPath, args, {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const log = opts.runtime?.log ?? (() => {});
-  const error = opts.runtime?.error ?? (() => {});
+function bindSignalProcess(params: {
+  child: ReturnType<typeof spawn>;
+  runtime?: RuntimeEnv;
+  bindStdout: boolean;
+}): SignalDaemonHandle {
+  const { child } = params;
+  const log = params.runtime?.log ?? (() => {});
+  const error = params.runtime?.error ?? (() => {});
   let exited = false;
   let settledExit = false;
   let stopPromise: Promise<void> | undefined;
@@ -146,7 +229,9 @@ export function spawnSignalDaemon(opts: SignalDaemonOpts): SignalDaemonHandle {
     resolveExit(value);
   };
 
-  bindSignalCliOutput({ stream: child.stdout, log, error });
+  if (params.bindStdout) {
+    bindSignalCliOutput({ stream: child.stdout, log, error });
+  }
   bindSignalCliOutput({ stream: child.stderr, log, error });
   child.once("exit", (code, signal) => {
     settleExit({
@@ -215,4 +300,31 @@ export function spawnSignalDaemon(opts: SignalDaemonOpts): SignalDaemonHandle {
       return stopPromise;
     },
   };
+}
+
+export function spawnSignalDaemon(opts: SignalDaemonOpts): SignalDaemonHandle {
+  // The executable is operator-selected or setup-discovered signal-cli.
+  // Runtime message content only flows through the daemon HTTP API, not argv.
+  const child = spawn(opts.cliPath, buildDaemonArgs(opts), {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return bindSignalProcess({ child, runtime: opts.runtime, bindStdout: true });
+}
+
+export function spawnSignalJsonRpcProcess(opts: {
+  cliPath: string;
+  configPath?: string;
+  runtime?: RuntimeEnv;
+}): SignalJsonRpcProcess {
+  const args: string[] = [];
+  if (opts.configPath?.trim()) {
+    args.push("--config", resolveSignalCliConfigPath(opts.configPath));
+  }
+  args.push("jsonRpc", "--receive-mode", "manual");
+  const child = spawn(opts.cliPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+  const handle = bindSignalProcess({ child, runtime: opts.runtime, bindStdout: false });
+  if (!child.stdin || !child.stdout) {
+    throw new Error("signal-cli jsonRpc pipes unavailable");
+  }
+  return { ...handle, stdin: child.stdin, stdout: child.stdout };
 }

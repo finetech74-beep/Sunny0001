@@ -1,12 +1,27 @@
 // Signal tests cover daemon plugin behavior.
 import { EventEmitter, once } from "node:events";
+import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { spawnSignalDaemon } from "./daemon.js";
+import {
+  assertSignalDaemonEndpointAvailable,
+  spawnSignalDaemon,
+  spawnSignalJsonRpcProcess,
+} from "./daemon.js";
 
 const spawnMock = vi.hoisted(() => vi.fn());
+const ensurePortAvailableMock = vi.hoisted(() => vi.fn());
+
+vi.mock("openclaw/plugin-sdk/security-runtime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/security-runtime")>();
+  ensurePortAvailableMock.mockImplementation(actual.ensurePortAvailable);
+  return {
+    ...actual,
+    ensurePortAvailable: (...args: unknown[]) => ensurePortAvailableMock(...args),
+  };
+});
 
 vi.mock("node:child_process", () => ({ spawn: spawnMock }));
 
@@ -14,12 +29,14 @@ function createMockChild() {
   const child = new EventEmitter() as EventEmitter & {
     pid: number;
     killed: boolean;
+    stdin: PassThrough;
     stdout: PassThrough;
     stderr: PassThrough;
     kill: ReturnType<typeof vi.fn>;
   };
   child.pid = 1234;
   child.killed = false;
+  child.stdin = new PassThrough();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
   child.kill = vi.fn(() => true);
@@ -32,22 +49,91 @@ beforeEach(() => {
   child = createMockChild();
   spawnMock.mockReset();
   spawnMock.mockReturnValue(child);
+  ensurePortAvailableMock.mockClear();
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  child.stdin.end();
   child.stdout.end();
   child.stderr.end();
   child.removeAllListeners();
 });
 
 describe("spawnSignalDaemon", () => {
+  it("owns setup JSON-RPC through the child pipes", () => {
+    const process = spawnSignalJsonRpcProcess({
+      cliPath: "signal-cli",
+      configPath: "~/.openclaw/signal-cli",
+    });
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      "signal-cli",
+      [
+        "--config",
+        path.join(os.homedir(), ".openclaw/signal-cli"),
+        "jsonRpc",
+        "--receive-mode",
+        "manual",
+      ],
+      { stdio: ["pipe", "pipe", "pipe"] },
+    );
+    expect(process.stdin).toBe(child.stdin);
+    expect(process.stdout).toBe(child.stdout);
+  });
+
+  it("rejects an occupied managed endpoint with actionable port guidance", async () => {
+    const listener = createServer();
+    await new Promise<void>((resolve, reject) => {
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", resolve);
+    });
+    const address = listener.address();
+    if (!address || typeof address === "string") {
+      throw new Error("Expected a TCP listener address");
+    }
+
+    try {
+      await expect(
+        assertSignalDaemonEndpointAvailable({
+          httpHost: "127.0.0.1",
+          httpPort: address.port,
+        }),
+      ).rejects.toThrow(
+        `Signal managed native endpoint 127.0.0.1:${address.port} is unavailable: Port ${address.port} is already in use. Stop the conflicting service, configure this Signal account with a different transport.httpPort, or use external-native for an intentionally operator-managed daemon.`,
+      );
+      expect(listener.listening).toBe(true);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        listener.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+    await expect(
+      assertSignalDaemonEndpointAvailable({ httpHost: "127.0.0.1", httpPort: address.port }),
+    ).resolves.toBeUndefined();
+  });
+
+  it("defers non-collision bind failures to the operator-selected daemon", async () => {
+    const bindError = Object.assign(new Error("bind EACCES 127.0.0.1:443"), {
+      code: "EACCES",
+    });
+    ensurePortAvailableMock.mockRejectedValueOnce(bindError);
+
+    await expect(
+      assertSignalDaemonEndpointAvailable({
+        httpHost: "127.0.0.1",
+        httpPort: 443,
+      }),
+    ).resolves.toBeUndefined();
+  });
+
   it("expands home-relative configPath before passing it to signal-cli", () => {
     spawnSignalDaemon({
       cliPath: "signal-cli",
       configPath: "~/.openclaw/signal-cli",
       httpHost: "127.0.0.1",
       httpPort: 8080,
+      receiveMode: "manual",
     });
 
     expect(spawnMock).toHaveBeenCalledWith(
@@ -59,6 +145,8 @@ describe("spawnSignalDaemon", () => {
         "--http",
         "127.0.0.1:8080",
         "--no-receive-stdout",
+        "--receive-mode",
+        "manual",
       ],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
