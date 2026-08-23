@@ -623,7 +623,7 @@ suite.define(() => {
         return {
           badgeColor: badge ? getComputedStyle(badge).color : "",
           backgroundColor: getComputedStyle(element).backgroundColor,
-          iconPoints: icon?.querySelector("polyline")?.getAttribute("points") ?? "",
+          iconPath: icon?.querySelector("path")?.getAttribute("d") ?? "",
           infoColor,
           infoSubtle,
         };
@@ -639,9 +639,9 @@ suite.define(() => {
 
       expect(pendingPresentation).toMatchObject({
         badgeColor: pendingPresentation.infoColor,
-        backgroundColor: pendingPresentation.infoSubtle,
-        iconPoints: "15 10 20 15 15 20",
+        iconPath: "M12 19V5m-7 7 7-7 7 7",
       });
+      expect(pendingPresentation.backgroundColor).not.toBe(pendingPresentation.infoSubtle);
       await page.getByRole("button", { name: "Stop generating" }).waitFor({ timeout: 10_000 });
     } finally {
       await suite.closeBrowserContext(context);
