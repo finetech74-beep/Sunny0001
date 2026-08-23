@@ -49,6 +49,8 @@ import {
   CRABBOX_WARMUP_TIMEOUT_MS,
   resolveCrabboxProvisionBaseTimeoutMs,
   resolveCrabboxProvisionCallTimeoutMs,
+  CRABBOX_MACHINE0_PROVISION_TIMEOUT_MS,
+  CRABBOX_MACHINE0_WARMUP_TIMEOUT_MS,
 } from "./crabbox-worker-timeouts.js";
 import { loadCrabboxWorkerWallpaperBase64 } from "./crabbox-worker-wallpaper.js";
 
@@ -225,6 +227,7 @@ async function waitForProvisionReady(
   },
 ): Promise<ParsedInspect> {
   let inspect = params.inspect;
+  let authoritativeAbsence = false;
   const inspectAgain = async (): Promise<ParsedInspect> => {
     const replay = await inspectWithContext({
       context: { binary: params.binary, provider: params.provider },
@@ -234,6 +237,7 @@ async function waitForProvisionReady(
       timeoutMs: remainingProvisionTimeout(params.deadline, CRABBOX_LIFECYCLE_TIMEOUT_MS),
     });
     if (replay.status === "unknown") {
+      authoritativeAbsence = true;
       throw new Error("Crabbox operation lease disappeared while waiting for SSH readiness");
     }
     return replay.inspect;
@@ -255,10 +259,10 @@ async function waitForProvisionReady(
     }
     return inspect;
   } catch (error) {
-    if (error instanceof WorkerProviderError) {
-      return await failProvisionAfterCleanup({ ...params, id: inspect.id }, error);
+    if (authoritativeAbsence) {
+      throw error;
     }
-    throw error;
+    return await failProvisionAfterCleanup({ ...params, id: inspect.id }, error);
   }
 }
 
@@ -480,7 +484,13 @@ export function createCrabboxWorkerProvider(
     provisionBeforeInstallation: true,
     requiresNodeEnrollment: true,
     resolveProvisionTimeoutMs(profile) {
-      return resolveCrabboxProvisionCallTimeoutMs(parseCrabboxProfile(profile));
+      const parsed = parseCrabboxProfile(profile);
+      return (
+        resolveCrabboxProvisionCallTimeoutMs(parsed) +
+        (parsed.provider === "machine0"
+          ? CRABBOX_MACHINE0_PROVISION_TIMEOUT_MS - resolveCrabboxProvisionBaseTimeoutMs(parsed)
+          : 0)
+      );
     },
     async provision(
       profile: WorkerProfile,
@@ -495,6 +505,7 @@ export function createCrabboxWorkerProvider(
         );
       }
       const parsed = requestedClass ? { ...configured, class: requestedClass } : configured;
+      const isMachine0Provider = parsed.provider === "machine0";
       const warmupTimeoutMs = parsed.desktop
         ? CRABBOX_DESKTOP_WARMUP_TIMEOUT_MS
         : CRABBOX_WARMUP_TIMEOUT_MS;
@@ -511,6 +522,12 @@ export function createCrabboxWorkerProvider(
           "Legacy Crabbox provision state cannot be replayed safely; clean up any prior lease and dispatch again",
         );
       }
+      const provisionDeadline = isMachine0Provider
+        ? Date.now() + CRABBOX_MACHINE0_PROVISION_TIMEOUT_MS
+        : deadline;
+      const provisionWarmupTimeoutMs = isMachine0Provider
+        ? CRABBOX_MACHINE0_WARMUP_TIMEOUT_MS
+        : warmupTimeoutMs;
       const binary = resolveBinary(parsed.binary);
       const context = { binary, provider: parsed.provider };
       const leaseId = operationLeaseId(operationId);
@@ -538,7 +555,7 @@ export function createCrabboxWorkerProvider(
         args: buildCrabboxWarmupArgs(parsed, leaseId, slug),
         binary,
         runCommand,
-        timeoutMs: remainingProvisionTimeout(deadline, warmupTimeoutMs),
+        timeoutMs: remainingProvisionTimeout(provisionDeadline, provisionWarmupTimeoutMs),
       });
       if (warmup.termination !== "exit" || warmup.code !== 0) {
         const profileError = provisionProfileError(warmup);
@@ -554,24 +571,21 @@ export function createCrabboxWorkerProvider(
           expectedLeaseId: leaseId,
           id: leaseId,
           runCommand,
-          timeoutMs: remainingProvisionTimeout(deadline, CRABBOX_LIFECYCLE_TIMEOUT_MS),
+          timeoutMs: remainingProvisionTimeout(provisionDeadline, CRABBOX_LIFECYCLE_TIMEOUT_MS),
         });
       } catch (error) {
-        // Transport failure after warmup is indeterminate; preserve the lease for durable replay.
-        if (error instanceof WorkerProviderError) {
-          return await failProvisionAfterCleanup(
-            { binary, id: leaseId, provider: parsed.provider, runCommand },
-            error,
-          );
-        }
-        throw error;
+        // Warmup established the exact lease; cleanup failure must hand that identity to core.
+        return await failProvisionAfterCleanup(
+          { binary, id: leaseId, provider: parsed.provider, runCommand },
+          error,
+        );
       }
       if (inspected.status === "unknown") {
         throw new Error("Crabbox warmup lease was not found during inspection");
       }
       const inspectedParams = {
         binary,
-        deadline,
+        deadline: provisionDeadline,
         inspect: inspected.inspect,
         profile: parsed,
         provider: parsed.provider,
@@ -584,7 +598,7 @@ export function createCrabboxWorkerProvider(
         );
       }
       inspectedParams.inspect = await waitForProvisionReady({ ...inspectedParams, sleep });
-      inspectedParams.deadline = setupDeadline;
+      inspectedParams.deadline = provisionDeadline + (setupDeadline - deadline);
       if (parsed.setup) {
         inspectedParams.inspect = await runProvisionSetupAndWaitReady({
           ...inspectedParams,
