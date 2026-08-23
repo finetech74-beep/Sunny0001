@@ -1,5 +1,6 @@
 /** Durable per-agent voice-call records for Talk continuity and mutation evidence. */
 import { createHash, randomUUID } from "node:crypto";
+import { asDateTimestampMs } from "@openclaw/normalization-core/number-coercion";
 import {
   appendTranscriptMessage,
   loadSessionEntryReadOnly,
@@ -463,6 +464,12 @@ function appendVoiceTranscript(params: {
       }
       const observedAt = Date.now();
       const timestamp = normalized.timestamp ?? observedAt;
+      // Keep provider precision in the message while giving STRICT SQLite metadata
+      // a Date-valid integer clock.
+      const storageTimestamp =
+        Number.isInteger(timestamp) && asDateTimestampMs(timestamp) !== undefined
+          ? timestamp
+          : observedAt;
       // Reserve before the fallible append. A crash can leave a conservative
       // retry requirement, but can never let close skip an accepted entry.
       runOpenClawAgentWriteTransaction(
@@ -495,7 +502,7 @@ function appendVoiceTranscript(params: {
             timestamp,
             provider: record.provider ?? "realtime",
           }),
-          now: timestamp,
+          now: storageTimestamp,
         },
       );
       runOpenClawAgentWriteTransaction(
