@@ -471,6 +471,31 @@ describe("applyNonInteractivePluginProviderChoice", () => {
     expect(runtime.exit).toHaveBeenCalledWith(1);
   });
 
+  it("emits the options JSON object when an unmatched provider-plugin choice rejects with --json", async () => {
+    const runtime = createRuntime();
+
+    const result = await applyNonInteractivePluginProviderChoice({
+      nextConfig: { agents: { defaults: {} } } as OpenClawConfig,
+      authChoice: "provider-plugin:workspace-provider:api-key",
+      opts: { json: true } as never,
+      runtime: runtime as never,
+      baseConfig: { agents: { defaults: {} } } as OpenClawConfig,
+      target,
+      resolveApiKey: vi.fn(),
+      toApiKeyCredential: vi.fn(),
+    });
+
+    expect(result).toBeNull();
+    expect(runtime.exit).toHaveBeenCalledWith(1);
+    expect(runtime.log).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(String(runtime.log.mock.calls[0]?.[0]));
+    expect(payload.ok).toBe(false);
+    expect(payload.phase).toBe("options");
+    expect(payload.message).toContain(
+      'Auth choice "provider-plugin:workspace-provider:api-key" was not matched to a trusted provider plugin.',
+    );
+  });
+
   it("fails explicitly when a non-prefixed auth choice resolves only with untrusted providers", async () => {
     const runtime = createRuntime();
     resolvePreferredProviderForAuthChoice.mockResolvedValue(undefined);

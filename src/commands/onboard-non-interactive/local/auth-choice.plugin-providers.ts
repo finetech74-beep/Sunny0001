@@ -29,6 +29,7 @@ import {
 import { ensureCopilotRuntimePluginForModelSelection } from "../../copilot-runtime-plugin-install.js";
 import { createNonInteractiveLoggingPrompter } from "../../non-interactive-prompter.js";
 import type { OnboardingAgentTarget } from "../../onboard-agent-target.js";
+import { rejectOnboardingOption } from "../../onboard-options.js";
 import type { OnboardOptions } from "../../onboard-types.js";
 
 const PROVIDER_PLUGIN_CHOICE_PREFIX = "provider-plugin:";
@@ -101,13 +102,14 @@ export async function applyNonInteractivePluginProviderChoice(params: {
     if (prefixedProviderId) {
       // Explicit provider-plugin choices are user intent; fail closed if the
       // target provider is unavailable rather than falling back to core auth.
-      params.runtime.error(
+      rejectOnboardingOption(
+        params.opts,
+        params.runtime,
         [
           `Auth choice "${params.authChoice}" was not matched to a trusted provider plugin.`,
           "If this provider comes from a workspace plugin, trust/allow it first and retry.",
         ].join("\n"),
       );
-      params.runtime.exit(1);
       return null;
     }
     // Keep mismatch diagnostics metadata-only so untrusted workspace plugins are not loaded.
@@ -126,13 +128,14 @@ export async function applyNonInteractivePluginProviderChoice(params: {
     if (untrustedOnlyManifestMatch) {
       // Manifest metadata can identify untrusted matches without loading the
       // plugin implementation, preserving workspace trust boundaries.
-      params.runtime.error(
+      rejectOnboardingOption(
+        params.opts,
+        params.runtime,
         [
           `Auth choice "${params.authChoice}" matched a provider plugin that is not trusted or enabled for setup.`,
           "If this provider comes from a workspace plugin, trust/allow it first and retry.",
         ].join("\n"),
       );
-      params.runtime.exit(1);
       return null;
     }
     const installCatalogParams = {
@@ -145,10 +148,11 @@ export async function applyNonInteractivePluginProviderChoice(params: {
       installCatalogParams,
     );
     if (deprecatedInstallCatalogEntry) {
-      params.runtime.error(
+      rejectOnboardingOption(
+        params.opts,
+        params.runtime,
         `${JSON.stringify(params.authChoice)} is no longer supported. Use --auth-choice ${JSON.stringify(deprecatedInstallCatalogEntry.choiceId)} instead.`,
       );
-      params.runtime.exit(1);
       return null;
     }
     const installCatalogEntry = resolveProviderInstallCatalogEntry(
@@ -178,10 +182,11 @@ export async function applyNonInteractivePluginProviderChoice(params: {
       promptInstall: false,
     });
     if (!installResult.installed) {
-      params.runtime.error(
+      rejectOnboardingOption(
+        params.opts,
+        params.runtime,
         `Unable to install the ${installCatalogEntry.label} plugin for non-interactive setup.`,
       );
-      params.runtime.exit(1);
       return null;
     }
     nextConfig = installResult.cfg;
@@ -197,10 +202,11 @@ export async function applyNonInteractivePluginProviderChoice(params: {
       choice: params.authChoice,
     });
     if (!providerChoice) {
-      params.runtime.error(
+      rejectOnboardingOption(
+        params.opts,
+        params.runtime,
         `Installed plugin "${installCatalogEntry.label}" did not expose auth choice "${params.authChoice}".`,
       );
-      params.runtime.exit(1);
       return null;
     }
   }
@@ -210,10 +216,11 @@ export async function applyNonInteractivePluginProviderChoice(params: {
     providerChoice.provider.pluginId ?? providerChoice.provider.id,
   );
   if (!enableResult.enabled) {
-    params.runtime.error(
+    rejectOnboardingOption(
+      params.opts,
+      params.runtime,
       `${providerChoice.provider.label} plugin is disabled (${enableResult.reason ?? "blocked"}).`,
     );
-    params.runtime.exit(1);
     return null;
   }
 
@@ -221,13 +228,14 @@ export async function applyNonInteractivePluginProviderChoice(params: {
   if (!method.runNonInteractive) {
     // Interactive-only plugin setup methods may prompt, so non-interactive
     // setup must reject them before entering plugin code.
-    params.runtime.error(
+    rejectOnboardingOption(
+      params.opts,
+      params.runtime,
       [
         `Auth choice "${params.authChoice}" requires interactive mode.`,
         `The ${providerChoice.provider.label} provider plugin does not implement non-interactive setup.`,
       ].join("\n"),
     );
-    params.runtime.exit(1);
     return null;
   }
 
