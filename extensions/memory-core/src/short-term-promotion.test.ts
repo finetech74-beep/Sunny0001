@@ -10,6 +10,7 @@ import { createPluginStateKeyedStoreForTests } from "openclaw/plugin-sdk/plugin-
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { deriveConceptTags } from "./concept-vocabulary.js";
 import { isPromotionOriginBlocked } from "./dreaming-consolidation-candidates.js";
+import { isContaminatedDreamingSnippet } from "./short-term-promotion-utils.js";
 
 vi.mock("openclaw/plugin-sdk/memory-host-events", () => ({
   appendMemoryHostEvent: vi.fn(async () => {}),
@@ -454,6 +455,112 @@ describe("short-term promotion", () => {
       const store = await testing.readRecallStore(workspaceDir, new Date().toISOString());
       expect(store.version).toBe(1);
       expect(store.entries).toEqual({});
+    });
+  });
+
+  it("classifies non-durable promotion snippets without blocking durable guidance", () => {
+    const rejected = [
+      "Output Directory Path: /home/user/data/temp/feishu_project_issues/7058806450",
+      "summary.md: **Not generated.** The pipeline aborted before reaching the summary step because no log files were downloaded.",
+      "Worktree: **Not created.** `.monorepo_worktree.json` does not exist after step 6/9.",
+      "| Method | Error | Root Cause | | drfile download | [400] incorrect username or password | password=*** placeholder |",
+      // Multiline input is normalized inside the predicate.
+      "Error: boom\n    at run (/tmp/openclaw-run/index.js:1:2)",
+      // Promotion call sites pass pre-normalized single-line snippets, so the
+      // gate must also catch stack frames embedded mid-sentence.
+      "wrapper failed at run (/tmp/openclaw-run/index.js:1:2) during startup",
+      "2026-08-05T03:00:00Z ERROR failed to download logs",
+      '```json\n{"error":"timeout"}\n```',
+      "OPENAI_API_KEY=sk-proj_123456789abcdefghijklmnop", // pragma: allowlist secret
+      "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abcdefghijklmnopqrstuvwxyz.123456789abcd", // pragma: allowlist secret
+      "uat-client: refresh_token expired for ou_...57cdd, clearing error: need_user_authorization",
+      "The job failed with exit code 1; attempt 3/5 failed and retries are exhausted.",
+    ];
+    for (const snippet of rejected) {
+      expect(isContaminatedDreamingSnippet(snippet), snippet).toBe(true);
+    }
+
+    const retained = [
+      "User prefers concise status updates during long debugging work.",
+      "Analyze each driver case by downloading trip logs, creating a release worktree, and cross-checking logs with source code.",
+      // Durable guidance that discusses credentials without embedding a value
+      // stays eligible; bare-label matching used to discard it.
+      "How to store an API key: put it in ~/.openclaw/credentials/ and never commit it.",
+      "The secret for the staging env lives in the vault; do not commit it.",
+      // Durable-intent carve-out: a standing rule mentioning transient
+      // vocabulary is guidance, not a failure artifact.
+      "Standing rule: when a job exits with exit code 1, re-run the collector before reporting failure.",
+      "Remember: scratch files for analysis always use /tmp/ so they never land in the repo.",
+    ];
+    for (const snippet of retained) {
+      expect(isContaminatedDreamingSnippet(snippet), snippet).toBe(false);
+    }
+  });
+
+  it("records durable guidance but excludes non-durable snippets through record, load, and rank", async () => {
+    await withTempWorkspace(async (workspaceDir) => {
+      await recordShortTermRecalls({
+        workspaceDir,
+        query: "promotion quality",
+        results: [
+          {
+            path: "memory/2026-04-03.md",
+            source: "memory",
+            startLine: 1,
+            endLine: 1,
+            score: 0.92,
+            snippet: "wrapper failed at run (/tmp/openclaw-run/index.js:1:2) during startup",
+          },
+          {
+            path: "memory/2026-04-03.md",
+            source: "memory",
+            startLine: 2,
+            endLine: 2,
+            score: 0.91,
+            snippet:
+              "uat-client: refresh_token expired for ou_...57cdd, clearing error: need_user_authorization",
+          },
+          {
+            path: "memory/2026-04-03.md",
+            source: "memory",
+            startLine: 3,
+            endLine: 3,
+            score: 0.9,
+            snippet:
+              "How to store an API key: put it in ~/.openclaw/credentials/ and never commit it.",
+          },
+          {
+            path: "memory/2026-04-03.md",
+            source: "memory",
+            startLine: 4,
+            endLine: 4,
+            score: 0.89,
+            snippet:
+              "Standing rule: when a job exits with exit code 1, re-run the collector before reporting failure.",
+          },
+        ],
+      });
+
+      const store = await testing.readRecallStore(workspaceDir, new Date().toISOString());
+      expect(
+        Object.values(store.entries)
+          .map((entry) => entry.snippet)
+          .toSorted(),
+      ).toEqual([
+        "How to store an API key: put it in ~/.openclaw/credentials/ and never commit it.",
+        "Standing rule: when a job exits with exit code 1, re-run the collector before reporting failure.",
+      ]);
+
+      const ranked = await rankShortTermPromotionCandidates({
+        workspaceDir,
+        minScore: 0,
+        minRecallCount: 0,
+        minUniqueQueries: 0,
+      });
+      expect(ranked.map((candidate) => candidate.snippet).toSorted()).toEqual([
+        "How to store an API key: put it in ~/.openclaw/credentials/ and never commit it.",
+        "Standing rule: when a job exits with exit code 1, re-run the collector before reporting failure.",
+      ]);
     });
   });
 
@@ -2006,6 +2113,50 @@ describe("short-term promotion", () => {
             source: "memory",
             snippet:
               "Candidate: Default to action. confidence: 0.76 evidence: memory/.dreams/session-corpus/2026-04-08.txt:1-1 recalls: 3 status: staged",
+            recallCount: 4,
+            signalCount: 4,
+            avgScore: 0.97,
+            maxScore: 0.97,
+            uniqueQueries: 2,
+            firstRecalledAt: "2026-04-03T00:00:00.000Z",
+            lastRecalledAt: "2026-04-04T00:00:00.000Z",
+            ageDays: 0,
+            score: 0.99,
+            recallDays: ["2026-04-03", "2026-04-04"],
+            conceptTags: ["assistant"],
+            components: {
+              frequency: 1,
+              relevance: 1,
+              diversity: 1,
+              recency: 1,
+              consolidation: 1,
+              conceptual: 1,
+            },
+          },
+        ],
+      });
+
+      expect(applied.applied).toBe(0);
+      expect(applied.rejectedCandidates[0]?.reason).toBe("contamination filter");
+      await expectEnoent(fs.readFile(path.join(workspaceDir, "MEMORY.md"), "utf-8"));
+    });
+  });
+
+  it("does not append non-durable promotion snippets during direct apply", async () => {
+    await withTempWorkspace(async (workspaceDir) => {
+      const applied = await applyShortTermPromotions({
+        workspaceDir,
+        minScore: 0,
+        minRecallCount: 0,
+        minUniqueQueries: 0,
+        candidates: [
+          {
+            key: "memory:memory/2026-04-03.md:1:1",
+            path: "memory/2026-04-03.md",
+            startLine: 1,
+            endLine: 1,
+            source: "memory",
+            snippet: "wrapper failed at run (/tmp/openclaw-run/index.js:1:2) during startup",
             recallCount: 4,
             signalCount: 4,
             avgScore: 0.97,
