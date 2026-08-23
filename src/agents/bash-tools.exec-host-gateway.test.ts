@@ -1038,6 +1038,71 @@ describe("processGatewayAllowlist", () => {
     expect(JSON.stringify(captured.events)).not.toContain("allowed");
   });
 
+  it("emits the Guardian review lifecycle on the reviewed exec call", async () => {
+    const command = "echo ok";
+    await configurePlanBackedCommand({ command });
+    let resolveReview!: (decision: Awaited<ReturnType<ExecAutoReviewer>>) => void;
+    const autoReviewer = vi.fn<ExecAutoReviewer>(
+      () =>
+        new Promise((resolve) => {
+          resolveReview = resolve;
+        }),
+    );
+    const reviews: Array<Record<string, unknown>> = [];
+    const unsubscribe = onAgentEvent((event) => {
+      if (
+        event.runId === "run-review" &&
+        event.stream === "tool" &&
+        event.data.phase === "review"
+      ) {
+        reviews.push(event.data);
+      }
+    });
+
+    try {
+      const pending = runGatewayAllowlist({
+        command,
+        ask: "on-miss",
+        autoReview: true,
+        autoReviewer,
+        runId: "run-review",
+        toolCallId: "tool-review",
+      });
+      await vi.waitFor(() => expect(autoReviewer).toHaveBeenCalledTimes(1));
+      expect(reviews).toEqual([
+        expect.objectContaining({
+          phase: "review",
+          toolCallId: "tool-review",
+          approvalReviewOutcome: "reviewing",
+          review: expect.objectContaining({ label: "Guardian", status: "in_progress" }),
+        }),
+      ]);
+
+      resolveReview({ decision: "allow-once", risk: "low", rationale: "read-only" });
+      await pending;
+
+      expect(reviews).toEqual([
+        expect.objectContaining({
+          approvalReviewOutcome: "reviewing",
+          review: expect.objectContaining({ status: "in_progress" }),
+        }),
+        expect.objectContaining({
+          phase: "review",
+          toolCallId: "tool-review",
+          approvalReviewOutcome: "approved",
+          review: expect.objectContaining({
+            label: "Guardian",
+            status: "approved",
+            riskLevel: "low",
+            rationale: "read-only",
+          }),
+        }),
+      ]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it.runIf(process.platform !== "win32").each(["bash", "sh", "/bin/sh"])(
     "keeps %s login-shell startup outside model auto-review",
     async (shell) => {
@@ -1062,18 +1127,39 @@ describe("processGatewayAllowlist", () => {
     await configurePlanBackedCommand({ command });
     const autoReviewer = vi.fn<ExecAutoReviewer>(() => new Promise(() => {}));
     const abortController = new AbortController();
-    const result = runGatewayAllowlist({
-      command,
-      ask: "on-miss",
-      autoReview: true,
-      autoReviewer,
-      signal: abortController.signal,
+    const reviewStatuses: string[] = [];
+    const unsubscribe = onAgentEvent((event) => {
+      if (
+        event.runId === "run-cancelled-review" &&
+        event.stream === "tool" &&
+        event.data.phase === "review"
+      ) {
+        const review = event.data.review as { status?: unknown } | undefined;
+        if (typeof review?.status === "string") {
+          reviewStatuses.push(review.status);
+        }
+      }
     });
-    await vi.waitFor(() => expect(autoReviewer).toHaveBeenCalledTimes(1));
 
-    abortController.abort(new Error("cancelled during review"));
+    try {
+      const result = runGatewayAllowlist({
+        command,
+        ask: "on-miss",
+        autoReview: true,
+        autoReviewer,
+        signal: abortController.signal,
+        runId: "run-cancelled-review",
+        toolCallId: "tool-cancelled-review",
+      });
+      await vi.waitFor(() => expect(autoReviewer).toHaveBeenCalledTimes(1));
 
-    await expect(result).rejects.toThrow("cancelled during review");
+      abortController.abort(new Error("cancelled during review"));
+
+      await expect(result).rejects.toThrow("cancelled during review");
+    } finally {
+      unsubscribe();
+    }
+    expect(reviewStatuses).toEqual(["in_progress", "aborted"]);
     expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
   });
 
@@ -1735,35 +1821,62 @@ describe("processGatewayAllowlist", () => {
     expect(result.pendingResult?.details.status).toBe("approval-pending");
   });
 
-  it("requests human approval when auto-review cannot bind a single parsed command", async () => {
-    requiresExecApprovalMock.mockReturnValue(true);
-    evaluateShellAllowlistWithAuthorizationMock.mockReturnValue({
-      allowlistMatches: [],
-      analysisOk: true,
-      allowlistSatisfied: false,
-      segments: [
-        { raw: "echo ok", resolution: null, argv: ["echo", "ok"] },
-        { raw: "pwd", resolution: null, argv: ["pwd"] },
-      ],
-      segmentAllowlistEntries: [],
-    });
-    resolveExecHostApprovalContextMock.mockReturnValue({
-      approvals: { allowlist: [], file: { version: 1, agents: {} } },
-      hostSecurity: "allowlist",
-      hostAsk: "on-miss",
-      askFallback: "deny",
-    });
+  it.runIf(process.platform !== "win32")(
+    "auto-reviews an enforceable multi-command plan without prompting",
+    async () => {
+      const command = "node --version && node --version";
+      const { authorizationPlan } = await configurePlanBackedCommand({ command });
+      const candidates = authorizationPlan.groups.flatMap((group) => group.candidates);
+      const executionPlan = candidates.map((candidate) => ({
+        argv: candidate.sourceSegment.argv,
+        resolvedPath:
+          candidate.sourceSegment.resolution?.execution.resolvedRealPath ??
+          candidate.sourceSegment.resolution?.execution.resolvedPath,
+      }));
+      const enforced = buildAuthorizedShellCommandFromPlan({
+        plan: authorizationPlan,
+        mode: "enforced",
+        segmentSatisfiedBy: candidates.map(() => null),
+      });
+      expect(enforced.ok).toBe(true);
+      if (!enforced.ok) {
+        throw new Error(enforced.reason);
+      }
 
-    const result = await runGatewayAllowlist({
-      command: "echo ok; pwd",
-      ask: "on-miss",
-      autoReview: true,
-    });
+      const result = await runGatewayAllowlist({
+        command,
+        ask: "on-miss",
+        autoReview: true,
+      });
 
-    expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
-    expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
-    expect(result.pendingResult?.details.status).toBe("approval-pending");
-  });
+      expect(defaultExecAutoReviewerMock).toHaveBeenCalledWith(
+        expect.objectContaining({ command, executionPlan }),
+      );
+      expect(createAndRegisterDefaultExecApprovalRequestMock).not.toHaveBeenCalled();
+      expect(result.execCommandOverride).toBe(enforced.command);
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps dispatch-wrapper compound plans on the human approval path",
+    async () => {
+      const command = "timeout 5 node --version && node --version";
+      const { authorizationPlan } = await configurePlanBackedCommand({ command });
+      const wrapperChain =
+        authorizationPlan.groups[0]?.candidates[0]?.sourceSegment.resolution?.wrapperChain;
+      expect(wrapperChain).toContain("timeout");
+
+      const result = await runGatewayAllowlist({
+        command,
+        ask: "on-miss",
+        autoReview: true,
+      });
+
+      expect(defaultExecAutoReviewerMock).not.toHaveBeenCalled();
+      expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
+      expect(result.pendingResult?.details.status).toBe("approval-pending");
+    },
+  );
 
   it("fails closed before approval when the executable cannot be resolved", async () => {
     const command = "openclaw-definitely-missing-executable --version";
