@@ -16,6 +16,7 @@ import type { PluginInstallRecord } from "../config/types.plugins.js";
 import { isSqliteSchemaVersionError } from "../infra/sqlite-user-version.js";
 import { withExistingOpenClawStateDatabaseReadOnly } from "../state/openclaw-state-db-readonly.js";
 import { runOpenClawStateWriteTransaction } from "../state/openclaw-state-db.js";
+import { resolveUserPath } from "../utils.js";
 import { safeParseWithSchema } from "../utils/zod-parse.js";
 import { resolveCompatibilityHostVersion } from "../version.js";
 import { normalizePluginsConfig, resolveEffectiveEnableState } from "./config-state.js";
@@ -496,6 +497,24 @@ function hasPolicyRefreshTargets(
   return policyPluginIds.every((pluginId) => pluginIds.has(pluginId));
 }
 
+function hasUnindexedInstalledPlugins(
+  persisted: InstalledPluginIndex,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const installOwners = new Set(
+    persisted.plugins
+      .map((plugin) => resolveInstalledPluginIndexInstallOwner(plugin))
+      .filter((installOwner): installOwner is string => installOwner !== undefined),
+  );
+  return Object.entries(persisted.installRecords).some(([installOwner, record]) => {
+    if (installOwners.has(installOwner)) {
+      return false;
+    }
+    const rawPath = record.installPath?.trim() || record.sourcePath?.trim();
+    return rawPath ? existsSync(resolveUserPath(rawPath, env)) : false;
+  });
+}
+
 function canRefreshPersistedPolicyState(
   persisted: InstalledPluginIndex | null,
   params: RefreshInstalledPluginIndexParams & InstalledPluginIndexStoreOptions,
@@ -525,6 +544,9 @@ function canRefreshPersistedPolicyState(
     params.installRecords &&
     hashJson(params.installRecords) !== hashJson(persisted.installRecords ?? {})
   ) {
+    return false;
+  }
+  if (hasUnindexedInstalledPlugins(persisted, env)) {
     return false;
   }
   return hasPolicyRefreshTargets(persisted, params.policyPluginIds);
