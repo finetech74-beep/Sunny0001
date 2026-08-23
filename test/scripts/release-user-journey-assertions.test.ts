@@ -4,15 +4,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   runReleaseUserJourneyAssertion,
   waitForClickClackSocket,
 } from "../../scripts/e2e/lib/release-user-journey/assertions.mjs";
 import { withEnvAsync } from "../../src/test-utils/env.js";
+import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const ASSERTIONS_SCRIPT = "scripts/e2e/lib/release-user-journey/assertions.mjs";
 const DISABLE_EXPERIMENTAL_WARNING = "--disable-warning=ExperimentalWarning";
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 function nodeOptionsWithoutExperimentalWarnings(extra?: string): string {
   const current = [process.env.NODE_OPTIONS, extra].filter(Boolean).join(" ");
@@ -175,6 +177,51 @@ describe("release user journey assertions", () => {
     }
   });
 
+  it("accepts a configured channel before Gateway startup", async () => {
+    const root = tempDirs.make("openclaw-release-user-assertions-");
+    const statusPath = path.join(root, "status.json");
+
+    writeJson(statusPath, { configuredChannels: ["clickclack"] });
+
+    await expect(
+      runReleaseUserJourneyAssertion("assert-channel-configured", ["clickclack", statusPath]),
+    ).resolves.toBeUndefined();
+  });
+
+  it("rejects a configured channel that failed after Gateway restart", async () => {
+    const root = tempDirs.make("openclaw-release-user-assertions-");
+    const statusPath = path.join(root, "status.json");
+
+    writeJson(statusPath, {
+      configuredChannels: ["clickclack"],
+      channels: { clickclack: { ok: true, label: "configured" } },
+      channelAccounts: {
+        clickclack: [{ accountId: "default", configured: true, running: false }],
+      },
+    });
+
+    await expect(
+      runReleaseUserJourneyAssertion("assert-channel-running", ["clickclack", statusPath]),
+    ).rejects.toThrow("clickclack is not running");
+  });
+
+  it("accepts a running channel after Gateway restart", async () => {
+    const root = tempDirs.make("openclaw-release-user-assertions-");
+    const statusPath = path.join(root, "status.json");
+
+    writeJson(statusPath, {
+      configuredChannels: ["clickclack"],
+      channels: { clickclack: { ok: true } },
+      channelAccounts: {
+        clickclack: [{ accountId: "default", configured: true, running: true }],
+      },
+    });
+
+    await expect(
+      runReleaseUserJourneyAssertion("assert-channel-running", ["clickclack", statusPath]),
+    ).resolves.toBeUndefined();
+  });
+
   it("fails when uninstall leaves the managed plugin directory behind", () => {
     const root = mkdtempSync(path.join(tmpdir(), "openclaw-release-user-assertions-"));
     const home = path.join(root, "home");
@@ -279,8 +326,10 @@ describe("release user journey assertions", () => {
   it("accepts ready ClickClack fixture state", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "openclaw-release-user-assertions-"));
     const home = path.join(root, "home");
+    let requestCount = 0;
     const server = await startTcpFixtureServer((socket) => {
-      const body = JSON.stringify({ socketCount: 1 });
+      requestCount += 1;
+      const body = JSON.stringify({ socketCount: requestCount });
       socket.end(
         `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
       );
@@ -292,9 +341,11 @@ describe("release user journey assertions", () => {
           runReleaseUserJourneyAssertion("wait-clickclack-socket", [
             `http://127.0.0.1:${server.port}`,
             "1",
+            "2",
           ]),
         ),
       ).resolves.toBeUndefined();
+      expect(requestCount).toBe(2);
     } finally {
       await server.stop();
       rmSync(root, { force: true, recursive: true });
@@ -345,7 +396,7 @@ describe("release user journey assertions", () => {
             timeoutMs: 150,
           }),
         ),
-      ).rejects.toThrow("Timed out waiting for ClickClack websocket connection");
+      ).rejects.toThrow("Timed out waiting for 1 ClickClack websocket connection");
       expect(Date.now() - startedAt).toBeLessThan(750);
     } finally {
       await server.stop();

@@ -277,16 +277,29 @@ function configureClickClack() {
   writeConfig(cfg);
 }
 
-function assertChannelStatus() {
+function readChannelStatus() {
   const channel = process.argv[3];
   const statusPath = process.argv[4];
   const status = readJson(statusPath);
+  return { channel, status };
+}
+
+function assertChannelConfigured() {
+  const { channel, status } = readChannelStatus();
   const configured = Array.isArray(status.configuredChannels) ? status.configuredChannels : [];
-  const liveStatus = status.channels?.[channel];
   assert(
-    configured.includes(channel) || liveStatus?.ok === true,
-    `${channel} missing from channels status: ${JSON.stringify(status)}`,
+    configured.includes(channel),
+    `${channel} missing from configured channels: ${JSON.stringify(status)}`,
   );
+}
+
+function assertChannelRunning() {
+  const { channel, status } = readChannelStatus();
+  const accounts = status.channelAccounts?.[channel];
+  const defaultAccount = Array.isArray(accounts)
+    ? accounts.find((account) => account?.accountId === "default")
+    : undefined;
+  assert(defaultAccount?.running === true, `${channel} is not running: ${JSON.stringify(status)}`);
 }
 
 async function postClickClackInbound() {
@@ -315,10 +328,24 @@ async function waitClickClackSocket() {
     30,
     "ClickClack websocket timeout seconds",
   );
-  await waitForClickClackSocket({ baseUrl, timeoutMs: timeoutSeconds * 1000 });
+  const minimumSocketCount = readPositiveInt(
+    process.argv[5],
+    1,
+    "ClickClack minimum websocket count",
+  );
+  await waitForClickClackSocket({
+    baseUrl,
+    timeoutMs: timeoutSeconds * 1000,
+    minimumSocketCount,
+  });
 }
 
-export async function waitForClickClackSocket({ baseUrl, timeoutMs, pollIntervalMs = 250 }) {
+export async function waitForClickClackSocket({
+  baseUrl,
+  timeoutMs,
+  minimumSocketCount = 1,
+  pollIntervalMs = 250,
+}) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const remainingMs = Math.max(1, deadline - Date.now());
@@ -334,7 +361,7 @@ export async function waitForClickClackSocket({ baseUrl, timeoutMs, pollInterval
       },
     ).catch(() => undefined);
     if (state) {
-      if (Number(state.socketCount ?? 0) > 0) {
+      if (Number(state.socketCount ?? 0) >= minimumSocketCount) {
         return;
       }
     }
@@ -342,7 +369,9 @@ export async function waitForClickClackSocket({ baseUrl, timeoutMs, pollInterval
       setTimeout(resolve, Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
     });
   }
-  throw new Error(`Timed out waiting for ClickClack websocket connection at ${baseUrl}`);
+  throw new Error(
+    `Timed out waiting for ${minimumSocketCount} ClickClack websocket connection(s) at ${baseUrl}`,
+  );
 }
 
 function assertClickClackState() {
@@ -382,7 +411,8 @@ const commands = {
   "assert-file-contains": assertFileContains,
   "assert-plugin-uninstalled": assertPluginUninstalled,
   "configure-clickclack": configureClickClack,
-  "assert-channel-status": assertChannelStatus,
+  "assert-channel-configured": assertChannelConfigured,
+  "assert-channel-running": assertChannelRunning,
   "post-clickclack-inbound": postClickClackInbound,
   "wait-clickclack-socket": waitClickClackSocket,
   "assert-clickclack-state": assertClickClackState,
