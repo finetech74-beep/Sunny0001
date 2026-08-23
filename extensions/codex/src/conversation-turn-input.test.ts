@@ -133,7 +133,7 @@ describe("codex conversation turn input", () => {
           channel: "webchat",
           isGroup: false,
           metadata: {
-            mediaUrls: ["/tmp/staged-photo.png", "file:///tmp/OpenClaw%20QA/second.jpg"],
+            mediaUrls: ["/tmp/staged-photo.png", "FILE:///tmp/OpenClaw%20QA/second.jpg"],
             mediaTypes: ["image/png", "image/jpeg"],
           },
         },
