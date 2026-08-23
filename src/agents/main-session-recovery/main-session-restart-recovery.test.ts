@@ -982,6 +982,24 @@ describe("main-session-restart-recovery", () => {
     expect(store["agent:main:main"]?.abortedLastRun).toBe(false);
   });
 
+  it("delivers an unclaimed resume through the session's last route", async () => {
+    const sessionsDir = await makeSessionsDir();
+    await writeStore(
+      sessionsDir,
+      mainSessionStore({ lastChannel: "telegram", lastTo: "12345", lastAccountId: "default" }),
+    );
+    await writeCompletedToolTranscript(sessionsDir);
+
+    await expectRecovery({ recovered: 1, failed: 0, skipped: 0 });
+    expect(callGateway).toHaveBeenCalledOnce();
+    const resumeParams = gatewayParams() as Record<string, unknown>;
+    expect(resumeParams.sessionKey).toBe("agent:main:main");
+    expect(resumeParams.deliver).toBe(true);
+    expect(resumeParams.channel).toBe("telegram");
+    expect(resumeParams.to).toBe("12345");
+    expect(resumeParams.bestEffortDeliver).toBe(true);
+  });
+
   it("resumes when durable commentary is mirrored after the restart recovery mark", async () => {
     const sessionsDir = await makeSessionsDir();
     const sessionKey = "agent:main:main";

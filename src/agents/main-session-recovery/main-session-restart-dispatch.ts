@@ -352,9 +352,13 @@ export async function resumeMainSession(params: {
     typeof params.pendingFinalDeliveryText === "string"
       ? sanitizePendingFinalDeliveryText(params.pendingFinalDeliveryText)
       : "";
+  // Unclaimed rows may fall back to the session's last route, exactly as the
+  // unresumable notice does; claimed rows keep their transcript-only intent
+  // (the helper refuses the fallback for them and for sendPolicy: deny).
   const deliveryContext = resolveRestartRecoveryDeliveryContext({
     cfg: params.cfg,
     entry: params.entry,
+    includeSessionDeliveryFallback: true,
     sessionKey: params.sessionKey,
   });
   const claimedRunId = normalizeOptionalString(params.entry.restartRecoveryDeliveryRunId);
