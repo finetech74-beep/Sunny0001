@@ -131,6 +131,48 @@ function resolveTimestamp(value: number | undefined, now?: number): number | und
   return value;
 }
 
+/**
+ * Resolves the `updatedAt` a bookkeeping write may persist. The legacy
+ * `updatedAt === 0` pending-reset marker (see evaluateSessionFreshness) is a
+ * one-time reset contract: generic bookkeeping timestamps must not consume it,
+ * or the required reset is silently skipped once the active run completes.
+ * Only a rollover that performs the pending reset mints a fresh `updatedAt`.
+ */
+export function resolveBookkeepingUpdatedAt(
+  currentUpdatedAt: number | undefined,
+  now: number = Date.now(),
+): number {
+  return currentUpdatedAt === 0 ? 0 : now;
+}
+
+type PendingResetMarkerIdentity = {
+  lifecycleRevision?: string | undefined;
+  sessionId?: string | undefined;
+  updatedAt?: number | undefined;
+};
+
+/**
+ * Retains the legacy `updatedAt === 0` pending-reset marker (see
+ * resolveBookkeepingUpdatedAt) through a same-identity canonical replacement.
+ * Replacement choke points call this before persisting so any writer — present
+ * or future — cannot consume the marker by stamping a fresh timestamp. A
+ * rollover that performs the pending reset rotates `sessionId` or
+ * `lifecycleRevision` and therefore still mints a fresh `updatedAt`.
+ */
+export function retainPendingResetMarker(
+  previous: PendingResetMarkerIdentity | undefined,
+  next: PendingResetMarkerIdentity,
+): void {
+  if (
+    previous?.updatedAt === 0 &&
+    next.updatedAt !== 0 &&
+    next.sessionId === previous.sessionId &&
+    next.lifecycleRevision === previous.lifecycleRevision
+  ) {
+    next.updatedAt = 0;
+  }
+}
+
 function normalizeResetAtHour(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     return DEFAULT_RESET_AT_HOUR;

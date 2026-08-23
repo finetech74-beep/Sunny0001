@@ -252,7 +252,9 @@ export async function projectSessionsPatchEntry(params: {
   const next: SessionEntry = existing?.sessionId
     ? {
         ...existing,
-        updatedAt: Math.max(existing.updatedAt ?? 0, now),
+        // Bookkeeping write: preserve the legacy updatedAt=0 pending-reset marker
+        // (resolveBookkeepingUpdatedAt inlined; this file is at the max-lines budget).
+        updatedAt: existing.updatedAt === 0 ? 0 : now,
       }
     : {
         ...existing,
