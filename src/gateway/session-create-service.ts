@@ -1014,7 +1014,6 @@ export async function createGatewaySession(params: {
         const patched = await projectSessionsPatchEntry({
           cfg: params.cfg,
           existingEntry,
-          ...(sessionRoot ? { preparedSessionRoot: sessionRoot } : {}),
           isLabelInUse: (label) =>
             Object.entries(sessionEntries).some(
               ([sessionKey, entry]) => sessionKey !== target.canonicalKey && entry.label === label,
@@ -1033,6 +1032,7 @@ export async function createGatewaySession(params: {
             ...((catalogModel ?? requestedModel) ? { model: catalogModel ?? requestedModel } : {}),
             ...(requestedContextWindow ? { contextWindow: requestedContextWindow } : {}),
             ...(requestedThinkingLevel ? { thinkingLevel: requestedThinkingLevel } : {}),
+            ...(sessionRoot ? { preparedSessionRoot: sessionRoot } : {}),
             ...(params.permissionMode ? { permissionMode: params.permissionMode } : {}),
           },
           loadGatewayModelCatalog: params.loadGatewayModelCatalog,

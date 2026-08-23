@@ -168,12 +168,10 @@ function normalizeSessionToolOverrides(
 export async function projectSessionsPatchEntry(params: {
   cfg: OpenClawConfig;
   existingEntry?: SessionEntry;
-  /** Canonical root prepared by session creation before mode projection. */
-  preparedSessionRoot?: string;
   isLabelInUse: (label: string) => boolean;
   storeKey: string;
   agentId?: string;
-  patch: SessionsPatchParams;
+  patch: SessionsPatchParams & { preparedSessionRoot?: string };
   archivedBy?: SessionCreatedActor;
   loadGatewayModelCatalog?: () => Promise<ModelCatalogEntry[]>;
   providerAuthMetadataSnapshot?: Pick<PluginMetadataSnapshot, "plugins">;
@@ -236,14 +234,10 @@ export async function projectSessionsPatchEntry(params: {
   };
   let loadedModelCatalog: ModelCatalogEntry[] | undefined;
   const loadPreparedModelCatalogForPatch = async () => {
-    if (loadedModelCatalog) {
-      return loadedModelCatalog;
+    if (!loadedModelCatalog && params.loadGatewayModelCatalog) {
+      const catalog = await params.loadGatewayModelCatalog();
+      loadedModelCatalog = Array.isArray(catalog) ? catalog : [];
     }
-    if (!params.loadGatewayModelCatalog) {
-      return undefined;
-    }
-    const catalog = await params.loadGatewayModelCatalog();
-    loadedModelCatalog = Array.isArray(catalog) ? catalog : [];
     return loadedModelCatalog;
   };
 
@@ -261,9 +255,7 @@ export async function projectSessionsPatchEntry(params: {
         sessionId: randomUUID(),
         updatedAt: Math.max(existing?.updatedAt ?? 0, now),
       };
-  if (params.preparedSessionRoot) {
-    next.sessionRoot = params.preparedSessionRoot;
-  }
+  Object.assign(next, patch.preparedSessionRoot ? { sessionRoot: patch.preparedSessionRoot } : {});
   if (existing && !existing.sessionId) {
     delete next.label;
     delete next.category;
