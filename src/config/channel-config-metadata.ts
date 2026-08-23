@@ -1,9 +1,15 @@
+import {
+  hasSensitiveUrlHintTag,
+  SENSITIVE_URL_HINT_TAG,
+} from "@openclaw/net-policy/redact-sensitive-url";
 /**
  * Converts plugin manifest metadata into deterministic config UI metadata for docs, validation, and runtime schema.
  * When multiple plugin origins expose the same id/channel, the closest origin owns the surfaced schema.
  */
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
-import type { PluginManifestRegistry } from "../plugins/manifest-registry.js";
+import { normalizeChatChannelId } from "../channels/registry.js";
+import { resolveManifestChannelPreferOverIds } from "../plugins/manifest-channel-preference.js";
+import type { PluginManifestRecord, PluginManifestRegistry } from "../plugins/manifest-registry.js";
 import type { PluginOrigin } from "../plugins/plugin-origin.types.js";
 import { widenOfficialExternalChannelSecretSchema } from "./official-external-channel-secret-schema.js";
 import type { ChannelUiMetadata, PluginUiMetadata } from "./schema.js";
@@ -15,6 +21,8 @@ type ChannelSchemaMetadataWithOwnership = ChannelUiMetadata & {
 };
 
 type ChannelMetadataRecord = ChannelSchemaMetadataWithOwnership & {
+  // Rank of the closest record that has claimed this channel, which decides who may still replace
+  // the schema.
   originRank: number;
 };
 
@@ -124,6 +132,220 @@ function normalizeCoreOwnedChannelSchema(schema: Record<string, unknown>): Recor
   return changed ? normalized : schema;
 }
 
+/** How a caller judges channel claimants; both decisions mirror what plugin activation does. */
+export type ChannelOwnershipPolicy = {
+  /**
+   * Whether the plugin is active enough to own this channel's surfaced schema. Auto-enable ignores
+   * a denied or disabled plugin and activates another claimant, so an inactive plugin must never
+   * supply the schema an active one is validated against.
+   *
+   * Scoped to a channel because activation is: auto-enable materializes a per-channel candidate
+   * set, and once any claimant declares `preferOver` that set narrows to the declaring pair. A
+   * third claimant of the same channel is then never activated there, however close its origin
+   * sits, while remaining perfectly active on channels where it is a candidate.
+   */
+  isPluginActive: (pluginId: string, channelId: string) => boolean;
+  /**
+   * Whether the operator selected this plugin by hand. Auto-enable leaves such a plugin enabled
+   * even when another claimant declares it in `preferOver`, so both stay active and the runtime
+   * channel facade falls back to registration order. Ownership must stop applying the declaration
+   * there instead of handing the schema to the replacement.
+   */
+  isPluginExplicitlySelected: (pluginId: string) => boolean;
+  /**
+   * Replacement preference for one record on one channel. Defaults to the manifest declaration,
+   * which is all config-independent metadata can see; a caller holding the operator config passes
+   * auto-enable's full resolution so a built-in or catalog preference counts here too.
+   */
+  resolveChannelPreferOverIds: (
+    record: PluginManifestRecord,
+    channelId: string,
+  ) => readonly string[];
+};
+
+/**
+ * Ownership from manifests alone, for callers with no operator config to consult: every claimant
+ * counts as active and nothing is explicitly selected, so registry and origin order decide. Docs
+ * generation is the intended user. Anything holding a config must build the configured policy
+ * instead, or it will describe an owner the runtime does not activate.
+ */
+export const MANIFEST_ONLY_CHANNEL_OWNERSHIP_POLICY: ChannelOwnershipPolicy = {
+  isPluginActive: () => true,
+  isPluginExplicitlySelected: () => false,
+  resolveChannelPreferOverIds: resolveManifestChannelPreferOverIds,
+};
+
+function resolveOriginRank(origin: PluginOrigin): number {
+  return PLUGIN_ORIGIN_RANK[origin] ?? Number.MAX_SAFE_INTEGER;
+}
+
+function normalizeClaimedChannelId(channelId: string): string {
+  return normalizeChatChannelId(channelId) ?? channelId;
+}
+
+/** Plugin ids some other claimant declares it replaces, per claimed channel. */
+type DisplacedChannelOwners = Map<string, Set<string>>;
+
+function isDisplacedChannelOwner(
+  displaced: DisplacedChannelOwners,
+  channelId: string,
+  pluginId: string,
+): boolean {
+  return displaced.get(channelId)?.has(pluginId) === true;
+}
+
+/**
+ * Every claimant of each channel, keyed by claimed id. Only a record listed in `record.channels`
+ * claims: auto-enable and the read-only channel facade build candidate sets from that list alone.
+ */
+function collectChannelClaimants(
+  registry: PluginManifestRegistry,
+): Map<string, PluginManifestRecord[]> {
+  const claimantsByChannel = new Map<string, PluginManifestRecord[]>();
+  for (const record of registry.plugins) {
+    for (const channelId of record.channels) {
+      const claimedId = normalizeClaimedChannelId(channelId);
+      const claimants = claimantsByChannel.get(claimedId) ?? [];
+      claimantsByChannel.set(claimedId, claimants);
+      claimants.push(record);
+    }
+  }
+  return claimantsByChannel;
+}
+
+/**
+ * Records, per contested channel, which claimants another claimant declares it replaces.
+ *
+ * Built across the whole claimant set before any owner is chosen, because comparing each record
+ * only against the current owner lets an A-replaces-B-replaces-C chain settle differently per
+ * registry order, while `shouldSkipPreferredPluginAutoEnable` scans every configured candidate and
+ * drops both B and C. Callers pass contested channels only, since resolving a preference can read
+ * an external plugin catalog from disk.
+ *
+ * Inactive claimants normally declare nothing, so a denied replacement cannot take a channel from
+ * the plugin activation would run instead. When no claimant is active there is no such plugin, and
+ * dropping every declaration would leave registry order picking a winner; the declarations are
+ * read from the whole claimant set in that case so the answer stays deterministic.
+ */
+function collectDisplacedOwnersForClaimants(
+  claimantsByChannel: ReadonlyMap<string, PluginManifestRecord[]>,
+  policy: ChannelOwnershipPolicy,
+): DisplacedChannelOwners {
+  const displaced: DisplacedChannelOwners = new Map();
+  for (const [claimedId, claimants] of claimantsByChannel) {
+    const activeClaimants = claimants.filter((record) =>
+      policy.isPluginActive(record.id, claimedId),
+    );
+    const base = activeClaimants.length > 0 ? activeClaimants : claimants;
+    // A claimant this channel has already displaced keeps declaring. Auto-enable disables the
+    // middle of an A-replaces-B-replaces-C chain, and reading only active declarants then dropped
+    // B's edge to C for exactly the plugin A had displaced: the source config resolved to A while
+    // the materialized one left A and C to origin rank, so validation could check A's strict
+    // schema against a config the Gateway then served with C. Re-run until the edge set settles so
+    // both views answer the same way.
+    for (;;) {
+      const declarants = [
+        ...base,
+        ...claimants.filter(
+          (record) =>
+            !base.includes(record) && isDisplacedChannelOwner(displaced, claimedId, record.id),
+        ),
+      ];
+      let added = false;
+      for (const record of declarants) {
+        for (const replacedId of policy.resolveChannelPreferOverIds(record, claimedId)) {
+          // A manifest that names itself declares nothing: `shouldSkipPreferredPluginAutoEnable`
+          // skips the self comparison, so a self-edge would strand ownership on another claimant
+          // while that plugin stays active.
+          if (replacedId === record.id || policy.isPluginExplicitlySelected(replacedId)) {
+            continue;
+          }
+          const replacedIds = displaced.get(claimedId) ?? new Set<string>();
+          displaced.set(claimedId, replacedIds);
+          if (!replacedIds.has(replacedId)) {
+            replacedIds.add(replacedId);
+            added = true;
+          }
+        }
+      }
+      if (!added) {
+        break;
+      }
+    }
+  }
+  return displaced;
+}
+
+/**
+ * Schema-plane displacement: a channel counts as contested only when two or more claimants supply
+ * a schema descriptor — with fewer there is no schema contest to settle, and presentation for such
+ * channels stays with origin rank and registry order.
+ */
+function collectDisplacedChannelOwners(
+  registry: PluginManifestRegistry,
+  policy: ChannelOwnershipPolicy,
+): DisplacedChannelOwners {
+  const schemaClaimantCounts = new Map<string, number>();
+  for (const record of registry.plugins) {
+    for (const channelId of Object.keys(record.channelConfigs ?? {})) {
+      const claimedId = normalizeClaimedChannelId(channelId);
+      schemaClaimantCounts.set(claimedId, (schemaClaimantCounts.get(claimedId) ?? 0) + 1);
+    }
+  }
+  const claimantsByChannel = collectChannelClaimants(registry);
+  for (const claimedId of claimantsByChannel.keys()) {
+    if ((schemaClaimantCounts.get(claimedId) ?? 0) < 2) {
+      claimantsByChannel.delete(claimedId);
+    }
+  }
+  return collectDisplacedOwnersForClaimants(claimantsByChannel, policy);
+}
+
+/**
+ * Runtime-plane displacement: a bare claim serves a channel — `channelConfigs` is optional, and a
+ * channel declared without one still registers — so contest is two claimants, descriptors or not.
+ * Gating on schema descriptors here let a fallback with no descriptor keep a channel its
+ * replacement declared it takes, settled by discovery order — the defect the cede exists to close.
+ */
+export function collectRuntimeDisplacedChannelOwners(
+  registry: PluginManifestRegistry,
+  policy: ChannelOwnershipPolicy,
+): DisplacedChannelOwners {
+  const claimantsByChannel = collectChannelClaimants(registry);
+  for (const [claimedId, claimants] of claimantsByChannel) {
+    if (claimants.length < 2) {
+      claimantsByChannel.delete(claimedId);
+    }
+  }
+  return collectDisplacedOwnersForClaimants(claimantsByChannel, policy);
+}
+
+/**
+ * Which of two records supplying a schema for the same channel owns it. Operator policy first,
+ * then the declared replacement, then install origin, and registry order only when nothing else
+ * separates them. Auto-enable applies the declaration with no origin restriction, so ranking
+ * origin above it would activate one plugin and validate against another.
+ */
+function decideChannelSchemaOwnership(params: {
+  currentActive: boolean;
+  incomingActive: boolean;
+  currentDisplaced: boolean;
+  incomingDisplaced: boolean;
+  currentOriginRank: number;
+  incomingOriginRank: number;
+}): "keepCurrent" | "takeChannel" {
+  if (params.currentActive !== params.incomingActive) {
+    return params.incomingActive ? "takeChannel" : "keepCurrent";
+  }
+  if (params.currentDisplaced !== params.incomingDisplaced) {
+    return params.incomingDisplaced ? "keepCurrent" : "takeChannel";
+  }
+  if (params.currentOriginRank !== params.incomingOriginRank) {
+    return params.currentOriginRank < params.incomingOriginRank ? "keepCurrent" : "takeChannel";
+  }
+  return "takeChannel";
+}
+
 /** Collects plugin config UI metadata with deterministic origin precedence and output ordering. */
 export function collectPluginSchemaMetadataCore(
   registry: PluginManifestRegistry,
@@ -157,26 +379,75 @@ export function collectPluginSchemaMetadataCore(
     .map(({ originRank: _originRank, ...record }) => record);
 }
 
-/** Collects per-channel config metadata with the plugin that supplied the selected schema. */
+/**
+ * Collects per-channel config metadata with the plugin that supplied the selected schema.
+ *
+ * `policy` decides which claimants count, mirroring plugin activation. Omit it for
+ * config-independent metadata (docs, generated baselines), where every declared replacement counts
+ * and no operator config is in scope.
+ */
+/** The attributes redaction consults, unioned across a channel's claimants. */
+type ChannelRedactionHint = { sensitive: boolean; urlSecret: boolean };
+
 export function collectChannelSchemaMetadataWithOwnership(
   registry: PluginManifestRegistry,
+  policy: ChannelOwnershipPolicy = MANIFEST_ONLY_CHANNEL_OWNERSHIP_POLICY,
 ): ChannelSchemaMetadataWithOwnership[] {
   const byChannelId = new Map<string, ChannelMetadataRecord>();
+  const displacedOwners = collectDisplacedChannelOwners(registry, policy);
+  // Redaction is a property of the field, not of whichever claimant wins the schema. A displaced
+  // plugin's config can survive under the shared channel when the replacement accepts additional
+  // properties, so dropping its hints with its schema would leave a retained secret with no hint
+  // and no name-shaped fallback, and redaction would emit it.
+  //
+  // Both attributes the redaction path consults travel here: `redactConfigObject` and the system
+  // agent gate on `sensitive === true || hasSensitiveUrlHintTag(hint)`, so carrying only the
+  // former would still leak a URL-embedded credential the displaced owner alone tagged.
+  const redactionByChannel = new Map<string, Map<string, ChannelRedactionHint>>();
 
   for (const record of registry.plugins) {
-    const originRank = PLUGIN_ORIGIN_RANK[record.origin] ?? Number.MAX_SAFE_INTEGER;
+    const originRank = resolveOriginRank(record.origin);
     const rootLabel = record.channelCatalogMeta?.label;
     const rootDescription = record.channelCatalogMeta?.blurb;
 
-    for (const channelId of record.channels) {
+    for (const declaredChannelId of record.channels) {
+      // Key by the canonical id. Ownership below already decides on `normalizeClaimedChannelId`,
+      // and the runtime config is canonical too, so keying the entry by the declared spelling put
+      // a differently-spelled claimant in its own bucket that no `channels.<id>.*` path can reach.
+      const channelId = normalizeClaimedChannelId(declaredChannelId);
       const current = byChannelId.get(channelId);
       // Root channel catalog metadata can fill labels/descriptions before a channel-specific
       // config block appears, but it must not overwrite a closer-origin channel entry.
       if (!current || originRank <= current.originRank) {
+        // Presentation travels with the selected schema owner. A record that will not win the
+        // schema must not relabel the channel, or docs and config UI show the replaced plugin's
+        // name above the replacement's fields. Two ways to lose it: a same-origin claimant settled
+        // by the preference below, or an inactive plugin that operator policy already ruled out
+        // however close its origin sits. The winner re-sets both below.
+        const ownerId = current?.schemaPluginId;
+        const claimedId = normalizeClaimedChannelId(channelId);
+        const recordActive = policy.isPluginActive(record.id, claimedId);
+        // Ranks tie by the time the schema pass reaches this record, since the entry adopts this
+        // record's rank right here, so only policy and the declaration separate the two.
+        const keepOwnerPresentation =
+          ownerId !== undefined &&
+          ownerId !== record.id &&
+          decideChannelSchemaOwnership({
+            currentActive: policy.isPluginActive(ownerId, claimedId),
+            incomingActive: recordActive,
+            currentDisplaced: isDisplacedChannelOwner(displacedOwners, claimedId, ownerId),
+            incomingDisplaced: isDisplacedChannelOwner(displacedOwners, claimedId, record.id),
+            currentOriginRank: originRank,
+            incomingOriginRank: originRank,
+          }) === "keepCurrent";
         byChannelId.set(channelId, {
           id: channelId,
-          label: rootLabel ?? current?.label,
-          description: rootDescription ?? current?.description,
+          label: keepOwnerPresentation
+            ? (current?.label ?? rootLabel)
+            : (rootLabel ?? current?.label),
+          description: keepOwnerPresentation
+            ? (current?.description ?? rootDescription)
+            : (rootDescription ?? current?.description),
           configSchema: current?.configSchema,
           configUiHints: current?.configUiHints,
           schemaPluginId: current?.schemaPluginId,
@@ -186,17 +457,55 @@ export function collectChannelSchemaMetadataWithOwnership(
       }
     }
 
-    for (const [channelId, channelConfig] of Object.entries(record.channelConfigs ?? {})) {
-      const current = byChannelId.get(channelId);
-      if (
-        current &&
-        current.originRank < originRank &&
-        (current.configSchema !== undefined || current.configUiHints !== undefined)
-      ) {
-        // A closer-origin channel config owns schema/UI hints even if a farther plugin also
-        // advertises the same channel id.
-        continue;
+    for (const [declaredChannelId, channelConfig] of Object.entries(record.channelConfigs ?? {})) {
+      // Same canonicalization as the declaration loop: a sensitive hint collected under a
+      // non-canonical spelling never lines up with the config path redaction actually reads.
+      const channelId = normalizeClaimedChannelId(declaredChannelId);
+      // Collect before any ownership decision: a claimant that loses the schema still contributes
+      // sensitivity, and the decision below `continue`s past this point for losers.
+      for (const [relPath, hint] of Object.entries(channelConfig.uiHints ?? {})) {
+        const sensitive = hint?.sensitive === true;
+        const urlSecret = hasSensitiveUrlHintTag(hint);
+        if (!sensitive && !urlSecret) {
+          continue;
+        }
+        const carried =
+          redactionByChannel.get(channelId) ?? new Map<string, ChannelRedactionHint>();
+        const seen = carried.get(relPath);
+        carried.set(relPath, {
+          sensitive: sensitive || seen?.sensitive === true,
+          urlSecret: urlSecret || seen?.urlSecret === true,
+        });
+        redactionByChannel.set(channelId, carried);
       }
+      const current = byChannelId.get(channelId);
+      const currentOwnsSchema =
+        current !== undefined &&
+        (current.configSchema !== undefined || current.configUiHints !== undefined);
+      if (currentOwnsSchema) {
+        const claimedId = normalizeClaimedChannelId(channelId);
+        const ownerId = current.schemaPluginId;
+        const decision = decideChannelSchemaOwnership({
+          currentActive: ownerId === undefined || policy.isPluginActive(ownerId, claimedId),
+          incomingActive: policy.isPluginActive(record.id, claimedId),
+          currentDisplaced:
+            ownerId !== undefined && isDisplacedChannelOwner(displacedOwners, claimedId, ownerId),
+          incomingDisplaced: isDisplacedChannelOwner(displacedOwners, claimedId, record.id),
+          // The entry rank, not the schema owner's: a nearer claimant that ships no channel config
+          // still shields the schema it adopted from farther records.
+          currentOriginRank: current.originRank,
+          incomingOriginRank: originRank,
+        });
+        if (decision === "keepCurrent") {
+          continue;
+        }
+      }
+      // Accepted tradeoff, recorded so it is a decision and not an oversight: a replacement that
+      // wins the channel supplies the schema, so a strict replacement can reject a key the operator
+      // set for the plugin it displaced. Core does not migrate it — a plugin declaring `preferOver`
+      // knows which keys it supersedes, and that repair belongs to its own doctor contract
+      // (`legacyConfigRules`, `normalizeCompatibilityConfig`). Nothing catalogued is affected: the
+      // only declared `preferOver` target accepts every property.
       const coreOwnedSchema =
         record.origin === "bundled" || channelConfig.schema === undefined
           ? channelConfig.schema
@@ -220,14 +529,38 @@ export function collectChannelSchemaMetadataWithOwnership(
 
   return [...byChannelId.values()]
     .toSorted((left, right) => left.id.localeCompare(right.id))
-    .map(({ originRank: _originRank, ...entry }) => entry);
+    .map(({ originRank: _originRank, ...entry }) => {
+      const carried = redactionByChannel.get(entry.id);
+      if (!carried) {
+        return entry;
+      }
+      // Union only what redaction reads: the owner keeps its labels, help text, presentation, and
+      // schema, and its other tags survive. `entry` is already a fresh object from the rest
+      // destructure above, so assigning into it is local.
+      const merged: NonNullable<ChannelUiMetadata["configUiHints"]> = { ...entry.configUiHints };
+      for (const [relPath, redaction] of carried) {
+        const owned = merged[relPath];
+        const tags =
+          redaction.urlSecret && !hasSensitiveUrlHintTag(owned)
+            ? [...(owned?.tags ?? []), SENSITIVE_URL_HINT_TAG]
+            : owned?.tags;
+        merged[relPath] = {
+          ...owned,
+          ...(redaction.sensitive ? { sensitive: true } : {}),
+          ...(tags ? { tags } : {}),
+        };
+      }
+      entry.configUiHints = merged;
+      return entry;
+    });
 }
 
 /** Collects public per-channel config UI metadata without internal schema ownership. */
 export function collectChannelSchemaMetadataCore(
   registry: PluginManifestRegistry,
+  policy: ChannelOwnershipPolicy,
 ): ChannelUiMetadata[] {
-  return collectChannelSchemaMetadataWithOwnership(registry).map(
+  return collectChannelSchemaMetadataWithOwnership(registry, policy).map(
     ({ schemaPluginId: _schemaPluginId, schemaPluginOrigin: _schemaPluginOrigin, ...entry }) =>
       entry,
   );

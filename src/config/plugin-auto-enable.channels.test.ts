@@ -103,7 +103,10 @@ describe("applyPluginAutoEnable channels", () => {
     expect(result.config.plugins?.entries?.["env-primary"]).toBeUndefined();
   });
 
-  it("memoizes external catalog preferOver lookups within one auto-enable pass", () => {
+  // Was two reads, one per distinct candidate channel. Catalog files are process-stable plugin
+  // metadata and channel schema ownership resolves preferences on the Gateway config path too, so
+  // they are now parsed once per resolved catalog path rather than once per lookup key.
+  it("parses an external catalog once for a whole auto-enable pass", () => {
     const stateDir = makeTempDir();
     const catalogPath = path.join(stateDir, "plugins", "catalog.json");
     fs.mkdirSync(path.dirname(catalogPath), { recursive: true });
@@ -163,7 +166,7 @@ describe("applyPluginAutoEnable channels", () => {
         realpathSpy.mock.calls.filter(([filePath]) =>
           String(filePath).endsWith("plugins/catalog.json"),
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(1);
     } finally {
       realpathSpy.mockRestore();
     }
@@ -386,7 +389,36 @@ describe("applyPluginAutoEnable channels", () => {
       expect(result.changes).toStrictEqual([]);
     });
 
-    it("prefers an external plugin that declares preferOver for a bundled channel", () => {
+    // Codex review P1 on #123209: candidate discovery read `channelConfigs.<id>.preferOver` only,
+    // so a catalog-declared replacement never reached the preferOver filter and the fallback was
+    // activated while channel schema ownership had already selected the replacement.
+    it.each([
+      {
+        source: "its channel config",
+        declaration: {
+          channelConfigs: {
+            "legacy-bundled-chat": {
+              schema: { type: "object" },
+              label: "Modern Chat",
+              preferOver: ["legacy-bundled-chat"],
+            },
+          },
+        },
+      },
+      {
+        source: "its package channel catalog metadata",
+        declaration: {
+          channelCatalogMeta: {
+            id: "legacy-bundled-chat",
+            label: "Modern Chat",
+            preferOver: ["legacy-bundled-chat"],
+          },
+          channelConfigs: {
+            "legacy-bundled-chat": { schema: { type: "object" }, label: "Modern Chat" },
+          },
+        },
+      },
+    ])("prefers an external plugin that declares preferOver through $source", ({ declaration }) => {
       const result = applyPluginAutoEnable({
         config: {
           channels: { "legacy-bundled-chat": { token: "legacy" } },
@@ -407,13 +439,7 @@ describe("applyPluginAutoEnable channels", () => {
           {
             id: "openclaw-modern-chat",
             channels: ["legacy-bundled-chat"],
-            channelConfigs: {
-              "legacy-bundled-chat": {
-                schema: { type: "object" },
-                label: "Modern Chat",
-                preferOver: ["legacy-bundled-chat"],
-              },
-            },
+            ...declaration,
           },
         ]),
       });
@@ -620,6 +646,79 @@ describe("applyPluginAutoEnable channels", () => {
       expect(result.changes.join("\n")).not.toContain(
         "secondary configured, enabled automatically.",
       );
+    });
+
+    it("keeps a fallback another configured channel still needs", () => {
+      const result = applyPluginAutoEnable({
+        config: {
+          channels: {
+            zzalpha: { someKey: "value" },
+            zzbeta: { someKey: "value" },
+          },
+        },
+        env: makeIsolatedEnv(),
+        manifestRegistry: makeRegistry([
+          {
+            id: "zz-replacement",
+            channels: ["zzalpha"],
+            channelConfigs: {
+              zzalpha: {
+                schema: { type: "object" },
+                preferOver: ["zz-fallback"],
+              },
+            },
+          },
+          { id: "zz-fallback", channels: ["zzalpha", "zzbeta"] },
+        ]),
+      });
+
+      expect(result.config.plugins?.entries?.["zz-replacement"]?.enabled).toBe(true);
+      // zzbeta has no other claimant, so disabling the fallback plugin-wide takes that channel
+      // down with it.
+      expect(result.config.plugins?.entries?.["zz-fallback"]?.enabled).toBe(true);
+    });
+
+    it("does not let a non-channel candidate stand in for a channel claim", () => {
+      // `zz-replacement` succeeds the `zzlegacy` plugin outright: it declares the preference for
+      // channel `zzlegacy`, which that plugin does not claim — it serves `zzother`. A candidate
+      // that is not channel-configured must not turn that into a same-channel rivalry just because
+      // the plugin id matches the channel id.
+      const run = (
+        candidates: Parameters<typeof materializePluginAutoEnableCandidates>[0]["candidates"],
+      ) =>
+        materializePluginAutoEnableCandidates({
+          config: {
+            channels: { zzlegacy: { someKey: "value" }, zzother: { someKey: "value" } },
+          },
+          candidates,
+          env: makeIsolatedEnv(),
+          manifestRegistry: makeRegistry([
+            {
+              id: "zz-replacement",
+              channels: ["zzlegacy"],
+              channelConfigs: {
+                zzlegacy: { schema: { type: "object" }, preferOver: ["zzlegacy"] },
+              },
+            },
+            { id: "zzlegacy", channels: ["zzother"] },
+          ]),
+        });
+
+      const withoutToolCandidate = run([
+        { pluginId: "zz-replacement", kind: "channel-configured", channelId: "zzlegacy" },
+        { pluginId: "zzlegacy", kind: "channel-configured", channelId: "zzother" },
+      ]);
+      const withToolCandidate = run([
+        { pluginId: "zz-replacement", kind: "channel-configured", channelId: "zzlegacy" },
+        { pluginId: "zzlegacy", kind: "channel-configured", channelId: "zzother" },
+        { pluginId: "zzlegacy", kind: "plugin-tool-configured" },
+      ]);
+
+      // One unrelated tool candidate must not flip the plugin-wide outcome.
+      expect(withToolCandidate.config.plugins?.entries?.zzlegacy?.enabled).toBe(
+        withoutToolCandidate.config.plugins?.entries?.zzlegacy?.enabled,
+      );
+      expect(withToolCandidate.config.plugins?.entries?.zzlegacy?.enabled).toBe(false);
     });
 
     it("auto-enables imessage when only imessage is configured", () => {
