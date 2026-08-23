@@ -174,8 +174,9 @@ describe("agent session loop guards over the real transport", () => {
         retry: { enabled: false },
       }),
       customTools: [mamTool],
-      // Runtime-resolved guard state (the default 200/3/3 that every native
-      // owner path gets from resolveLoopGuardRuntimeConfig).
+      // Runtime-resolved guard state: the effective 200/3/3 a native owner
+      // path gets from resolveLoopGuardRuntimeConfig when an explicit
+      // tools.loopDetection block engages the built-in defaults.
       loopGuardConfig: {
         maxTurns: 200,
         maxConsecutiveErrorBatches: 3,

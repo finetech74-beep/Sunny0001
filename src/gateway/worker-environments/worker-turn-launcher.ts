@@ -10,7 +10,10 @@ import {
 } from "../../agents/session-placement-admission.js";
 import { convertToLlm } from "../../agents/sessions/messages.js";
 import { SessionManager } from "../../agents/sessions/session-manager.js";
-import { resolveLoopGuardRuntimeConfig } from "../../agents/tool-loop-detection-config.js";
+import {
+  type LoopGuardRuntimeConfig,
+  resolveLoopGuardRuntimeConfig,
+} from "../../agents/tool-loop-detection-config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { emitAgentRunStatusEvent } from "../../infra/agent-run-status-events.js";
 import { redactSensitiveText } from "../../logging/redact.js";
@@ -67,6 +70,23 @@ import {
 } from "./workspace-result-finalize.js";
 
 type ReclaimedWorkerPlacement = Extract<WorkerSessionPlacementRecord, { state: "reclaimed" }>;
+
+/**
+ * True when at least one runLoop guard is actually enabled by the resolved
+ * config. The guards are opt-in: configless sessions and `enabled: false`
+ * blocks resolve to all-`undefined` values, which means no guard is active.
+ * Callers use this to (a) require the loop-guard capability only for turns
+ * whose guards are actually engaged and (b) serialize the guard state on the
+ * wire only when it carries an effective value — a legacy bundle without the
+ * capability must keep serving configless / explicitly-disabled sessions.
+ */
+function isLoopGuardRuntimeConfigEnabled(config: LoopGuardRuntimeConfig): boolean {
+  return (
+    config.maxTurns !== undefined ||
+    config.maxConsecutiveErrorBatches !== undefined ||
+    config.maxIdleRepeatCalls !== undefined
+  );
+}
 
 type WorkerTurnLauncherOptions = {
   environments: WorkerTurnEnvironmentService;
@@ -139,7 +159,24 @@ async function executeWorkerTurn(params: {
       "Active worker bundle lacks the current execution-context capability; reprovision the worker before launch",
     );
   }
-  if (!supportsWorkerLoopGuardLaunch(bootstrapReceipt)) {
+  // Resolve the operator's guard state against the admitted placement agent:
+  // `turn.agentId` is optional, so a per-agent `tools.loopDetection` override
+  // (including the `enabled: false` kill switch) would be silently dropped when
+  // the turn omits it. The placement is the authoritative identity for the launch.
+  const loopGuardConfig = resolveLoopGuardRuntimeConfig({
+    cfg: turn.config,
+    agentId: placement.agentId,
+  });
+  // The runLoop guards are opt-in: they engage only when an explicit
+  // `tools.loopDetection` block (global or per-agent) leaves at least one guard
+  // enabled. Configless and `enabled: false` sessions never use the guards, so
+  // a bundle that predates the loop-guard launch contract can still serve them
+  // (pre-guard execution) — the capability fence fires only for turns whose
+  // resolved guard state is actually enabled.
+  if (
+    isLoopGuardRuntimeConfigEnabled(loopGuardConfig) &&
+    !supportsWorkerLoopGuardLaunch(bootstrapReceipt)
+  ) {
     throw new WorkerCapabilityFenceError(
       "Active worker bundle lacks the loop-guard capability; reprovision the worker before launch",
     );
@@ -233,21 +270,6 @@ async function executeWorkerTurn(params: {
   });
   // Project the wire handshake; the receipt also carries storage-only provenance.
   const { bundleHash, openclawVersion, protocolFeatures } = bootstrapReceipt;
-  // Resolve the operator's runLoop guard state on the gateway side and carry
-  // the effective values across the process boundary: the worker sandbox runs
-  // with a fixed minimal config, so `tools.loopDetection` (global + per-agent
-  // overrides, `enabled: false` kill switch) must be applied here for worker
-  // sessions to honor the same guards as native loops. Every bundle admitted
-  // to launch is loop-guard capable (fenced at entry), so the serialized
-  // field is always safe to emit.
-  // Resolve the operator's guard state against the admitted placement agent:
-  // `turn.agentId` is optional, so a per-agent `tools.loopDetection` override
-  // (including the `enabled: false` kill switch) would be silently dropped when
-  // the turn omits it. The placement is the authoritative identity for the launch.
-  const loopGuardConfig = resolveLoopGuardRuntimeConfig({
-    cfg: turn.config,
-    agentId: placement.agentId,
-  });
   const launchPlan = await fitLaunchDescriptorWithRuntimeIdentity({
     runtimeIdentity,
     messages: initialMessages,
@@ -291,7 +313,11 @@ async function executeWorkerTurn(params: {
           },
           toolAuthority,
           ...(browser ? { browser } : {}),
-          ...(loopGuardConfig === undefined ? {} : { loopGuardConfig }),
+          // Serialize the resolved guard state only when a guard is actually
+          // enabled: configless and `enabled: false` sessions carry no field,
+          // so legacy bundles parse "missing = disabled" and no all-undefined
+          // object ever goes on the wire.
+          ...(isLoopGuardRuntimeConfigEnabled(loopGuardConfig) ? { loopGuardConfig } : {}),
         },
       }),
   });

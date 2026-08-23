@@ -391,7 +391,7 @@ export const RUNTIME_FIELD_HELP: Record<string, string> = {
   "tools.exec.applyPatch.allowModels":
     'Optional allowlist of model ids (e.g. "gpt-5.4" or "openai/gpt-5.4").',
   "tools.loopDetection.enabled":
-    "Master switch for loop protection. Set false to disable both the rolling-history detectors and the runLoop guards. When unset, runLoop guards are enabled with built-in defaults (200 assistant turns, 3 consecutive error batches, 3 idle repeats); the rolling-history detectors only engage when enabled is true.",
+    "Master switch for loop protection. The runLoop guards are opt-in: with no tools.loopDetection block configured they stay disabled (pre-guard behavior). Inside an explicit block the built-in defaults apply (200 assistant turns, 3 consecutive error batches, 3 idle repeats) unless enabled is set to false, which disables both the rolling-history detectors and the runLoop guards.",
   "tools.loopDetection.turnLimit":
     "Maximum assistant turns in one runLoop run. Reaching the limit ends the run gracefully with a terminal message instead of another provider request (no extra tokens burned). Default 200; the runaway-loop incident that motivated this guard burned 219 turns. Set a lower value for tight budgets.",
   "tools.loopDetection.maxConsecutiveErrorBatches":

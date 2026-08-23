@@ -321,7 +321,8 @@ export async function runWorkerEmbeddedTurn(params: RunWorkerEmbeddedTurnParams)
         // effective guard state into the launch descriptor, so `enabled: false`
         // and per-agent/global overrides apply here too (the worker config is
         // fixed by the sandbox). Omitted serialized state falls back to the
-        // sandbox-fixed resolution (built-in defaults, guards on).
+        // sandbox-fixed resolution (no block configured → every guard off,
+        // pre-guard behavior).
         loopGuardConfig: resolveWorkerSessionLoopGuardConfig(params.loopGuardConfig),
       });
     } catch (error) {

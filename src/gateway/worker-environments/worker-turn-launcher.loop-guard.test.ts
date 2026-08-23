@@ -29,6 +29,60 @@ import {
   type WorkerTurnEnvironmentService,
 } from "./worker-turn-launcher.test-support.js";
 
+/** Shared success-path tunnel for the guard-off legacy-receipt cases. */
+function createLoopGuardTurnTunnel(captured: { plan?: WorkerLaunchPlan }): WorkerTunnelHandle {
+  return {
+    environmentId: ENVIRONMENT_ID,
+    ownerEpoch: OWNER_EPOCH,
+    launchTurn: vi.fn(async (request): Promise<SpawnResult> => {
+      captured.plan = request.plan;
+      request.onDispatchReady?.();
+      const completed = openSessionManager();
+      const leafId = completed.appendMessage(
+        makeAgentAssistantMessage({
+          content: [{ type: "text", text: "Worker reply" }],
+          timestamp: 21,
+        }),
+      );
+      createWorkerSessionPlacementGate(placements).updateAckCursors({
+        claim: request.turnClaim,
+        transcriptSeq: 2,
+        liveSeq: 1,
+      });
+      return {
+        stdout: JSON.stringify({
+          status: "completed",
+          transcriptLeafId: leafId,
+          transcriptNextSeq: (placements.get(SESSION_ID)?.lastTranscriptAckCursor ?? 0) + 1,
+        }),
+        stderr: "",
+        code: 0,
+        signal: null,
+        killed: false,
+        termination: "exit",
+      };
+    }),
+    runWorkspaceCommand: vi.fn(),
+    quiesceWorkspace: vi.fn(async () => ({
+      assertActive: vi.fn(async () => {}),
+      resume: vi.fn(async () => {}),
+    })),
+    syncWorkspace: vi.fn(async () => {
+      throw new Error("unexpected workspace sync");
+    }),
+    reconcileWorkspace: vi.fn(async (request) => {
+      request.journal.commit(MANIFEST_REF);
+      return {
+        manifestRef: MANIFEST_REF,
+        changed: false,
+        verifyStable: async () => {},
+        verifyLocalStable: async () => {},
+      };
+    }),
+    stop: vi.fn(async () => {}),
+  };
+}
+
 describe("worker turn launcher loop-guard capability fence", () => {
   beforeEach(setupWorkerTurnLauncherTest);
   afterEach(cleanupWorkerTurnLauncherTest);
@@ -73,7 +127,7 @@ describe("worker turn launcher loop-guard capability fence", () => {
     });
   });
 
-  it("rejects a worker bundle without loop-guard support before launch", async () => {
+  it("rejects a guard-enabled turn on a worker bundle without loop-guard support", async () => {
     seedActivePlacement();
     const oldEnvironment = attachedEnvironment();
     oldEnvironment.bootstrapReceipt = {
@@ -86,6 +140,22 @@ describe("worker turn launcher loop-guard capability fence", () => {
     };
     const provider = createWorkerSessionTurnPlacementProvider({ environments, placements });
     const runLocal = vi.fn(async () => ({ meta: { durationMs: 1 } }));
+    const guardEnabledTurn = {
+      ...turn("run-legacy-worker"),
+      // Explicit tools.loopDetection block: engages the built-in guard
+      // defaults, so this turn requires the loop-guard capability on the
+      // worker bundle (opt-in: configless turns must NOT be fenced).
+      config: {
+        agents: {
+          defaults: {
+            models: {
+              "openai/gpt-test": { agentRuntime: { id: "openclaw" } },
+            },
+          },
+        },
+        tools: { loopDetection: {} },
+      },
+    };
 
     await expect(
       provider.executeTurn(
@@ -95,7 +165,7 @@ describe("worker turn launcher loop-guard capability fence", () => {
           agentId: "main",
           runId: "run-legacy-worker",
         },
-        turn("run-legacy-worker"),
+        guardEnabledTurn,
         runLocal,
       ),
     ).rejects.toThrow("reprovision the worker before launch");
@@ -112,6 +182,64 @@ describe("worker turn launcher loop-guard capability fence", () => {
       recoveryError: expect.stringContaining("loop-guard capability"),
     });
   });
+
+  // Opt-in semantics: configless and `enabled: false` sessions never engage
+  // the runLoop guards, so a bundle that predates the loop-guard launch
+  // contract must keep serving them (pre-guard execution) — the capability
+  // fence fires only for turns whose resolved guard state is actually enabled,
+  // and no all-undefined loopGuardConfig object goes on the wire.
+  it.each([
+    ["configless", (runId: string) => turn(runId)],
+    [
+      "explicit enabled:false",
+      (runId: string) => {
+        const base = turn(runId);
+        return {
+          ...base,
+          config: { ...base.config, tools: { loopDetection: { enabled: false } } },
+        };
+      },
+    ],
+  ])(
+    "dispatches a %s turn on a legacy bundle without the loop-guard capability",
+    async (_label, buildTurn) => {
+      seedActivePlacement();
+      const captured: { plan?: WorkerLaunchPlan } = {};
+      const tunnel = createLoopGuardTurnTunnel(captured);
+      const baseEnvironment = attachedEnvironment();
+      const legacyEnvironment = {
+        ...baseEnvironment,
+        bootstrapReceipt: {
+          ...baseEnvironment.bootstrapReceipt!,
+          // Predates the loop-guard launch contract but still carries the
+          // current execution-context carrier.
+          protocolFeatures: [WORKER_EXECUTION_CONTEXT_PROTOCOL_FEATURE],
+        },
+      };
+      const environments: WorkerTurnEnvironmentService = {
+        ...unusedEnvironments(),
+        get: vi.fn(() => legacyEnvironment),
+        acquireTurnCredential: vi.fn(async () => credential()),
+        acknowledgeCredentialDelivery: vi.fn(() => true),
+        startTunnel: vi.fn(async () => tunnel),
+      };
+      const provider = createWorkerSessionTurnPlacementProvider({ environments, placements });
+
+      await provider.executeTurn(
+        {
+          sessionId: SESSION_ID,
+          sessionKey: SESSION_KEY,
+          agentId: "main",
+          runId: "run-legacy-configless",
+        },
+        buildTurn("run-legacy-configless"),
+        async () => ({ meta: { durationMs: 1 } }),
+      );
+
+      // No fence: the legacy bundle served the guard-off turn end to end.
+      expect(captured.plan?.assignment).not.toHaveProperty("loopGuardConfig");
+    },
+  );
 
   it("serializes the resolved loop-guard config for a loop-guard capable bundle", async () => {
     seedActivePlacement();
@@ -304,7 +432,11 @@ describe("worker turn launcher loop-guard capability fence", () => {
           },
           entries: {
             main: {
-              tools: { loopDetection: { enabled: false } },
+              // Per-agent override that actually engages a guard: only the
+              // placement knows the agent identity when the turn omits it, so
+              // this asserts the placement-authoritative resolution still
+              // drives the serialized wire values.
+              tools: { loopDetection: { turnLimit: 150 } },
             },
           },
         },
@@ -324,9 +456,9 @@ describe("worker turn launcher loop-guard capability fence", () => {
     );
 
     expect(capturedPlan?.assignment.loopGuardConfig).toEqual({
-      maxTurns: undefined,
-      maxConsecutiveErrorBatches: undefined,
-      maxIdleRepeatCalls: undefined,
+      maxTurns: 150,
+      maxConsecutiveErrorBatches: 3,
+      maxIdleRepeatCalls: 3,
     });
   });
 });

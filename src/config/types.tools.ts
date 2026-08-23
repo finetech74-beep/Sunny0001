@@ -162,11 +162,12 @@ export type ToolLoopDetectionConfig = {
   /**
    * Master switch for loop protection.
    *
-   * `false` disables everything under this block (the rolling-history
-   * detectors AND the runLoop guards). When unset, runLoop guards are enabled
-   * at runtime with built-in defaults (200 turns / 3 error batches / 3 idle
-   * repeats); the rolling-history detectors stay opt-in and only engage when
-   * `enabled` is `true`.
+   * The runLoop guards are opt-in: with no `tools.loopDetection` block
+   * configured anywhere they stay disabled (pre-guard behavior). Inside an
+   * explicit block the built-in defaults apply (200 turns / 3 error batches /
+   * 3 idle repeats) unless `enabled` is set to `false`, which disables both
+   * the rolling-history detectors and the runLoop guards; the rolling-history
+   * detectors only engage when `enabled` is `true`.
    */
   enabled?: boolean;
   /** Maximum assistant turns in one runLoop run before graceful termination (agent-core `maxTurns`). Default: 200. */
