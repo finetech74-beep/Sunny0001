@@ -8,8 +8,8 @@ import {
   resolveCdpReachabilityPolicy,
 } from "./cdp-reachability-policy.js";
 import {
-  CHROME_MCP_ATTACH_READY_POLL_MS,
-  CHROME_MCP_ATTACH_READY_WINDOW_MS,
+  ATTACH_READY_POLL_MS,
+  ATTACH_READY_WINDOW_MS,
   PROFILE_ATTACH_RETRY_TIMEOUT_MS,
   resolveCdpReachabilityTimeouts,
 } from "./cdp-timeouts.js";
@@ -240,6 +240,24 @@ export function createProfileAvailability({
     return await isChromeReachable(profile.cdpUrl, httpTimeoutMs, getCdpReachabilityPolicy());
   };
 
+  // isHttpReachable starts the relay as a side effect, so the first probe runs
+  // against a relay that is listening with no extension attached yet and
+  // resolves false in milliseconds. Poll for the same attach window the
+  // chrome-mcp path uses rather than deciding that race instantly (#127728).
+  const waitForExtensionAttach = async (signal: AbortSignal): Promise<boolean> => {
+    const deadlineMs = Date.now() + ATTACH_READY_WINDOW_MS;
+    for (;;) {
+      if (await isHttpReachable(undefined, signal)) {
+        return true;
+      }
+      signal.throwIfAborted();
+      if (Date.now() >= deadlineMs) {
+        return false;
+      }
+      await waitForPoll(ATTACH_READY_POLL_MS, signal);
+    }
+  };
+
   const describeCdpFailure = async (timeoutMs?: number): Promise<string> => {
     const { httpTimeoutMs, wsTimeoutMs } = resolveTimeouts(timeoutMs);
     const diagnostic = await diagnoseChromeCdp(
@@ -378,7 +396,7 @@ export function createProfileAvailability({
   };
 
   const waitForChromeMcpReadyAfterAttach = async (signal: AbortSignal): Promise<void> => {
-    const deadlineMs = Date.now() + CHROME_MCP_ATTACH_READY_WINDOW_MS;
+    const deadlineMs = Date.now() + ATTACH_READY_WINDOW_MS;
     let lastError: unknown;
     while (Date.now() < deadlineMs) {
       try {
@@ -389,7 +407,7 @@ export function createProfileAvailability({
         lastError = err;
       }
       signal.throwIfAborted();
-      await waitForPoll(CHROME_MCP_ATTACH_READY_POLL_MS, signal);
+      await waitForPoll(ATTACH_READY_POLL_MS, signal);
     }
     throw new BrowserProfileUnavailableError(formatChromeMcpAttachFailure(lastError));
   };
@@ -451,7 +469,10 @@ export function createProfileAvailability({
     const current = state();
     const remoteCdp = capabilities.isRemote;
     const attachOnly = profile.attachOnly;
-    const httpReachable = await isHttpReachable(undefined, signal);
+    const httpReachable =
+      capabilities.mode === "local-extension"
+        ? await waitForExtensionAttach(signal)
+        : await isHttpReachable(undefined, signal);
     const launchOptions = launchOptionsForEnsure(options);
 
     if (!httpReachable) {

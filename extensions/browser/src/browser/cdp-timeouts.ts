@@ -32,8 +32,14 @@ const PROFILE_HTTP_REACHABILITY_TIMEOUT_MS = 300;
 const PROFILE_WS_REACHABILITY_MIN_TIMEOUT_MS = 200;
 const PROFILE_WS_REACHABILITY_MAX_TIMEOUT_MS = 2000;
 export const PROFILE_ATTACH_RETRY_TIMEOUT_MS = 1200;
-export const CHROME_MCP_ATTACH_READY_WINDOW_MS = 8000;
-export const CHROME_MCP_ATTACH_READY_POLL_MS = 200;
+/**
+ * How long an attach target (chrome-mcp session, paired extension) may take to
+ * become ready after OpenClaw has asked for it, and how often to re-probe.
+ * A remote extension alone needs its 1s reconnect backoff plus a WebSocket
+ * handshake, so a single probe decides the race before it can be won (#127728).
+ */
+export const ATTACH_READY_WINDOW_MS = 8000;
+export const ATTACH_READY_POLL_MS = 200;
 
 /** Return true when a profile can use the short loopback CDP probe class. */
 export function usesFastLoopbackCdpProbeClass(params: {
