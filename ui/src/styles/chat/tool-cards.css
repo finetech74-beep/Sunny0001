@@ -1091,6 +1091,11 @@
   height: 12px;
 }
 
+.chat-turn-terminal-status--interrupted {
+  display: flex;
+  margin-inline: auto;
+}
+
 .chat-reading-indicator svg {
   width: 18px;
   height: 18px;

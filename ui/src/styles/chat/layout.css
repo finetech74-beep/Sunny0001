@@ -331,6 +331,12 @@ openclaw-chat-page {
   white-space: nowrap;
 }
 
+.chat-workspace-conflict-notice .chat-composer-neighbor-card__copy :is(strong, span) {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
 .chat-composer-neighbor-card__copy strong {
   color: var(--text);
   font-weight: 600;
@@ -396,6 +402,10 @@ openclaw-chat-page {
   min-height: 58px;
   padding: 6px 12px;
   cursor: var(--cursor-action);
+}
+
+.chat-workspace-conflict-notice .chat-error__dismiss {
+  margin: 0;
 }
 
 .chat-workspace-conflict-notice__chevron {
@@ -465,6 +475,10 @@ openclaw-chat-page {
 }
 
 @media (max-width: 640px) {
+  .chat-composer-neighbor-card.chat-workspace-conflict-notice {
+    width: calc(100% - 8px);
+  }
+
   .chat-workspace-conflict-paths li {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3236,7 +3250,9 @@ button.chat-pr__diff {
   padding: 8px 10px 0;
 }
 
-.agent-chat__composer-status-stack:not(:has(.compaction-indicator, .agent-chat__goal)) {
+.agent-chat__composer-status-stack:not(
+  :has(.compaction-indicator, .agent-chat__goal, .agent-chat__dictation-status)
+) {
   display: none;
 }
 
@@ -3971,6 +3987,47 @@ button.chat-pr__diff {
   transition:
     transform 90ms linear,
     opacity var(--duration-fast) ease;
+}
+
+.agent-chat__dictation-status {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-chat__dictation-wave {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+}
+
+.agent-chat__dictation-wave .agent-chat__voice-activity {
+  width: 100%;
+  height: 24px;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.agent-chat__dictation-wave .agent-chat__voice-activity-bar {
+  width: 2.5px;
+  height: 22px;
+  flex: 0 1 2.5px;
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+  box-shadow: 0 0 5px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.agent-chat__dictation-elapsed {
+  color: var(--muted);
+}
+
+.agent-chat__dictation-status--finalizing .agent-chat__voice-activity-bar {
+  background: var(--muted);
+  box-shadow: none;
 }
 
 .agent-chat__voice-activity[data-status="connecting"] .agent-chat__voice-activity-bar {

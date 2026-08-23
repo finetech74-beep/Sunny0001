@@ -1,4 +1,6 @@
 // Control UI tests cover chat responsive behavior.
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { readStyleSheet } from "../../../../test/helpers/ui-style-fixtures.js";
@@ -1350,6 +1352,42 @@ describeBrowserLayout.concurrent("chat responsive browser layout", () => {
       }
       expect(configured.thread.width).toBeGreaterThan(defaults.thread.width);
       expect(configured.composer.width).toBeGreaterThan(defaults.composer.width);
+    } finally {
+      await closeBrowserPage(page);
+    }
+  });
+
+  it("centers a standalone interrupted status on the composer axis", async () => {
+    const page = await openBrowserPage(1200, 800);
+    try {
+      await page.setContent(`<!doctype html><html><head><style>${readUiCss()}</style></head><body>
+        <section class="card chat">
+          <div class="chat-thread" role="log">
+            <div class="chat-thread-inner">
+              <div class="chat-turn-terminal-status chat-turn-terminal-status--interrupted">
+                ${iconSvg()}<span>Interrupted</span>
+              </div>
+            </div>
+          </div>
+          <div class="agent-chat__composer-shell"><div class="agent-chat__input">Composer</div></div>
+        </section>
+      </body></html>`);
+
+      const [composer, status] = await Promise.all([
+        getRect(page, ".agent-chat__composer-shell"),
+        getRect(page, ".chat-turn-terminal-status--interrupted"),
+      ]);
+      expect(Math.abs(status.left + status.width / 2 - (composer.left + composer.width / 2))).toBe(
+        0,
+      );
+      const artifactDir = process.env.OPENCLAW_UI_E2E_ARTIFACT_DIR?.trim();
+      if (artifactDir) {
+        await mkdir(artifactDir, { recursive: true });
+        await page.screenshot({
+          animations: "disabled",
+          path: path.join(artifactDir, "interrupted-status-centered.png"),
+        });
+      }
     } finally {
       await closeBrowserPage(page);
     }

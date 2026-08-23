@@ -37,7 +37,7 @@ import {
   restorePointerOpenedChatComposerTrigger,
 } from "./chat-picker-overlay.ts";
 import type { createGatewayQuestionPanelProps } from "./chat-question-card.ts";
-import { renderChatVoiceError } from "./chat-voice-activity.ts";
+import { renderChatVoiceError, renderMicrophoneActivity } from "./chat-voice-activity.ts";
 
 type ChatComposerViewContext = {
   props: ChatComposerProps;
@@ -349,6 +349,25 @@ export function renderChatComposerView(context: ChatComposerViewContext) {
                     `
                   : nothing}
                 <div class="agent-chat__composer-status-stack">
+                  ${dictation?.active
+                    ? html`
+                        <div
+                          class=${`agent-chat__dictation-status${dictation.finalizing ? " agent-chat__dictation-status--finalizing" : ""}`}
+                        >
+                          <span class="agent-chat__dictation-wave">
+                            ${renderMicrophoneActivity({
+                              status: dictation.connecting ? "connecting" : "listening",
+                              inputLevel: dictation.inputLevel,
+                              bars: 48,
+                              mode: "scroll",
+                            })}
+                          </span>
+                          <span class="agent-chat__dictation-elapsed" aria-hidden="true"
+                            >${dictation.elapsed}</span
+                          >
+                        </div>
+                      `
+                    : nothing}
                   ${renderFallbackIndicator(props.fallbackStatus)}
                   ${renderCompactionIndicator(props.compactionStatus)}
                 </div>
