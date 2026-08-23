@@ -155,14 +155,14 @@ export function renderChatPaneComposerControls(params: {
           return;
         }
         try {
-          state.chatError = null;
+          state.chatError = state.lastError = null;
           await state.sessions.patch(
             state.sessionKey,
             { permissionMode },
             scopedAgentParamsForSession(state, state.sessionKey),
           );
         } catch (error) {
-          state.chatError = t("chat.permissionControls.updateFailed", {
+          state.chatError = state.lastError = t("chat.permissionControls.updateFailed", {
             error: String(error),
           });
           state.requestUpdate?.();
