@@ -940,10 +940,51 @@ describe("plugins cli list", () => {
     expect(workshopMocks.detectToolPolicyDiagnostic).toHaveBeenCalledWith({
       config,
       workshopEnabled: true,
+      agentId: "main",
     });
     expect(runtimeErrors.at(-1)).toContain(
       'tools.profile: "messaging" does not include "skill_workshop".',
     );
     expect(runtimeErrors.at(-1)).toContain('Add tools.alsoAllow: ["skill_workshop"].');
+  });
+
+  it("reports Skill Workshop policy per agent on a multi-agent roster", async () => {
+    const config: OpenClawConfig = {
+      tools: { profile: "messaging" },
+      agents: { ownership: "explicit", entries: { main: {}, venus: {} } },
+    } as OpenClawConfig;
+    pluginCliConfigMock.mockReturnValue(config);
+    workshopMocks.detectToolPolicyDiagnostic.mockImplementation(
+      ({ agentId }: { agentId?: string }) => ({
+        agentId,
+        source: "tools.profile",
+        detail: 'tools.profile: "messaging" does not include "skill_workshop".',
+        fix: 'Add tools.alsoAllow: ["skill_workshop"].',
+        message: `Skill Workshop is active, but "skill_workshop" is hidden for agent ${JSON.stringify(agentId)}.`,
+      }),
+    );
+    buildPluginSnapshotReportMock.mockReturnValue({
+      plugins: [],
+      diagnostics: [],
+    });
+
+    // Without an explicit owner this previously threw AgentSelectionRequiredError
+    // instead of reporting, because a multi-agent roster has no default agent.
+    await expect(runPluginsCommand(["plugins", "inspect", "skill-workshop"])).rejects.toThrow(
+      "__exit__:1",
+    );
+
+    expect(workshopMocks.detectToolPolicyDiagnostic).toHaveBeenCalledWith({
+      config,
+      workshopEnabled: true,
+      agentId: "main",
+    });
+    expect(workshopMocks.detectToolPolicyDiagnostic).toHaveBeenCalledWith({
+      config,
+      workshopEnabled: true,
+      agentId: "venus",
+    });
+    expect(runtimeErrors.at(-1)).toContain('hidden for agent "main"');
+    expect(runtimeErrors.at(-1)).toContain('hidden for agent "venus"');
   });
 });

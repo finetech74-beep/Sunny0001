@@ -1,6 +1,7 @@
 // `openclaw plugins inspect`: renders plugin registry shape, capabilities, policy, diagnostics, and install records.
 import { getTerminalTableWidth, renderTable } from "../../packages/terminal-core/src/table.js";
 import { theme } from "../../packages/terminal-core/src/theme.js";
+import { listAgentIds } from "../agents/agent-scope.js";
 import { getRuntimeConfig } from "../config/config.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
 import {
@@ -240,16 +241,25 @@ export async function runPluginsInspectCommand(
     if (id === "skill-workshop") {
       const { detectSkillWorkshopToolPolicyDiagnostic } =
         await import("../skills/workshop/tool-policy-diagnostic.js");
-      const diagnostic = detectSkillWorkshopToolPolicyDiagnostic({
-        config: cfg,
-        // Invoking the legacy inspect id is explicit Workshop intent even when
-        // autonomous capture is off; report manual-tool availability too.
-        workshopEnabled: true,
-      });
+      // Resolve per configured agent: a multi-agent roster has no single owner,
+      // so asking for a default one throws instead of reporting the diagnostic.
+      const listedAgentIds = listAgentIds(cfg);
+      const diagnostics = (listedAgentIds.length > 0 ? listedAgentIds : [undefined]).flatMap(
+        (agentId) => {
+          const diagnostic = detectSkillWorkshopToolPolicyDiagnostic({
+            config: cfg,
+            // Invoking the legacy inspect id is explicit Workshop intent even when
+            // autonomous capture is off; report manual-tool availability too.
+            workshopEnabled: true,
+            ...(agentId ? { agentId } : {}),
+          });
+          return diagnostic ? [diagnostic] : [];
+        },
+      );
       const lines = [
         "Skill Workshop is built into OpenClaw, not a plugin; configure it under skills.workshop.",
       ];
-      if (diagnostic) {
+      for (const diagnostic of diagnostics) {
         lines.push(diagnostic.message);
       }
       failPluginInspect(lines.join("\n"), opts.json);
