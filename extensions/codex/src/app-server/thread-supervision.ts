@@ -17,6 +17,7 @@ import {
   attestCodexPluginThreadApps,
   discardUnattestedCodexPluginThread,
 } from "./plugin-thread-attestation.js";
+import { mergeCodexThreadConfigs } from "./plugin-thread-config.js";
 import {
   assertCodexThreadForkResponse,
   assertCodexThreadStartResponse,
@@ -175,7 +176,12 @@ export async function materializePendingSupervisionBranch(
       dynamicTools: params.dynamicTools,
       appServer: params.appServer,
       developerInstructions: params.developerInstructions,
-      config: params.config,
+      config: mergeCodexThreadConfigs(
+        params.config,
+        probeResponse.reasoningEffort
+          ? { model_reasoning_effort: probeResponse.reasoningEffort }
+          : undefined,
+      ),
       nativeCodeModeEnabled: params.nativeCodeModeEnabled,
       nativeProviderWebSearchSupport: params.nativeProviderWebSearchSupport,
       nativeCodeModeOnlyEnabled: params.nativeCodeModeOnlyEnabled,
@@ -301,6 +307,7 @@ export async function materializePendingSupervisionBranch(
           ...params.bindingPatch,
           model: nativeModel,
           modelProvider: bindingModelProvider,
+          reasoningEffort: startResponse.reasoningEffort,
           historyCoveredThrough,
         },
       });
@@ -361,6 +368,7 @@ export async function materializePendingSupervisionBranch(
       pendingSupervisionBranch: undefined,
       model: nativeModel,
       modelProvider: bindingModelProvider,
+      reasoningEffort: startResponse.reasoningEffort,
       historyCoveredThrough,
       lifecycle: { action: "forked" },
     };
