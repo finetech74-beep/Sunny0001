@@ -17,8 +17,8 @@ import {
   listProfilesForProvider,
   normalizeOptionalSecretInput,
   resolveDefaultSecretProviderAlias,
-  upsertAuthProfileWithLock,
 } from "openclaw/plugin-sdk/provider-auth";
+import { upsertAuthProfileAfterLoginWithLockOrThrow } from "openclaw/plugin-sdk/provider-auth-api-key";
 import { resolveFirstGithubToken } from "./auth.js";
 import {
   normalizeGithubCopilotDomain,
@@ -376,7 +376,7 @@ async function runGitHubCopilotNonInteractiveAuth(
   // auth state that appears usable on the next run.
   if (resolved) {
     const useTokenRef = ctx.opts.secretInputMode === "ref" && resolved.source === "env";
-    await upsertAuthProfileWithLock({
+    await upsertAuthProfileAfterLoginWithLockOrThrow({
       profileId,
       credential: {
         type: "token",

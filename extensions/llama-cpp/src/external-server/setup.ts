@@ -9,10 +9,10 @@ import {
   buildApiKeyCredential,
   ensureApiKeyFromEnvOrPrompt,
   normalizeOptionalSecretInput,
-  upsertAuthProfileWithLock,
   type OpenClawConfig,
   type SecretInput,
 } from "openclaw/plugin-sdk/provider-auth";
+import { upsertAuthProfileAfterLoginWithLockOrThrow } from "openclaw/plugin-sdk/provider-auth-api-key";
 import {
   removeAuthProfileConfig,
   removeProviderAuthProfilesWithLock,
@@ -545,7 +545,7 @@ export async function configureLlamaServerNonInteractive(
     if (!credential) {
       return null;
     }
-    await upsertAuthProfileWithLock({
+    await upsertAuthProfileAfterLoginWithLockOrThrow({
       profileId: PROFILE_ID,
       credential,
       agentDir: ctx.agentDir,

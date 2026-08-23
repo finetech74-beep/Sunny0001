@@ -112,8 +112,9 @@ const EXISTING_DEFAULT_MODEL = "amazon-bedrock/anthropic.claude-3-5-sonnet-20241
 function expectPersistedProfile(profileId: string, credential: AuthProfileCredential): void {
   expect(persistAuthProfileBatch).toHaveBeenCalledWith(
     expect.objectContaining({
-      profiles: [{ profileId, credential }],
+      profiles: [{ profileId, credential, resetFailureState: true }],
       agentDir: "/tmp/agent",
+      resolveProfileOwners: true,
     }),
   );
 }
@@ -608,6 +609,7 @@ describe("applyAuthChoiceLoadedPluginProvider", () => {
         notes: ["Detected local provider runtime.", "Pulled model metadata."],
       }),
     };
+    const env = { OPENCLAW_STATE_DIR: "/tmp/openclaw-selected-state" };
 
     const result = await runProviderPluginAuthMethod({
       config: {
@@ -617,7 +619,7 @@ describe("applyAuthChoiceLoadedPluginProvider", () => {
           },
         },
       },
-      env: { OPENCLAW_STATE_DIR: "/tmp/openclaw-state" },
+      env,
       runtime: {} as ApplyAuthChoiceParams["runtime"],
       prompter: {
         note,
@@ -643,7 +645,10 @@ describe("applyAuthChoiceLoadedPluginProvider", () => {
       "Provider notes",
     );
     expect(persistAuthProfileBatch).toHaveBeenCalledWith(
-      expect.objectContaining({ stateDir: "/tmp/openclaw-state" }),
+      expect.objectContaining({
+        profiles: [expect.objectContaining({ resetFailureState: true })],
+        stateDir: env.OPENCLAW_STATE_DIR,
+      }),
     );
     expect(events).toEqual(["note", "lock"]);
   });

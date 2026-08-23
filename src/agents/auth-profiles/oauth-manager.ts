@@ -386,12 +386,23 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
   async function mirrorRefreshedCredentialIntoMainStore(params: {
     profileId: string;
     refreshed: OAuthCredential;
+    expectedCredentialGeneration: number;
   }): Promise<void> {
     try {
       await updateAuthProfileStoreWithLock({
         agentDir: undefined,
         updater: (store) => {
           const existing = store.profiles[params.profileId];
+          if (
+            (store.usageStats?.[params.profileId]?.credentialGeneration ?? 0) !==
+            params.expectedCredentialGeneration
+          ) {
+            authProfilesLog.debug(
+              "skipped OAuth credential mirror because the main profile generation changed",
+              { profileId: params.profileId },
+            );
+            return false;
+          }
           const decision = shouldMirrorRefreshedOAuthCredential({
             existing,
             refreshed: params.refreshed,
@@ -429,6 +440,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
     agentDir?: string;
     profileId: string;
     expected: OAuthCredential | OAuthCredential[];
+    expectedCredentialGeneration: number;
     credential: OAuthCredential;
   }): Promise<boolean> {
     let saved = false;
@@ -441,6 +453,8 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
           : [params.expected];
         if (
           existing?.type !== "oauth" ||
+          (store.usageStats?.[params.profileId]?.credentialGeneration ?? 0) !==
+            params.expectedCredentialGeneration ||
           !expectedCredentials.some((expected) => areOAuthCredentialsEquivalent(existing, expected))
         ) {
           authProfilesLog.debug("skipped OAuth credential write because stored profile changed", {
@@ -469,6 +483,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
     agentDir?: string;
     profileId: string;
     refreshed: OAuthCredential;
+    expectedCredentialGeneration: number;
   }): Promise<OAuthCredential | null> {
     // Single locked pass decides both outcomes so no relog can slip between a
     // pre-read and the update: same identity persists the rotation, different
@@ -479,6 +494,13 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
       updater: (store) => {
         const existing = store.profiles[params.profileId];
         if (existing?.type !== "oauth" || existing.provider !== params.refreshed.provider) {
+          return false;
+        }
+        if (
+          (store.usageStats?.[params.profileId]?.credentialGeneration ?? 0) !==
+          params.expectedCredentialGeneration
+        ) {
+          adopted = hasUsableOAuthCredential(existing) ? existing : null;
           return false;
         }
         // Refresh tokens rotate server-side before persist. Same-identity CAS
@@ -516,7 +538,10 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
         if (!cred || cred.type !== "oauth") {
           return null;
         }
+        const credentialGeneration =
+          store.usageStats?.[params.profileId]?.credentialGeneration ?? 0;
         let credentialToRefresh = cred;
+        let mainCredentialGeneration: number | undefined;
 
         if (!params.forceRefresh && hasUsableOAuthCredential(cred)) {
           return {
@@ -531,6 +556,8 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
         if (params.agentDir) {
           try {
             const mainStore = loadStoredOAuthRefreshStore(undefined);
+            mainCredentialGeneration =
+              mainStore.usageStats?.[params.profileId]?.credentialGeneration ?? 0;
             const mainCred = mainStore.profiles[params.profileId];
             if (
               mainCred?.type === "oauth" &&
@@ -606,6 +633,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
                 agentDir: ownerAgentDir,
                 profileId: params.profileId,
                 expected: cred,
+                expectedCredentialGeneration: credentialGeneration,
                 credential: externallyManaged,
               });
             }
@@ -654,6 +682,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             credentialToRefresh === cred || areOAuthCredentialsEquivalent(credentialToRefresh, cred)
               ? credentialToRefresh
               : [credentialToRefresh, cred],
+          expectedCredentialGeneration: credentialGeneration,
           credential: refreshedCredentials,
         });
         if (!persisted) {
@@ -661,6 +690,7 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             agentDir: ownerAgentDir,
             profileId: params.profileId,
             refreshed: refreshedCredentials,
+            expectedCredentialGeneration: credentialGeneration,
           });
           if (!recovered) {
             throw new Error("Failed to persist refreshed OAuth credential");
@@ -675,12 +705,13 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
             };
           }
         }
-        if (ownerAgentDir) {
+        if (ownerAgentDir && mainCredentialGeneration !== undefined) {
           const mainPath = resolveSharedAuthStorePath();
           if (mainPath !== authPath) {
             await mirrorRefreshedCredentialIntoMainStore({
               profileId: params.profileId,
               refreshed: refreshedCredentials,
+              expectedCredentialGeneration: mainCredentialGeneration,
             });
           }
         }
