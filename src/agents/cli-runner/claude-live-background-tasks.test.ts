@@ -313,9 +313,10 @@ describe("claude live session provisional results", () => {
       expect(phases).toEqual(["resolve", "send"]);
       expect(driver.cancel).not.toHaveBeenCalled();
       await waitForDiagnosticEventsDrained();
-      expect(
-        getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" }).lastProgressReason,
-      ).toBe("cli_live:result_deferred_background_tasks");
+      expect(getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" })).toMatchObject({
+        hasOutstandingBackgroundWork: true,
+        lastProgressReason: "cli_live:result_deferred_background_tasks",
+      });
 
       driver.stdout.emit(
         jsonl([
@@ -356,6 +357,10 @@ describe("claude live session provisional results", () => {
       expect(result.output.text).toContain("Working on it in the background.");
       expect(result.output.text).toContain("Subagent finished: subagent final output");
       expect(driver.cancel).not.toHaveBeenCalled();
+      await waitForDiagnosticEventsDrained();
+      expect(
+        getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" }),
+      ).not.toHaveProperty("hasOutstandingBackgroundWork");
     },
   );
 
@@ -461,6 +466,39 @@ describe("claude live session provisional results", () => {
 
     await expect(resultPromise).resolves.toMatchObject({ output: { text: "background answer" } });
     expect(driver.cancel).not.toHaveBeenCalled();
+  });
+
+  it("clears diagnostic background work when an outstanding turn fails", async () => {
+    const driver = installLiveStdoutDriver();
+    const resultPromise = startLiveTurn({ runId: "run-bg-error" });
+    await driver.stdout.waitReady();
+
+    driver.stdout.emit(
+      jsonl([
+        { type: "system", subtype: "init", session_id: "live-bg-err" },
+        {
+          type: "system",
+          subtype: "background_tasks_changed",
+          tasks: [{ task_id: "task-err", task_type: "local_agent", description: "stuck" }],
+        },
+        {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          session_id: "live-bg-err",
+          result: "agent crashed",
+        },
+      ]),
+    );
+
+    await expect(resultPromise).rejects.toMatchObject({
+      name: "FailoverError",
+      rawError: expect.stringMatching(/agent crashed/i),
+    });
+    await waitForDiagnosticEventsDrained();
+    expect(
+      getDiagnosticSessionActivitySnapshot({ sessionKey: "agent:main:bg" }),
+    ).not.toHaveProperty("hasOutstandingBackgroundWork");
   });
 
   it("does not no-output-abort while a background task is outstanding within the blocked-tool floor", async () => {

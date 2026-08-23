@@ -12,6 +12,12 @@ import type {
 import { resolveCoreModelRequestLifecycleDiagnosticMetadata } from "../infra/diagnostic-model-request.js";
 import { isCoreSemanticRunProgressDiagnosticMetadata } from "../infra/diagnostic-semantic-run-progress.js";
 import {
+  diagnosticModelCallKey,
+  diagnosticSessionActivityRefs,
+  diagnosticToolKey,
+  resolveEmbeddedRunWorkKey,
+} from "./diagnostic-activity-keys.js";
+import {
   applyArgumentChurnObservation,
   clearArgumentChurnActivity,
   clearArgumentChurnPolicyWaits,
@@ -20,6 +26,7 @@ import {
   mergeArgumentChurnActivity,
   recordDiagnosticActivityProgress,
 } from "./diagnostic-argument-churn-activity.js";
+import { recordDiagnosticOutstandingBackgroundWork } from "./diagnostic-background-work.js";
 import { createDiagnosticEmbeddedRunIndex } from "./diagnostic-embedded-run-index.js";
 import {
   clearRepeatedRequestActivity,
@@ -62,6 +69,7 @@ type SessionActivity = DiagnosticArgumentChurnActivity &
       CoreModelRequestOwnerGeneration,
       Map<string, DiagnosticRecoveryModelCall>
     >;
+    outstandingBackgroundWorkRunId?: string;
     recoveredOwnerStartEventCutoffs: Map<string, number>;
     lastProgressAt: number;
     lastProgressReason?: string;
@@ -82,24 +90,11 @@ type RunProgressEvent = Pick<
   "runId" | "sessionId" | "sessionKey" | "reason"
 > & { progressKind?: "semantic" | "liveness" };
 
-// Quiet-but-alive tools are normal agent behavior; the CLI byte watchdog kills
-// truly silent children within its own deadline. This floor bounds every
-// staleness consumer (diagnostic recovery aborts, reply-run stale takeover,
-// steer gates): lowering it reopens #88870, removing it reopens #96168.
-export const BLOCKED_TOOL_CALL_ABORT_FLOOR_MS = 15 * 60_000;
-
-// Default quiet-run reclaim window for steer/takeover. Evidence clocks stay local.
-export const RUN_STALE_TAKEOVER_MS = 10 * 60_000;
-
-// Quiet-but-alive tool phases get the blocked-tool floor so a human message
-// cannot reclaim a healthy long tool that stuck recovery would not touch yet.
-export function resolveRunStaleThresholdMs(
-  activity: Pick<DiagnosticSessionActivitySnapshot, "activeWorkKind">,
-): number {
-  return activity.activeWorkKind === "tool_call"
-    ? Math.max(RUN_STALE_TAKEOVER_MS, BLOCKED_TOOL_CALL_ABORT_FLOOR_MS)
-    : RUN_STALE_TAKEOVER_MS;
-}
+export {
+  BLOCKED_TOOL_CALL_ABORT_FLOOR_MS,
+  resolveRunStaleThresholdMs,
+  RUN_STALE_TAKEOVER_MS,
+} from "./diagnostic-run-stale-threshold.js";
 
 const activityByRef = new Map<string, SessionActivity>();
 const activityByRunId = new Map<string, SessionActivity>();
@@ -111,26 +106,13 @@ const activeDiagnosticOwners = new Map<
 const closedDiagnosticOwnerGenerations = new WeakSet<CoreModelRequestOwnerGeneration>();
 let embeddedRunSequence = 0;
 
-function sessionRefs(params: { sessionId?: string; sessionKey?: string }): string[] {
-  const refs: string[] = [];
-  const sessionId = params.sessionId?.trim();
-  const sessionKey = params.sessionKey?.trim();
-  if (sessionId) {
-    refs.push(`id:${sessionId}`);
-  }
-  if (sessionKey) {
-    refs.push(`key:${sessionKey}`);
-  }
-  return refs;
-}
-
 function registerSessionActivityRefs(
   activity: SessionActivity,
   params: { sessionId?: string; sessionKey?: string; runId?: string },
 ): void {
   activity.sessionId ??= params.sessionId;
   activity.sessionKey ??= params.sessionKey;
-  for (const ref of sessionRefs(params)) {
+  for (const ref of diagnosticSessionActivityRefs(params)) {
     activityByRef.set(ref, activity);
   }
   if (params.runId) {
@@ -154,6 +136,7 @@ function replaceSessionActivityReferences(source: SessionActivity, target: Sessi
 function mergeSessionActivity(target: SessionActivity, source: SessionActivity): void {
   target.sessionId ??= source.sessionId;
   target.sessionKey ??= source.sessionKey;
+  target.outstandingBackgroundWorkRunId ??= source.outstandingBackgroundWorkRunId;
   for (const [key, embeddedRun] of source.activeEmbeddedRuns) {
     const existing = target.activeEmbeddedRuns.get(key);
     if (existing && existing.runId !== embeddedRun.runId) {
@@ -210,7 +193,7 @@ function resolveSessionActivity(params: {
     }
   }
 
-  for (const ref of sessionRefs(params)) {
+  for (const ref of diagnosticSessionActivityRefs(params)) {
     const byRef = activityByRef.get(ref);
     if (!byRef) {
       continue;
@@ -260,29 +243,13 @@ function touchSemanticSessionActivity(
   touchSessionActivity(activity, reason, params.now);
 }
 
-function toolKey(event: {
-  runId?: string;
-  sessionId?: string;
-  sessionKey?: string;
-  toolCallId?: string;
-  toolName: string;
-}): string {
-  return `${event.runId ?? event.sessionId ?? event.sessionKey ?? "unknown"}:${
-    event.toolCallId ?? event.toolName
-  }`;
-}
-
-function modelCallKey(event: { runId?: string; provider?: string; model?: string }): string {
-  return `${event.runId ?? "unknown"}:${event.provider ?? "provider"}:${event.model ?? "model"}`;
-}
-
 function recordToolStarted(event: DiagnosticToolStartedActivityEvent): void {
   const activity = resolveSessionActivity({ ...event, create: true });
   if (!activity || shouldIgnoreRecoveredOwnerStartEvent(activity, event)) {
     return;
   }
   const now = Date.now();
-  activity.activeTools.set(toolKey(event), {
+  activity.activeTools.set(diagnosticToolKey(event), {
     runId: event.runId,
     sessionId: event.sessionId,
     sessionKey: event.sessionKey,
@@ -305,7 +272,7 @@ function recordToolEnded(
   if (!activity) {
     return;
   }
-  activity.activeTools.delete(toolKey(event));
+  activity.activeTools.delete(diagnosticToolKey(event));
   touchSessionActivity(activity, `tool:${event.toolName}:ended`);
 }
 
@@ -357,7 +324,7 @@ function recordModelStarted(
   if (coreRequestForTest) {
     recordRepeatedRequestObservation(activity, activity.activeEmbeddedRuns.values(), event);
   }
-  activity.activeModelCalls.set(modelCallKey(event), {
+  activity.activeModelCalls.set(diagnosticModelCallKey(event), {
     runId: event.runId,
     sessionId: event.sessionId,
     sessionKey: event.sessionKey,
@@ -384,7 +351,7 @@ function recordModelEnded(
       Object.is(ownerActivity, activity),
     )
   ) {
-    activity.activeModelCalls.delete(modelCallKey(event));
+    activity.activeModelCalls.delete(diagnosticModelCallKey(event));
     return;
   }
   if (provenance?.phase === "ended" && registration) {
@@ -398,7 +365,7 @@ function recordModelEnded(
     touchSessionActivity(activity, "model_call:ended");
     return;
   }
-  activity.activeModelCalls.delete(modelCallKey(event));
+  activity.activeModelCalls.delete(diagnosticModelCallKey(event));
   touchSessionActivity(activity, "model_call:ended");
 }
 
@@ -412,6 +379,20 @@ export function markDiagnosticArgumentChurnObservation(
 }
 
 export const markDiagnosticRunProgress: (params: RunProgressEvent) => void = applyRunProgress;
+
+/** Records CLI-owned background work in the canonical run activity state. */
+export function markDiagnosticOutstandingBackgroundWork(params: {
+  runId: string;
+  sessionId: string;
+  sessionKey?: string;
+  outstanding: boolean;
+}): void {
+  recordDiagnosticOutstandingBackgroundWork(
+    params,
+    ({ runId, sessionId, sessionKey, outstanding }) =>
+      resolveSessionActivity({ runId, sessionId, sessionKey, create: outstanding }),
+  );
+}
 
 function applyRunProgress(params: RunProgressEvent, semantic = false): void {
   const runId = params.runId?.trim() || undefined;
@@ -442,6 +423,9 @@ function recordRunCompleted(
   );
   if (hasCoreOwner) {
     return;
+  }
+  if (activity.outstandingBackgroundWorkRunId === event.runId) {
+    activity.outstandingBackgroundWorkRunId = undefined;
   }
   activityByRunId.delete(event.runId);
   if (activity.repeatedRequestOwnerRunId === event.runId) {
@@ -484,6 +468,10 @@ export function markDiagnosticEmbeddedRunStarted(params: {
   // New owners must not inherit the prior owner's semantic-stall clock.
   if (activity.repeatedRequestOwnerRunId !== ownerRunId) {
     clearRepeatedRequestActivity(activity);
+  }
+  // A replacement run must not inherit a prior CLI child's liveness floor.
+  if (activity.outstandingBackgroundWorkRunId !== ownerRunId) {
+    activity.outstandingBackgroundWorkRunId = undefined;
   }
   if (activity.argumentChurnStartedAt !== undefined) {
     clearArgumentChurnActivity(activity, { runId: ownerRunId });
@@ -566,10 +554,6 @@ export function markDiagnosticEmbeddedRunEnded(params: {
   touchSessionActivity(activity, "embedded_run:ended"); // Retained retry evidence is inert here.
 }
 
-function resolveEmbeddedRunWorkKey(params: { sessionId: string; workKey?: string }): string {
-  return params.workKey ?? params.sessionId;
-}
-
 // Reconciles a session's terminal embedded-run activity at once. Used when an
 // authority (stuck-session recovery) declares the lane idle and the per-run
 // markDiagnosticEmbeddedRunEnded may have been bypassed. Clears the embedded-run
@@ -611,7 +595,8 @@ export function clearDiagnosticEmbeddedRunActivityForSession(params: {
     activity.activeEmbeddedRuns.size === 0 &&
     activity.activeTools.size === 0 &&
     activity.activeModelCalls.size === 0 &&
-    countActiveCoreModelCalls(activity) === 0
+    countActiveCoreModelCalls(activity) === 0 &&
+    activity.outstandingBackgroundWorkRunId === undefined
   ) {
     const clearedChurn = clearArgumentChurnActivity(activity, {
       runId: params.activeSessionId,
@@ -652,6 +637,7 @@ export function clearDiagnosticEmbeddedRunActivityForSession(params: {
   activity.activeTools.clear();
   activity.activeModelCalls.clear();
   activity.activeCoreModelCalls.clear();
+  activity.outstandingBackgroundWorkRunId = undefined;
   clearArgumentChurnActivity(activity, { runId: params.activeSessionId });
   clearArgumentChurnPolicyWaits(activity, { runId: params.activeSessionId });
   clearRepeatedRequestActivity(activity);

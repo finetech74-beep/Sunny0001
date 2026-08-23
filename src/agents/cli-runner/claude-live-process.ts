@@ -23,6 +23,7 @@ import { resetClaudeNoOutputTimer } from "./claude-live-turn-timeouts.js";
 import {
   acceptClaudeExit,
   acceptClaudeStdout,
+  clearClaudeLiveOutstandingBackgroundTasks,
   createClaudeOutputLimitError,
   createClaudeTurn,
   failClaudeTurn,
@@ -557,7 +558,7 @@ export async function spawnClaudeProcess(params: {
       if (error) {
         failClaudeTurn(this, error);
       } else {
-        this.outstandingBackgroundTaskIds.clear();
+        clearClaudeLiveOutstandingBackgroundTasks(this);
       }
       this.managedRun.cancel("manual-cancel");
       void cleanupProcess(this);
