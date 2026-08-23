@@ -268,7 +268,9 @@ async function readSessionTranscriptJsonlBytes(
   for (let offset = 0; offset < sessionIds.length; offset += SESSION_TRANSCRIPT_BYTE_QUERY_BATCH) {
     const batch = sessionIds.slice(offset, offset + SESSION_TRANSCRIPT_BYTE_QUERY_BATCH);
     // Give queued writers a turn between bounded read-only sizing batches.
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
     const opened = withOpenClawAgentDatabaseReadOnly((database) => {
       const db = getSessionKysely(database.db);
       return executeSqliteQuerySync(
