@@ -49,6 +49,7 @@ import {
 } from "@openclaw/workboard-contract";
 import { resolveNonNegativeIntegerOption } from "openclaw/plugin-sdk/number-runtime";
 import { isRecord, normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_CARD_ARTIFACTS,
@@ -1016,10 +1017,16 @@ function normalizeNotification(value: unknown): WorkboardNotification | null {
     : undefined;
   const createdAt = normalizeTimestamp(record.createdAt, Date.now());
   const sequence = normalizeTimestamp(record.sequence, 0) || undefined;
-  const message = normalizeBoundedString(record.message, undefined, 240, "notification message");
+  const message = normalizeOptionalString(record.message);
   if (!kind || !message) {
     return null;
   }
+  // Gateway outbound notification delivery caps messages at 240 characters.
+  // Rows persisted before write-side capping existed (or callers passing
+  // metadata.notifications directly) can exceed the bound; truncate instead of
+  // throwing so a single oversized notification cannot crash the whole
+  // dispatch loop.
+  const cappedMessage = message.length <= 240 ? message : `${truncateUtf16Safe(message, 239)}…`;
   const sessionKey = normalizeBoundedString(record.sessionKey, undefined, 240, "session key");
   const runId = normalizeBoundedString(record.runId, undefined, 120, "run id");
   return {
@@ -1027,7 +1034,7 @@ function normalizeNotification(value: unknown): WorkboardNotification | null {
     kind,
     createdAt,
     ...(sequence ? { sequence } : {}),
-    message,
+    message: cappedMessage,
     ...(sessionKey ? { sessionKey } : {}),
     ...(runId ? { runId } : {}),
   };
