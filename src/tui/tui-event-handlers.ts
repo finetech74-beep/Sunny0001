@@ -415,8 +415,9 @@ export function createEventHandlers(context: EventHandlerContext) {
       ) {
         return;
       }
-      // Legacy atomic batches expose no replayable message identity. Refresh
-      // their authoritative history without resetting the current run or stream.
+      // Legacy atomic batches expose no replayable message identity. Refresh history;
+      // only an exact empty active-run set may retire stale local ownership.
+      flushPendingHistoryRefreshIfIdle(evt.activeRunIds);
       runCoordinator.queueHistoryReload();
       return;
     }
@@ -434,8 +435,11 @@ export function createEventHandlers(context: EventHandlerContext) {
           void refreshSessionInfo?.();
         }
       }
-      flushPendingHistoryRefreshIfIdle();
+      flushPendingHistoryRefreshIfIdle(evt.activeRunIds);
       return;
+    }
+    if (Array.isArray(evt.activeRunIds) && evt.activeRunIds.length === 0) {
+      flushPendingHistoryRefreshIfIdle(evt.activeRunIds);
     }
     if (evt.reason !== "new" && evt.reason !== "reset") {
       return;
@@ -721,11 +725,7 @@ export function createEventHandlers(context: EventHandlerContext) {
     if (!question || !text) {
       return;
     }
-    btw.showResult({
-      question,
-      text,
-      isError: evt.isError,
-    });
+    btw.showResult({ question, text, isError: evt.isError });
     tui.requestRender();
   };
 

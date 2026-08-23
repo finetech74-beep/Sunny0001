@@ -3609,6 +3609,8 @@ describe("tui-event-handlers: streaming watchdog", () => {
         rawHandlers.handleChatEvent(makeChatEvent(state, event)),
       handleAgentEvent: (event: Partial<AgentEvent>) =>
         rawHandlers.handleAgentEvent(makeAgentEvent(event)),
+      handleSessionsChangedEvent: (event: Partial<SessionChangedEvent>) =>
+        rawHandlers.handleSessionsChangedEvent({ sessionKey: state.currentSessionKey, ...event }),
     };
     return { state, chatLog, tui, setActivityStatus, loadHistory, noteLocalRunId, handlers };
   };
@@ -3658,6 +3660,144 @@ describe("tui-event-handlers: streaming watchdog", () => {
     expect(state.activeChatRunId).toBe("run-stuck");
     expect(setActivityStatus).not.toHaveBeenCalledWith("idle");
     expect(loadHistory).not.toHaveBeenCalled();
+
+    handlers.dispose?.();
+  });
+
+  it.each([
+    {
+      name: "a terminal lifecycle event",
+      event: { phase: "end", runId: "run-terminal-event" },
+    },
+    { name: "a patch snapshot", event: { reason: "patch" } },
+    { name: "an identity-only message snapshot", event: { phase: "message" } },
+  ])("clears stale activity and its watchdog notice from $name", ({ event }) => {
+    const { state, chatLog, setActivityStatus, handlers } = createHarness({
+      streamingWatchdogMs: 5_000,
+    });
+
+    handlers.handleChatEvent({
+      runId: "run-stale",
+      message: { content: "complete reply" },
+    });
+    state.activityStatus = "streaming";
+    vi.advanceTimersByTime(5_001);
+    expect(chatLog.addPendingSystem).toHaveBeenCalledWith("run-stale", expectedTimeoutMessage);
+
+    handlers.handleSessionsChangedEvent({ ...event, activeRunIds: [] });
+
+    expect(state.activeChatRunId).toBeNull();
+    expect(state.activityStatus).toBe("idle");
+    expect(setActivityStatus).toHaveBeenLastCalledWith("idle");
+    expect(chatLog.dismissPendingSystem).toHaveBeenCalledWith("run-stale");
+
+    handlers.handleChatEvent({
+      runId: "run-terminal-event",
+      state: "final",
+      message: { content: [{ type: "text", text: "complete reply" }] },
+    });
+    expect(state.activeChatRunId).toBeNull();
+    expect(chatLog.finalizeAssistant).toHaveBeenCalledWith("complete reply", "run-terminal-event");
+
+    chatLog.addPendingSystem.mockClear();
+    vi.advanceTimersByTime(10_000);
+    expect(chatLog.addPendingSystem).not.toHaveBeenCalled();
+
+    handlers.dispose?.();
+  });
+
+  it.each([
+    {
+      phase: "sending",
+      snapshot: "patch",
+      pendingSubmit: sendingSubmit("run-pending"),
+      activityStatus: "sending",
+      event: { reason: "patch" },
+    },
+    {
+      phase: "accepted",
+      snapshot: "patch",
+      pendingSubmit: acceptedSubmit("run-pending"),
+      activityStatus: "waiting",
+      event: { reason: "patch" },
+    },
+    {
+      phase: "sending",
+      snapshot: "message-phase",
+      pendingSubmit: sendingSubmit("run-pending"),
+      activityStatus: "sending",
+      event: { phase: "message" },
+    },
+    {
+      phase: "accepted",
+      snapshot: "message-phase",
+      pendingSubmit: acceptedSubmit("run-pending"),
+      activityStatus: "waiting",
+      event: { phase: "message" },
+    },
+  ])(
+    "preserves $phase pending-submit activity for a $snapshot idle snapshot",
+    ({ pendingSubmit, activityStatus, event }) => {
+      const { state, chatLog, setActivityStatus, handlers } = createHarness({
+        streamingWatchdogMs: 5_000,
+      });
+
+      handlers.handleChatEvent({
+        runId: "run-stale",
+        message: { content: "complete reply" },
+      });
+      vi.advanceTimersByTime(5_001);
+      expect(chatLog.addPendingSystem).toHaveBeenCalledWith("run-stale", expectedTimeoutMessage);
+
+      state.pendingSubmit = pendingSubmit;
+      state.activityStatus = activityStatus;
+      setActivityStatus.mockClear();
+
+      handlers.handleSessionsChangedEvent({
+        ...event,
+        activeRunIds: [],
+      });
+
+      expect(state.activeChatRunId).toBeNull();
+      expect(state.pendingSubmit).toEqual(pendingSubmit);
+      expect(state.activityStatus).toBe(activityStatus);
+      expect(setActivityStatus).not.toHaveBeenCalledWith("idle");
+      expect(chatLog.dismissPendingSystem).toHaveBeenCalledWith("run-stale");
+
+      chatLog.addPendingSystem.mockClear();
+      vi.advanceTimersByTime(10_000);
+      expect(chatLog.addPendingSystem).not.toHaveBeenCalled();
+
+      handlers.dispose?.();
+    },
+  );
+
+  it.each([
+    { name: "a non-empty exact set", event: { activeRunIds: ["run-active"] } },
+    { name: "an identity tombstone", event: { activeRunIds: null } },
+    { name: "omitted identities", event: {} },
+  ])("preserves active state for $name", ({ event }) => {
+    const { state, chatLog, setActivityStatus, handlers } = createHarness({
+      streamingWatchdogMs: 5_000,
+    });
+
+    handlers.handleChatEvent({
+      runId: "run-active",
+      message: { content: "still running" },
+    });
+    state.activityStatus = "streaming";
+    setActivityStatus.mockClear();
+    chatLog.dismissPendingSystem.mockClear();
+
+    handlers.handleSessionsChangedEvent({
+      reason: "patch",
+      ...event,
+    });
+
+    expect(state.activeChatRunId).toBe("run-active");
+    expect(state.activityStatus).toBe("streaming");
+    expect(setActivityStatus).not.toHaveBeenCalledWith("idle");
+    expect(chatLog.dismissPendingSystem).not.toHaveBeenCalledWith("run-active");
 
     handlers.dispose?.();
   });

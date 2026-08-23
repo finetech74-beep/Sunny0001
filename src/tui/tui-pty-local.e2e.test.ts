@@ -23,7 +23,10 @@ import { killPidIfAlive } from "../test-utils/process-tree.js";
 import { sleep } from "../utils/sleep.js";
 import { GatewayChatClient } from "./gateway-chat.js";
 import { extractTextFromMessage } from "./tui-formatters.js";
-import { startGatewayRpcDelayProxy } from "./tui-gateway-delay-proxy-test-support.js";
+import {
+  startGatewayEventDelayProxy,
+  startGatewayRpcDelayProxy,
+} from "./tui-gateway-delay-proxy-test-support.js";
 import { buildTuiLastSessionScopeKey, writeTuiLastSessionKey } from "./tui-last-session.js";
 import {
   synchronizedFrameRows,
@@ -52,6 +55,7 @@ type MockModelServer = {
 type MockModelBehavior = {
   replyText: string;
   holdFirstResponse?: boolean;
+  holdAfterText?: boolean;
   followupReplyText?: string;
   invalidEditLoop?: boolean;
 };
@@ -148,6 +152,15 @@ const GATEWAY_SCENARIOS = {
     toolsProfile: "minimal",
     replyText: "RECONNECTED_RUN_COMPLETE",
   },
+  idleSnapshot: {
+    agentId: SHARED_GATEWAY_AGENT_ID,
+    modelId: "tui-pty-idle-snapshot",
+    toolsProfile: "minimal",
+    replyText: "IDLE_SNAPSHOT_REPLY_COMPLETE",
+    followupReplyText: "POST_LATE_FINAL_REPLY_COMPLETE",
+    holdFirstResponse: true,
+    holdAfterText: true,
+  },
 } as const satisfies Record<string, GatewayScenario>;
 
 type GatewayScenarioId = keyof typeof GATEWAY_SCENARIOS;
@@ -206,12 +219,21 @@ async function writeResponsesSse(
   res: ServerResponse,
   text: string,
   completionGate?: Promise<void>,
+  holdAfterText = false,
 ) {
   const id = "msg_tui_pty_local";
   const events = [
     {
       type: "response.output_item.added",
+      output_index: 0,
       item: { type: "message", id, role: "assistant", content: [], status: "in_progress" },
+    },
+    {
+      type: "response.content_part.added",
+      item_id: id,
+      output_index: 0,
+      content_index: 0,
+      part: { type: "output_text", text: "", annotations: [] },
     },
     {
       type: "response.output_text.delta",
@@ -229,6 +251,7 @@ async function writeResponsesSse(
     },
     {
       type: "response.output_item.done",
+      output_index: 0,
       item: {
         type: "message",
         id,
@@ -260,7 +283,14 @@ async function writeResponsesSse(
     "cache-control": "no-store",
     connection: "keep-alive",
   });
-  res.write(`data: ${JSON.stringify(events[0])}\n\n`);
+  res.flushHeaders();
+  const preGateCount = holdAfterText ? 3 : 1;
+  res.write(
+    events
+      .slice(0, preGateCount)
+      .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+      .join(""),
+  );
   if (completionGate) {
     await completionGate;
   }
@@ -268,7 +298,7 @@ async function writeResponsesSse(
     return;
   }
   const completionBody = `${events
-    .slice(1)
+    .slice(preGateCount)
     .map((event) => `data: ${JSON.stringify(event)}\n\n`)
     .join("")}data: [DONE]\n\n`;
   res.end(completionBody);
@@ -370,6 +400,7 @@ async function startRoutedMockModelServer(
               ? behavior.replyText
               : (behavior.followupReplyText ?? behavior.replyText),
             requestIndex === 0 ? firstResponseGates.get(modelId)?.promise : undefined,
+            behavior.holdAfterText,
           );
           return;
         }
@@ -732,6 +763,7 @@ async function startSharedGatewayFixture(): Promise<SharedGatewayFixture> {
             replyText: scenario.replyText,
             holdFirstResponse: scenario.holdFirstResponse,
             followupReplyText: scenario.followupReplyText,
+            holdAfterText: scenario.holdAfterText,
             invalidEditLoop: scenario.invalidEditLoop,
           },
         ]),
@@ -2281,6 +2313,207 @@ export default {
           await externalClient?.stopAndWait({ timeoutMs: 1_000 });
         } finally {
           await fixture.cleanup();
+        }
+      }
+    },
+    LOCAL_TEST_TIMEOUT_MS,
+  );
+
+  registerGatewayTest(
+    "returns to idle from an exact Gateway snapshot before a late final",
+    async ({ onTestFinished }) => {
+      const shared = await requireSharedGatewayFixture();
+      const scenario = GATEWAY_SCENARIOS.idleSnapshot;
+      const sessionKey = `agent:${scenario.agentId}:tui-pty-idle-snapshot-${++gatewaySessionSequence}`;
+      const requestOffset = shared.mockModel.requests(scenario.modelId).length;
+      await shared.controlClient.createSession({ key: sessionKey, agentId: scenario.agentId });
+      await shared.controlClient.patchSession({
+        key: sessionKey,
+        agentId: scenario.agentId,
+        model: `tui-pty-mock/${scenario.modelId}`,
+      });
+
+      const proxy = await startGatewayEventDelayProxy(shared.gateway.url, ({ event, payload }) => {
+        const lifecycle = payload as {
+          phase?: unknown;
+          sessionKey?: unknown;
+          state?: unknown;
+        } | null;
+        if (lifecycle?.sessionKey !== sessionKey) {
+          return false;
+        }
+        return (
+          (event === "chat" && lifecycle.state === "final") ||
+          (event === "sessions.changed" && lifecycle.phase === "end")
+        );
+      });
+      const cleanupProxy = registerIdempotentCleanup(onTestFinished, proxy.stop);
+      const attached = await startIsolatedGatewayPty({
+        gateway: shared.gateway,
+        registerCleanup: onTestFinished,
+        sessionKey,
+        url: proxy.url,
+      });
+      try {
+        await attached.run.waitForOutput("gateway connected", LOCAL_STARTUP_TIMEOUT_MS);
+        await attached.run.write("prove exact idle snapshot recovery\r");
+        await waitFor({
+          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+          read: () =>
+            shared.mockModel.requests(scenario.modelId).length === requestOffset + 1 ? true : null,
+          onTimeout: () => new Error("idle-snapshot prompt did not reach the mock model"),
+        });
+        await attached.run.waitForOutput(scenario.replyText, LOCAL_OUTPUT_TIMEOUT_MS);
+        const busyFrame = await waitForSynchronizedFrameRows(
+          attached.run,
+          (rows) =>
+            rows.some((row) => row.includes(scenario.replyText)) &&
+            rows.some((row) => row.includes("streaming") && row.includes("| connected")),
+          LOCAL_OUTPUT_TIMEOUT_MS,
+        );
+
+        shared.mockModel.releaseFirstResponse(scenario.modelId);
+        await proxy.waitForDelayed();
+        await waitFor({
+          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+          read: () => {
+            let sawFinal = false;
+            let sawTerminalSnapshot = false;
+            for (const { event, payload } of proxy.events) {
+              const lifecycle = payload as {
+                phase?: unknown;
+                sessionKey?: unknown;
+                state?: unknown;
+              } | null;
+              if (lifecycle?.sessionKey !== sessionKey) {
+                continue;
+              }
+              sawFinal ||= event === "chat" && lifecycle.state === "final";
+              sawTerminalSnapshot ||= event === "sessions.changed" && lifecycle.phase === "end";
+            }
+            return sawFinal && sawTerminalSnapshot ? true : null;
+          },
+          onTimeout: () => new Error("Gateway terminal envelopes did not reach the delay proxy"),
+        });
+        const listParams = {
+          agentId: scenario.agentId,
+          search: sessionKey,
+          limit: 5,
+          activeMinutes: 60,
+        };
+        let listedActiveRunIds: unknown;
+        const exactIdleDeadline = Date.now() + LOCAL_OUTPUT_TIMEOUT_MS;
+        while (Date.now() < exactIdleDeadline) {
+          const row = (await shared.controlClient.listSessions(listParams)).sessions.find(
+            ({ key }) => key === sessionKey,
+          ) as { activeRunIds?: unknown } | undefined;
+          listedActiveRunIds = row?.activeRunIds;
+          if (Array.isArray(listedActiveRunIds) && listedActiveRunIds.length === 0) {
+            break;
+          }
+          await sleep(100);
+        }
+        if (!Array.isArray(listedActiveRunIds) || listedActiveRunIds.length !== 0) {
+          throw new Error(
+            `Gateway did not settle to an exact empty active-run set: ${JSON.stringify(listedActiveRunIds)}`,
+          );
+        }
+        // The terminal lifecycle notification can precede outer execution-owner release
+        // and therefore carry an identity tombstone. Re-emit the settled row through a
+        // real session mutation so the delayed-final ordering remains deterministic.
+        await shared.controlClient.patchSession({
+          key: sessionKey,
+          agentId: scenario.agentId,
+          model: `tui-pty-mock/${scenario.modelId}`,
+        });
+        await waitFor({
+          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+          read: () =>
+            proxy.events.some(({ event, payload }) => {
+              const session = payload as {
+                activeRunIds?: unknown;
+                reason?: unknown;
+                sessionKey?: unknown;
+              } | null;
+              return (
+                event === "sessions.changed" &&
+                session?.sessionKey === sessionKey &&
+                session.reason === "patch" &&
+                Array.isArray(session.activeRunIds) &&
+                session.activeRunIds.length === 0
+              );
+            })
+              ? true
+              : null,
+          onTimeout: () =>
+            new Error(
+              `Gateway did not publish an exact empty active-run snapshot: ${JSON.stringify(
+                proxy.events.filter(
+                  ({ event, payload }) =>
+                    event === "sessions.changed" &&
+                    (payload as { sessionKey?: unknown } | null)?.sessionKey === sessionKey,
+                ),
+              )}`,
+            ),
+        });
+        const idleBeforeFinal = await waitForSynchronizedFrameRows(
+          attached.run,
+          (rows) =>
+            rows.some((row) => row.includes(scenario.replyText)) &&
+            rows.some((row) => row.includes("| idle")),
+          LOCAL_OUTPUT_TIMEOUT_MS,
+        );
+
+        proxy.release();
+        await proxy.waitForForwarded();
+        await sleep(SUBMISSION_SETTLE_MS);
+        const finalFrame = await waitForSynchronizedFrameRows(
+          attached.run,
+          (rows) =>
+            rows.some((row) => row.includes(scenario.replyText)) &&
+            rows.some((row) => row.includes("| idle")),
+          LOCAL_OUTPUT_TIMEOUT_MS,
+        );
+        await attached.run.write("turn after delayed final\r");
+        await waitFor({
+          timeoutMs: LOCAL_OUTPUT_TIMEOUT_MS,
+          read: () =>
+            shared.mockModel.requests(scenario.modelId).length === requestOffset + 2 ? true : null,
+          onTimeout: () => new Error("TUI did not accept a turn after the delayed final"),
+        });
+        await attached.run.waitForOutput(scenario.followupReplyText, LOCAL_OUTPUT_TIMEOUT_MS);
+        const followupFrame = await waitForSynchronizedFrameRows(
+          attached.run,
+          (rows) =>
+            rows.some((row) => row.includes(scenario.followupReplyText)) &&
+            rows.some((row) => row.includes("| idle")),
+          LOCAL_OUTPUT_TIMEOUT_MS,
+        );
+        console.info(
+          "[behavior-evidence] tui-real-gateway-idle-before-late-final",
+          JSON.stringify({
+            terminal: "real PTY",
+            transport: "real Gateway WebSocket",
+            idleSnapshotReason: "patch",
+            busyBeforeCompletion: busyFrame.some(
+              (row) => row.includes("streaming") && row.includes("| connected"),
+            ),
+            idleBeforeLateFinal: idleBeforeFinal.some((row) => row.includes("| idle")),
+            lateFinalForwarded: true,
+            replyVisibleAfterLateFinal: finalFrame.some((row) => row.includes(scenario.replyText)),
+            postLateFinalTurnCompleted: followupFrame.some((row) =>
+              row.includes(scenario.followupReplyText),
+            ),
+          }),
+        );
+      } finally {
+        shared.mockModel.releaseFirstResponse(scenario.modelId);
+        proxy.release();
+        try {
+          await shared.controlClient.abortChat({ sessionKey });
+        } finally {
+          await attached.cleanup();
+          await cleanupProxy();
         }
       }
     },
