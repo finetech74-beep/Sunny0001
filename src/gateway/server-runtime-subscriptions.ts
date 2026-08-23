@@ -166,7 +166,13 @@ export function startGatewayEventSubscriptions(params: {
                 // Chat abort entries can hold the requested key while chat run
                 // state holds the canonical key; the run ids are the scoped match.
                 if (entry) {
-                  entry.projectSessionActive = false;
+                  // projectSessionActive is intentionally NOT cleared here - see
+                  // releaseTrackedActiveRunVisibility below. Flipping it this early
+                  // (before the terminal message is persisted) let chat.history
+                  // report hasActiveRun=false while the just-finished turn was
+                  // still invisible in the store, so Control UI's post-reconnect
+                  // reconciliation (chat-outbox-drain.ts) could conclude a
+                  // successfully delivered send was "unconfirmed".
                   entry.projectSessionTerminalPending = false;
                   entry.projectSessionTerminalPersisted = false;
                   markChatAbortTerminalPersistenceError(entry, undefined);
@@ -184,6 +190,15 @@ export function startGatewayEventSubscriptions(params: {
                       );
                     }
                   });
+                }
+              }
+            },
+            releaseTrackedActiveRunVisibility: ({ runId, clientRunId }) => {
+              const candidateRunIds = runId === clientRunId ? [runId] : [runId, clientRunId];
+              for (const candidateRunId of candidateRunIds) {
+                const entry = params.chatAbortControllers.get(candidateRunId);
+                if (entry) {
+                  entry.projectSessionActive = false;
                 }
               }
             },

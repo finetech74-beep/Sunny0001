@@ -147,6 +147,7 @@ describe("agent event handler", () => {
     lifecycleErrorRetryGraceMs?: number;
     isChatSendRunActive?: (runId: string) => boolean;
     clearTrackedActiveRun?: AgentEventHandlerOptions["clearTrackedActiveRun"];
+    releaseTrackedActiveRunVisibility?: AgentEventHandlerOptions["releaseTrackedActiveRunVisibility"];
     markTrackedRunTerminalPersisted?: AgentEventHandlerOptions["markTrackedRunTerminalPersisted"];
     trackTrackedRunTerminalPersistence?: AgentEventHandlerOptions["trackTrackedRunTerminalPersistence"];
     resolveActiveLifecycleGenerationForRun?: (runId: string) => string | undefined;
@@ -161,6 +162,8 @@ describe("agent event handler", () => {
     const clearAgentRunContext = vi.fn();
     const clearTrackedActiveRun =
       vi.fn<NonNullable<AgentEventHandlerOptions["clearTrackedActiveRun"]>>();
+    const releaseTrackedActiveRunVisibility =
+      vi.fn<NonNullable<AgentEventHandlerOptions["releaseTrackedActiveRunVisibility"]>>();
     const agentRunSeq = new Map<string, number>();
     const chatRunState = createChatRunState();
     const toolEventRecipients = chatRunState.toolEventRecipients;
@@ -183,6 +186,8 @@ describe("agent event handler", () => {
       lifecycleErrorRetryGraceMs: params?.lifecycleErrorRetryGraceMs,
       isChatSendRunActive: params?.isChatSendRunActive,
       clearTrackedActiveRun: params?.clearTrackedActiveRun ?? clearTrackedActiveRun,
+      releaseTrackedActiveRunVisibility:
+        params?.releaseTrackedActiveRunVisibility ?? releaseTrackedActiveRunVisibility,
       markTrackedRunTerminalPersisted: params?.markTrackedRunTerminalPersisted,
       trackTrackedRunTerminalPersistence: params?.trackTrackedRunTerminalPersistence,
       resolveActiveLifecycleGenerationForRun: params?.resolveActiveLifecycleGenerationForRun,
@@ -197,6 +202,7 @@ describe("agent event handler", () => {
       nodeSendToSession,
       clearAgentRunContext,
       clearTrackedActiveRun,
+      releaseTrackedActiveRunVisibility,
       agentRunSeq,
       chatRunState,
       toolEventRecipients,
@@ -3118,6 +3124,74 @@ describe("agent event handler", () => {
       "sessions.changed",
     );
     expect(clearTrackedActiveRun.mock.invocationCallOrder[0]).toBeLessThan(
+      broadcastToConnIds.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
+  });
+
+  // Regression test for a Control UI false positive: chat.history's
+  // hasActiveRun (driven by releaseTrackedActiveRunVisibility) must not flip
+  // before the terminal message is actually persisted and queryable, or a
+  // reconnecting client can conclude a successfully delivered send is
+  // unconfirmed.
+  it("keeps a run's tracked-active visibility until its terminal message is persisted", async () => {
+    vi.mocked(loadGatewaySessionRow).mockReturnValue({
+      key: "session-visibility",
+      kind: "direct",
+      updatedAt: 1_650,
+      status: "running",
+      startedAt: 900,
+    });
+    let resolvePersistence: (() => void) | undefined;
+    persistGatewaySessionLifecycleEventMock.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvePersistence = resolve;
+        }),
+    );
+    const {
+      broadcastToConnIds,
+      clearTrackedActiveRun,
+      releaseTrackedActiveRunVisibility,
+      chatRunState,
+      sessionEventSubscribers,
+      handler,
+    } = createHarness();
+    sessionEventSubscribers.subscribe("conn-session");
+    registerChatRun(chatRunState, "provider-run", "session-visibility", "client-run");
+
+    emitAgentEvent(
+      handler,
+      "provider-run",
+      "lifecycle",
+      { phase: "end", startedAt: 900, endedAt: 1_700 },
+      { seq: 2, ts: 1_800 },
+    );
+
+    // clearTrackedActiveRun's bookkeeping still fires synchronously (unchanged
+    // behavior), but visibility release must NOT have happened yet - the
+    // terminal write is still pending.
+    expect(clearTrackedActiveRun).toHaveBeenCalledWith({
+      runId: "provider-run",
+      clientRunId: "client-run",
+      sessionKey: "session-visibility",
+    });
+    expect(releaseTrackedActiveRunVisibility).not.toHaveBeenCalled();
+    expect(
+      broadcastToConnIds.mock.calls.filter(([event]) => event === "sessions.changed"),
+    ).toHaveLength(0);
+
+    resolvePersistence?.();
+
+    await waitForFast(() => {
+      expect(releaseTrackedActiveRunVisibility).toHaveBeenCalledWith({
+        runId: "provider-run",
+        clientRunId: "client-run",
+        sessionKey: "session-visibility",
+      });
+    });
+    // Visibility release must land no later than the broadcast that tells
+    // other subscribers the run is done - never after.
+    expect(releaseTrackedActiveRunVisibility.mock.invocationCallOrder[0]).toBeLessThanOrEqual(
       broadcastToConnIds.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
     );
   });
