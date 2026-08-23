@@ -2449,3 +2449,43 @@ describe("looksLikeFeishuId", () => {
   });
 });
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
+
+describe("feishuPlugin security", () => {
+  it("resolves the configured DM policy for audit instead of skipping the channel", () => {
+    const cfg = {
+      channels: {
+        feishu: {
+          enabled: true,
+          dmPolicy: "open",
+        },
+      },
+    } as OpenClawConfig;
+    const account = {
+      accountId: "default",
+      config: { dmPolicy: "open", allowFrom: [" ou_Bob "] },
+    } as never;
+
+    const resolveDmPolicy = feishuPlugin.security?.resolveDmPolicy;
+    expect(resolveDmPolicy).toBeTypeOf("function");
+    const policy = resolveDmPolicy!({ cfg, accountId: "default", account });
+    expect(policy?.policy).toBe("open");
+    expect(policy?.allowFrom).toEqual([" ou_Bob "]);
+    expect(policy?.normalizeEntry?.(" OU_X ")).toBe("ou_x");
+  });
+
+  it("falls back to the pairing default when no DM policy is configured", () => {
+    const cfg = {
+      channels: {
+        feishu: { enabled: true },
+      },
+    } as OpenClawConfig;
+    const account = { accountId: "default", config: {} } as never;
+
+    const policy = feishuPlugin.security?.resolveDmPolicy?.({
+      cfg,
+      accountId: "default",
+      account,
+    });
+    expect(policy?.policy).toBe("pairing");
+  });
+});
