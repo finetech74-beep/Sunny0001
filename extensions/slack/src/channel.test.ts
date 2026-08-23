@@ -1671,6 +1671,85 @@ describe("slackPlugin outbound", () => {
     expectRecordFields(options[1], "production option", { value: "production" });
     expect(result).toEqual({ channel: "slack", messageId: "m-interactive" });
   });
+
+  it("delivers long legacy interactive text across ordered 50-block messages", async () => {
+    const sendSlack = vi
+      .fn()
+      .mockResolvedValueOnce({ messageId: "m-interactive-1" })
+      .mockResolvedValueOnce({ messageId: "m-interactive-2" });
+    const sendPayload = requireSlackSendPayload();
+    const text = "x".repeat(3_000 * 50 + 1);
+
+    const result = await sendPayload({
+      cfg,
+      to: "user:U123",
+      text: "",
+      payload: {
+        text: "",
+        interactive: { blocks: [{ type: "text", text }] },
+      },
+      accountId: "default",
+      deps: { sendSlack },
+    });
+    const deliveredBlocks = sendSlack.mock.calls.flatMap((_call, callIndex) =>
+      requireArray(requireMockCallArg(sendSlack, callIndex, 2).blocks, "Slack blocks"),
+    );
+    const deliveredText = deliveredBlocks
+      .flatMap((block) => {
+        const textObject = requireRecord(block, "section block").text;
+        if (!textObject) {
+          return [];
+        }
+        const sectionText = requireRecord(textObject, "section text").text;
+        return typeof sectionText === "string" ? [sectionText] : [];
+      })
+      .join("");
+
+    expect(sendSlack).toHaveBeenCalledTimes(2);
+    expect(
+      sendSlack.mock.calls.map(
+        (_call, callIndex) =>
+          requireArray(requireMockCallArg(sendSlack, callIndex, 2).blocks, "Slack blocks").length,
+      ),
+    ).toEqual([50, 1]);
+    expect(deliveredText).toBe(text);
+    expect(result).toEqual({ channel: "slack", messageId: "m-interactive-2" });
+  });
+
+  it.each(["`", "```"])("keeps 50 oversized %s code chunks in one mocked send", async (marker) => {
+    const sendSlack = vi.fn().mockResolvedValue({ messageId: "m-interactive" });
+    const sendPayload = requireSlackSendPayload();
+    const contentCapacity = 3_000 - marker.length * 2;
+    const prefix = "<https://example.com/";
+    const suffix = ">";
+    const token = `${prefix}${"x".repeat(contentCapacity * 50 - prefix.length - suffix.length)}${suffix}`;
+
+    const result = await sendPayload({
+      cfg,
+      to: "user:U123",
+      text: "",
+      payload: {
+        text: "",
+        interactive: { blocks: [{ type: "text", text: `${marker}${token}${marker}` }] },
+      },
+      accountId: "default",
+      deps: { sendSlack },
+    });
+    const blocks = requireArray(requireMockCallArg(sendSlack, 0, 2).blocks, "Slack blocks");
+    const sectionTexts = blocks.map((block) =>
+      String(requireRecord(requireRecord(block, "section block").text, "section text").text),
+    );
+
+    expect(sendSlack).toHaveBeenCalledTimes(1);
+    expect(blocks).toHaveLength(50);
+    expect(sectionTexts.every((text) => text.startsWith(marker) && text.endsWith(marker))).toBe(
+      true,
+    );
+    expect(sectionTexts.map((text) => text.slice(marker.length, -marker.length)).join("")).toBe(
+      token,
+    );
+    expect(result).toEqual({ channel: "slack", messageId: "m-interactive" });
+  });
 });
 
 describe("slackPlugin directory", () => {

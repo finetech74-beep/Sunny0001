@@ -521,6 +521,30 @@ describe("renderSlackMessagePresentationFallbackText", () => {
     });
   });
 
+  it("segments legacy interactive text after 50 blocks without losing content", () => {
+    const text = "x".repeat(3_000 * 50 + 1);
+    const { segments } = resolveSlackReplyBlockResolution({
+      interactive: { blocks: [{ type: "text", text }] },
+    });
+    const blockSegments = segments.flatMap((segment) =>
+      segment.kind === "blocks" ? [segment.blocks] : [],
+    );
+    const sectionTexts = blockSegments.flatMap((blocks) =>
+      blocks.flatMap((block) => {
+        const sectionText = (block as { text?: { text?: unknown; type?: unknown } }).text;
+        return block.type === "section" &&
+          sectionText?.type === "mrkdwn" &&
+          typeof sectionText.text === "string"
+          ? [sectionText.text]
+          : [];
+      }),
+    );
+
+    expect(blockSegments.map((blocks) => blocks.length)).toEqual([50, 1]);
+    expect(sectionTexts.join("")).toBe(text);
+    expect(sectionTexts.every((section) => section.length <= 3_000)).toBe(true);
+  });
+
   it("subtracts exact legacy mirrors for every typed action family", () => {
     const presentation = {
       blocks: [

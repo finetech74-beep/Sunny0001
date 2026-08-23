@@ -1,7 +1,76 @@
 // Slack tests cover format plugin behavior.
 import { describe, expect, it } from "vitest";
-import { markdownToSlackMrkdwnChunks, normalizeSlackOutboundText } from "./format.js";
+import {
+  chunkSlackMrkdwnText,
+  markdownToSlackMrkdwnChunks,
+  normalizeSlackOutboundText,
+} from "./format.js";
 import { escapeSlackMrkdwn } from "./monitor/mrkdwn.js";
+
+describe("chunkSlackMrkdwnText", () => {
+  it("does not split at inline code markers below the chunk boundary", () => {
+    const text = `${"a`b`".repeat(750)}x`;
+    const chunks = chunkSlackMrkdwnText(text, 3_000);
+
+    expect(chunks).toHaveLength(2);
+    expect(chunks.join("")).toBe(text);
+    expect(chunks.every((chunk) => chunk.length <= 3_000)).toBe(true);
+  });
+
+  it.each([
+    ["HTML entity", "&amp;"],
+    ["Slack angle token", "<@U123>"],
+    ["escaped marker", "\\*"],
+  ])("keeps a protected %s whole at a chunk boundary", (_name, protectedToken) => {
+    const text = `${"x".repeat(2_998)}${protectedToken}tail`;
+    const chunks = chunkSlackMrkdwnText(text, 3_000);
+
+    expect(chunks.join("")).toBe(text);
+    expect(chunks.some((chunk) => chunk.includes(protectedToken))).toBe(true);
+    expect(chunks.every((chunk) => chunk.length <= 3_000)).toBe(true);
+  });
+
+  it.each(["`", "```"])("balances %s code markers in every continuation", (marker) => {
+    const content = "x".repeat(3_100);
+    const chunks = chunkSlackMrkdwnText(`${marker}${content}${marker}`, 3_000);
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((chunk) => chunk.startsWith(marker) && chunk.endsWith(marker))).toBe(true);
+    expect(chunks.map((chunk) => chunk.slice(marker.length, -marker.length)).join("")).toBe(
+      content,
+    );
+    expect(chunks.every((chunk) => chunk.length <= 3_000)).toBe(true);
+  });
+
+  it.each([
+    ["inline", "`", [1, 2]],
+    ["fenced", "```", [1, 5, 6]],
+  ] as const)(
+    "falls back to literal text when a %s code wrapper cannot fit",
+    (_name, marker, limits) => {
+      for (const limit of limits) {
+        const chunks = chunkSlackMrkdwnText(`${marker}x${marker}`, limit);
+
+        expect(chunks, `limit ${limit}`).toEqual(["x"]);
+        expect(chunks.every((chunk) => chunk.length <= limit)).toBe(true);
+      }
+    },
+  );
+
+  it.each(["`", "```"])("does not emit a marker-only chunk after oversized %s code", (marker) => {
+    const limit = 16;
+    const content = "<https://example.com/very-long-path|label>";
+    const chunks = chunkSlackMrkdwnText(`${marker}${content}${marker}`, limit);
+    const contentCapacity = limit - marker.length * 2;
+
+    expect(chunks).toHaveLength(Math.ceil(content.length / contentCapacity));
+    expect(chunks.every((chunk) => chunk.length > marker.length * 2)).toBe(true);
+    expect(chunks.every((chunk) => chunk.startsWith(marker) && chunk.endsWith(marker))).toBe(true);
+    expect(chunks.map((chunk) => chunk.slice(marker.length, -marker.length)).join("")).toBe(
+      content,
+    );
+  });
+});
 
 describe("normalizeSlackOutboundText", () => {
   it("marks assistant-authored transcript role headers after parsing Markdown", () => {

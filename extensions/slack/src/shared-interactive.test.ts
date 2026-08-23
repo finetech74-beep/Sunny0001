@@ -10,6 +10,15 @@ import {
 } from "./blocks-render.js";
 import { resolveSlackReplyBlocks } from "./reply-blocks.js";
 
+function readSlackMrkdwnSectionText(blocks: readonly SlackBlock[]): string[] {
+  return blocks.flatMap((block) => {
+    const text = (block as { text?: { text?: unknown; type?: unknown } }).text;
+    return block.type === "section" && text?.type === "mrkdwn" && typeof text.text === "string"
+      ? [text.text]
+      : [];
+  });
+}
+
 describe("buildSlackInteractiveBlocks", () => {
   it("renders shared interactive blocks in authored order", () => {
     expect(
@@ -76,26 +85,60 @@ describe("buildSlackInteractiveBlocks", () => {
     ]);
   });
 
-  it("truncates Slack render strings to Block Kit limits", () => {
+  it("preserves all long legacy interactive text across section blocks", () => {
+    const text = `${"x".repeat(2_998)}  tail`;
+    const blocks = buildSlackInteractiveBlocks({
+      blocks: [{ type: "text", text }],
+    });
+    const sections = readSlackMrkdwnSectionText(blocks);
+
+    expect(sections.join("")).toBe(text);
+    expect(sections.every((section) => section.length <= 3_000)).toBe(true);
+  });
+
+  it("preserves protected entities and surrogate pairs across section boundaries", () => {
+    const text = `${"x".repeat(2_998)}&amp;${"🚀".repeat(10)}tail`;
+    const sections = readSlackMrkdwnSectionText(
+      buildSlackInteractiveBlocks({ blocks: [{ type: "text", text }] }),
+    );
+
+    expect(sections.join("")).toBe(text);
+    expect(sections.some((section) => section.includes("&amp;"))).toBe(true);
+    for (const section of sections) {
+      expect(section.length).toBeLessThanOrEqual(3_000);
+      expect(section).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u);
+      expect(section).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+    }
+  });
+
+  it("keeps bounded Slack render fields within Block Kit limits", () => {
     const long = "x".repeat(120);
     const blocks = buildSlackInteractiveBlocks({
       blocks: [
-        { type: "text", text: "y".repeat(3100) },
         { type: "select", placeholder: long, options: [{ label: long, value: "valid" }] },
         { type: "buttons", buttons: [{ label: long, value: long }] },
       ],
     });
-    const section = blocks[0] as { text?: { text?: string } };
-    const selectBlock = blocks[1] as {
-      elements?: Array<{ placeholder?: { text?: string } }>;
+    const selectBlock = blocks[0] as {
+      elements?: Array<{
+        options?: Array<{ text?: { text?: string } }>;
+        placeholder?: { text?: string };
+      }>;
     };
-    const buttonBlock = blocks[2] as {
-      elements?: Array<{ value?: string }>;
+    const buttonBlock = blocks[1] as {
+      elements?: Array<{ text?: { text?: string }; value?: string }>;
     };
+    const [header] = buildSlackPresentationBlocks({ title: "h".repeat(151), blocks: [] });
 
-    expect((section.text?.text ?? "").length).toBeLessThanOrEqual(3000);
     expect((selectBlock.elements?.[0]?.placeholder?.text ?? "").length).toBeLessThanOrEqual(75);
+    expect((selectBlock.elements?.[0]?.options?.[0]?.text?.text ?? "").length).toBeLessThanOrEqual(
+      75,
+    );
+    expect((buttonBlock.elements?.[0]?.text?.text ?? "").length).toBeLessThanOrEqual(75);
     expect(buttonBlock.elements?.[0]?.value).toBe(long);
+    expect(((header as { text?: { text?: string } }).text?.text ?? "").length).toBeLessThanOrEqual(
+      150,
+    );
   });
 
   it.each([

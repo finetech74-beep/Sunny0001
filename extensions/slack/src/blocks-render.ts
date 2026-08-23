@@ -29,6 +29,7 @@ import {
   hasSlackDataVisualizationBlock,
   SLACK_DATA_VISUALIZATION_BLOCKS_MAX,
 } from "./data-visualization.js";
+import { chunkSlackMrkdwnText } from "./format.js";
 import { renderSlackMessagePresentationChartFallbackText } from "./presentation-fallback.js";
 import {
   SLACK_ACTION_BLOCK_ELEMENTS_MAX,
@@ -259,13 +260,12 @@ export function buildSlackInteractiveBlocks(
       if (!trimmed) {
         return state;
       }
-      state.blocks.push({
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: truncateSlackText(trimmed, SLACK_SECTION_TEXT_MAX),
-        },
-      });
+      for (const text of chunkSlackMrkdwnText(trimmed, SLACK_SECTION_TEXT_MAX)) {
+        state.blocks.push({
+          type: "section",
+          text: { type: "mrkdwn", text },
+        });
+      }
       return state;
     }
     if (block.type === "buttons") {
