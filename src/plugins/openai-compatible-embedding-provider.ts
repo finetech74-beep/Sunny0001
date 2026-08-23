@@ -20,6 +20,7 @@ import type {
   EmbeddingProviderCallOptions,
   EmbeddingProviderCreateOptions,
 } from "./embedding-provider-types.js";
+import { applyOpenAICompatibleEmbeddingQueryInstructionTemplate } from "./openai-compatible-query-instruction-templates.js";
 
 /** Provider id for OpenAI-compatible remote embedding servers. */
 const OPENAI_COMPATIBLE_EMBEDDING_PROVIDER_ID = "openai-compatible";
@@ -27,7 +28,6 @@ const OPENAI_COMPATIBLE_MODEL_APIS = new Set(["openai-completions", "openai-resp
 const EMBEDDING_ERROR_BODY_MAX_BYTES = 8 * 1024;
 const EMBEDDING_ERROR_BODY_MAX_CHARS = 1_000;
 const EMBEDDING_ERROR_TRUNCATED_SUFFIX = "... [truncated]";
-
 /** Normalized OpenAI-compatible embedding client configuration. */
 type OpenAICompatibleEmbeddingClient = {
   providerId: string;
@@ -41,6 +41,7 @@ type OpenAICompatibleEmbeddingClient = {
   documentInputType?: string;
   localServiceTarget?: ConfiguredProviderLocalServiceTarget;
   acquireLocalService?: AcquireConfiguredProviderLocalService;
+  queryInstructionTemplate?: boolean;
 };
 
 type OpenAICompatibleEmbeddingResponse = {
@@ -60,8 +61,9 @@ type ResolvedConfiguredEmbeddingProvider = {
   config: ConfiguredEmbeddingProvider;
 };
 
-type LocalServiceAwareEmbeddingOptions = EmbeddingProviderCreateOptions & {
+type OpenAICompatibleEmbeddingProviderCreateOptions = EmbeddingProviderCreateOptions & {
   acquireLocalService?: AcquireConfiguredProviderLocalService;
+  queryInstructionTemplate?: boolean;
 };
 
 function normalizeBaseUrl(value: string | undefined): string {
@@ -322,9 +324,15 @@ async function postEmbeddingRequest(params: {
 }): Promise<number[][]> {
   const { client, input } = params;
   const inputType = resolveRequestInputType(client, params.inputType);
+  const requestInput =
+    client.queryInstructionTemplate && params.inputType === "query"
+      ? input.map((text) =>
+          applyOpenAICompatibleEmbeddingQueryInstructionTemplate(client.model, text),
+        )
+      : input;
   const body = {
     model: client.model,
-    input,
+    input: requestInput,
     ...(typeof client.dimensions === "number" ? { dimensions: client.dimensions } : {}),
     ...(inputType ? { input_type: inputType } : {}),
   };
@@ -360,9 +368,8 @@ async function postEmbeddingRequest(params: {
   }
 }
 
-/** Creates a normalized OpenAI-compatible embedding client from runtime config. */
 async function createOpenAICompatibleEmbeddingClient(
-  options: EmbeddingProviderCreateOptions,
+  options: OpenAICompatibleEmbeddingProviderCreateOptions,
 ): Promise<OpenAICompatibleEmbeddingClient> {
   const resolvedProvider = resolveConfiguredProvider(options);
   const configuredProvider = resolvedProvider?.config;
@@ -386,7 +393,6 @@ async function createOpenAICompatibleEmbeddingClient(
       ...options.remote?.headers,
     },
   });
-  const localServiceOptions = options as LocalServiceAwareEmbeddingOptions;
   return {
     providerId,
     baseUrl,
@@ -400,7 +406,7 @@ async function createOpenAICompatibleEmbeddingClient(
             baseUrl,
             headers,
           },
-          acquireLocalService: localServiceOptions.acquireLocalService,
+          acquireLocalService: options.acquireLocalService,
         }
       : {}),
     ...(options.dimensions !== undefined
@@ -409,12 +415,12 @@ async function createOpenAICompatibleEmbeddingClient(
     ...(inputType ? { inputType } : {}),
     ...(queryInputType ? { queryInputType } : {}),
     ...(documentInputType ? { documentInputType } : {}),
+    ...(options.queryInstructionTemplate === true ? { queryInstructionTemplate: true } : {}),
   };
 }
 
-/** Creates an OpenAI-compatible embedding provider and its backing client. */
 async function createOpenAICompatibleEmbeddingProvider(
-  options: EmbeddingProviderCreateOptions,
+  options: OpenAICompatibleEmbeddingProviderCreateOptions,
 ): Promise<{
   provider: EmbeddingProvider;
   client: OpenAICompatibleEmbeddingClient;
@@ -449,7 +455,6 @@ async function createOpenAICompatibleEmbeddingProvider(
   };
 }
 
-/** Embedding provider adapter for OpenAI-compatible remote embedding APIs. */
 export const openAICompatibleEmbeddingProviderAdapter: EmbeddingProviderAdapter = {
   id: OPENAI_COMPATIBLE_EMBEDDING_PROVIDER_ID,
   transport: "remote",
