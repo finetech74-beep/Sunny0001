@@ -9,6 +9,8 @@ import {
   normalizeOptionalString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { getCodexAppServerClientInstanceId, type CodexAppServerClient } from "./client.js";
+import { readCodexMcpToolConnectorId, readCodexMcpToolUiVisibility } from "./mcp-tool-metadata.js";
+import type { ResourceReadResult } from "./protocol-mcp.js";
 import type { CodexMcpServerStatus, CodexThreadItem, JsonObject, JsonValue } from "./protocol.js";
 import { retainSharedCodexAppServerClientIfCurrent } from "./shared-client.js";
 
@@ -19,12 +21,18 @@ type NativeMcpCallToolResult = {
   _meta?: JsonValue;
 };
 
+const CODEX_APPS_MCP_SERVER = "codex_apps";
+
 function readMcpAppResourceUri(item: CodexThreadItem): string | undefined {
   const appContext = asOptionalRecord(item.appContext);
   const uri =
     normalizeOptionalString(appContext?.resourceUri) ??
     normalizeOptionalString(item.mcpAppResourceUri);
   return uri?.startsWith("ui://") ? uri : undefined;
+}
+
+function readMcpAppConnectorId(item: CodexThreadItem): string | undefined {
+  return normalizeOptionalString(asOptionalRecord(item.appContext)?.connectorId);
 }
 
 function readMcpToolResult(item: CodexThreadItem): NativeMcpCallToolResult | undefined {
@@ -56,6 +64,8 @@ function createNativeMcpRuntime(params: {
   client: CodexAppServerClient;
   threadId: string;
   attempt: EmbeddedRunAttemptParams;
+  originCallId: string;
+  connectorId?: string;
 }): SessionMcpRuntime {
   // App interactions must stay on the thread-owned Codex MCP connection; opening
   // a second client here would lose server-local state between render and click.
@@ -92,13 +102,19 @@ function createNativeMcpRuntime(params: {
         ]),
       ),
       tools: loaded.flatMap((status) =>
-        statusTools(status).map((tool) => ({
-          serverName: status.name,
-          safeServerName: status.name,
-          toolName: String(tool.name),
-          inputSchema: (asOptionalRecord(tool.inputSchema) ?? { type: "object" }) as never,
-          fallbackDescription: normalizeOptionalString(tool.description) ?? String(tool.name),
-        })),
+        statusTools(status).map((tool) => {
+          const uiVisibility = readCodexMcpToolUiVisibility(tool);
+          return Object.assign(
+            {
+              serverName: status.name,
+              safeServerName: status.name,
+              toolName: String(tool.name),
+              inputSchema: (asOptionalRecord(tool.inputSchema) ?? { type: "object" }) as never,
+              fallbackDescription: normalizeOptionalString(tool.description) ?? String(tool.name),
+            },
+            uiVisibility ? { uiVisibility } : {},
+          );
+        }),
       ),
     };
     return catalog;
@@ -130,12 +146,21 @@ function createNativeMcpRuntime(params: {
       const status = (await loadStatuses()).find((entry) => entry.name === serverName);
       return { tools: status ? statusTools(status) : [] } as never;
     },
-    readResource: async (serverName, uri) =>
-      await params.client.request("mcpServer/resource/read", {
+    readResource: async (serverName, uri) => {
+      // Codex scopes and echoes originCallId only for its shared codex_apps server.
+      // Ordinary MCP servers intentionally return no origin correlation.
+      const isCodexAppsServer = serverName === "codex_apps";
+      const response = params.client.request("mcpServer/resource/read", {
         threadId: params.threadId,
+        ...(isCodexAppsServer ? { originCallId: params.originCallId } : {}),
         server: serverName,
         uri,
-      }),
+        ...(params.connectorId ? { connectorId: params.connectorId } : {}),
+      });
+      return isCodexAppsServer
+        ? await readCorrelatedMcpResource(params.originCallId, response)
+        : await response;
+    },
     listResources: async (serverName) => {
       const status = (await loadStatuses()).find((entry) => entry.name === serverName);
       return { resources: status?.resources ?? [] };
@@ -149,6 +174,19 @@ function createNativeMcpRuntime(params: {
   return runtime;
 }
 
+async function readCorrelatedMcpResource(
+  originCallId: string,
+  responsePromise: Promise<ResourceReadResult>,
+): Promise<ResourceReadResult> {
+  const response = await responsePromise;
+  if (response.originCallId !== originCallId) {
+    throw new Error(
+      `Codex MCP resource response originCallId mismatch: expected ${originCallId}, received ${response.originCallId}`,
+    );
+  }
+  return response;
+}
+
 export function createCodexNativeMcpAppResultDetailsPreparer(params: {
   client: CodexAppServerClient;
   threadId: string;
@@ -157,18 +195,42 @@ export function createCodexNativeMcpAppResultDetailsPreparer(params: {
   if (params.attempt.config?.mcp?.apps?.enabled !== true) {
     return undefined;
   }
-  const runtime = createNativeMcpRuntime(params);
   return async (item) => {
     const serverName = normalizeOptionalString(item.server);
     const toolName = normalizeOptionalString(item.tool);
     const uiResourceUri = readMcpAppResourceUri(item);
+    const connectorId = readMcpAppConnectorId(item);
     const toolResult = readMcpToolResult(item);
     if (!serverName || !toolName || !uiResourceUri || !toolResult) {
       return undefined;
     }
+    if (serverName === CODEX_APPS_MCP_SERVER && !connectorId) {
+      return undefined;
+    }
+    const runtime = createNativeMcpRuntime({
+      ...params,
+      originCallId: item.id,
+      ...(connectorId ? { connectorId } : {}),
+    });
+    const catalog = await runtime.getCatalog();
+    const connectorIdsByToolName =
+      serverName === CODEX_APPS_MCP_SERVER
+        ? new Map(
+            (await runtime.listTools?.(serverName))?.tools.map((tool) => [
+              tool.name,
+              readCodexMcpToolConnectorId(tool),
+            ]),
+          )
+        : undefined;
     const allowedAppToolNames = new Set(
-      (await runtime.getCatalog()).tools
-        .filter((tool) => tool.serverName === serverName)
+      catalog.tools
+        .filter(
+          (tool) =>
+            tool.serverName === serverName &&
+            (tool.uiVisibility === undefined || tool.uiVisibility.includes("app")) &&
+            (connectorIdsByToolName === undefined ||
+              connectorIdsByToolName.get(tool.toolName) === connectorId),
+        )
         .map((tool) => tool.toolName),
     );
     if (allowedAppToolNames.size === 0) {
