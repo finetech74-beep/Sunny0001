@@ -1,7 +1,8 @@
 // Control UI tests cover models behavior.
+import { gatewayStartupUnavailableDetails } from "@openclaw/gateway-client/browser";
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import { loadModels } from "./models.ts";
+import { loadModels, revalidateModels } from "./model-catalog-store.ts";
 
 describe("loadModels", () => {
   it("requests the configured model list view", async () => {
@@ -39,6 +40,54 @@ describe("loadModels", () => {
     });
   });
 
+  it("keeps startup revalidation pending until runtime discovery publishes", async () => {
+    const pending = Object.assign(new Error("runtime discovery pending"), {
+      code: "UNAVAILABLE",
+      details: gatewayStartupUnavailableDetails(),
+      retryAfterMs: 100,
+      retryable: true,
+    });
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(pending)
+      .mockResolvedValueOnce({
+        models: [{ id: "runtime", name: "Runtime", provider: "omniroute" }],
+      });
+    const client = { request } as unknown as GatewayBrowserClient;
+
+    await expect(
+      revalidateModels(client, {
+        agentId: "main",
+        preparedOnly: true,
+        waitForRuntimeDiscovery: true,
+        startupRetryWindowMs: 1_000,
+      }),
+    ).resolves.toEqual([{ id: "runtime", name: "Runtime", provider: "omniroute" }]);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenNthCalledWith(
+      1,
+      "models.list",
+      {
+        view: "configured",
+        agentId: "main",
+        preparedOnly: true,
+        waitForRuntimeDiscovery: true,
+      },
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+    expect(request).toHaveBeenNthCalledWith(
+      2,
+      "models.list",
+      {
+        view: "configured",
+        agentId: "main",
+        preparedOnly: true,
+        waitForRuntimeDiscovery: true,
+      },
+      expect.objectContaining({ timeoutMs: expect.any(Number) }),
+    );
+  });
+
   it("reuses the configured model list while the cache is fresh", async () => {
     const request = vi.fn(async () => ({
       models: [{ id: "gpt-5.5", name: "GPT-5.5", provider: "openai" }],
@@ -50,6 +99,29 @@ describe("loadModels", () => {
 
     expect(request).toHaveBeenCalledTimes(1);
     expect(first).toBe(second);
+  });
+
+  it("revalidates cached models without forcing a Gateway catalog rebuild", async () => {
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce({
+        models: [{ id: "cached", name: "Cached", provider: "openai" }],
+      })
+      .mockResolvedValueOnce({
+        models: [{ id: "revalidated", name: "Revalidated", provider: "openai" }],
+      });
+    const client = { request } as unknown as GatewayBrowserClient;
+
+    await loadModels(client, { agentId: "main" });
+    await expect(revalidateModels(client, { agentId: "main" })).resolves.toEqual([
+      { id: "revalidated", name: "Revalidated", provider: "openai" },
+    ]);
+
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenNthCalledWith(2, "models.list", {
+      view: "configured",
+      agentId: "main",
+    });
   });
 
   it("keeps model catalogs scoped by agent", async () => {
@@ -77,19 +149,21 @@ describe("loadModels", () => {
     });
   });
 
-  it("keeps a Models refresh visible when route re-entry uses a prepared read", async () => {
+  it("keeps a Models refresh visible when a prepared read revalidates", async () => {
     const prepared = [{ id: "prepared", name: "Prepared", provider: "openai" }];
     const exact = [{ id: "exact", name: "Exact", provider: "openai" }];
     const request = vi
       .fn()
       .mockResolvedValueOnce({ models: prepared })
-      .mockResolvedValueOnce({ models: exact });
+      .mockResolvedValueOnce({ models: exact })
+      .mockResolvedValueOnce({ models: prepared });
     const client = { request } as unknown as GatewayBrowserClient;
 
     expect(await loadModels(client, { agentId: "main", preparedOnly: true })).toEqual(prepared);
     expect(await loadModels(client, { agentId: "main", refresh: true })).toEqual(exact);
+    expect(await revalidateModels(client, { agentId: "main", preparedOnly: true })).toEqual(exact);
     expect(await loadModels(client, { agentId: "main", preparedOnly: true })).toEqual(exact);
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(3);
   });
 
   it("keeps a late stale response from clobbering a fresher refresh result", async () => {

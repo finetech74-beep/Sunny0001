@@ -19,6 +19,7 @@ import { resolveAgentEntry } from "./agent-scope-config.js";
 import { buildInlineProviderModels } from "./embedded-agent-runner/model.inline-provider.js";
 import type { StaticModelIdMatcher } from "./embedded-agent-runner/model.static-id.js";
 import type { ModelCatalogEntry } from "./model-catalog.js";
+import { parseConfiguredModelVisibilityEntries } from "./model-selection-shared.js";
 import type { AuthStorageData } from "./sessions/auth-storage.js";
 import { resolveEffectiveAgentRuntime } from "./thinking-runtime.js";
 
@@ -53,6 +54,34 @@ export function collectPreparedModelRuntimeConfiguredRefs(
   });
 }
 
+export function collectPreparedModelRuntimeDiscoveryProviderIds(
+  config: OpenClawConfig,
+  metadataSnapshot: Pick<PluginMetadataSnapshot, "plugins">,
+  agentId?: string,
+): string[] {
+  const runtimeProviders = new Set(
+    metadataSnapshot.plugins.flatMap((plugin) =>
+      Object.entries(plugin.modelCatalog?.discovery ?? {}).flatMap(([provider, discovery]) =>
+        discovery === "runtime" ? [provider] : [],
+      ),
+    ),
+  );
+  const configuredProviders = collectPreparedModelRuntimeProviderIds(
+    config,
+    {},
+    false,
+    collectPreparedModelRuntimeConfiguredRefs(config, agentId),
+  );
+  const wildcardProviders = parseConfiguredModelVisibilityEntries({
+    cfg: config,
+    agentId,
+  }).providerWildcards;
+  // Global provider keys are configuration, not agent ownership; only effective refs select work.
+  return [...new Set([...configuredProviders, ...wildcardProviders])]
+    .filter((providerId) => runtimeProviders.has(providerId))
+    .toSorted((left, right) => left.localeCompare(right));
+}
+
 function isCatalogModelApi(
   value: string | undefined,
 ): value is NonNullable<ModelCatalogEntry["api"]> {
@@ -75,6 +104,7 @@ export function toStaticCatalogEntry(model: ProviderRuntimeModel): ModelCatalogE
     ...(model.contextWindowDefault ? { contextWindowDefault: model.contextWindowDefault } : {}),
     ...(model.contextTokens ? { contextTokens: model.contextTokens } : {}),
     ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+    ...(model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
     ...(model.input ? { input: model.input } : {}),
     ...(model.params ? { params: model.params } : {}),
     ...(model.compat ? { compat: model.compat } : {}),
@@ -99,9 +129,6 @@ export function collectPreparedModelRuntimeProviderIds(
     for (const providerId of Object.keys(credentials)) {
       addProviderId(providerId);
     }
-  }
-  for (const providerId of Object.keys(config.models?.providers ?? {})) {
-    addProviderId(providerId);
   }
   for (const ref of configuredModelRefs) {
     const separator = ref.value.indexOf("/");

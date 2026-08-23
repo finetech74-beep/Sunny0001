@@ -225,6 +225,10 @@ describe("ModelsListParamsSchema", () => {
         preparedOnly: true,
       },
       {
+        preparedOnly: true,
+        waitForRuntimeDiscovery: true,
+      },
+      {
         refresh: true,
         view: "all",
       },
@@ -234,6 +238,8 @@ describe("ModelsListParamsSchema", () => {
       { view: "provider-route" },
       { agentId: "" },
       { preparedOnly: true, refresh: true },
+      { waitForRuntimeDiscovery: true },
+      { preparedOnly: false, waitForRuntimeDiscovery: true },
     );
   });
 });

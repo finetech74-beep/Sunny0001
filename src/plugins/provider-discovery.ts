@@ -178,7 +178,16 @@ export async function runProviderCatalog(params: {
     resolveProviderApiKey: params.resolveProviderApiKey,
     resolveProviderAuth: params.resolveProviderAuth,
   });
-  for (const outcome of copyProviderCatalogOutcomes(result)) {
+  const outcomes = copyProviderCatalogOutcomes(result);
+  // Legacy hooks predate explicit outcomes. Preserve lifecycle recovery with a coarse result;
+  // provider-owned outcomes remain authoritative when supplied.
+  if (outcomes.length === 0 && params.reportCatalogOutcome) {
+    outcomes.push({
+      provider: params.provider.id,
+      status: result == null ? "unavailable" : "ready",
+    });
+  }
+  for (const outcome of outcomes) {
     params.reportCatalogOutcome?.(outcome);
   }
   return result;

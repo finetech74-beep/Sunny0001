@@ -16,6 +16,7 @@ import {
   type SessionCreateParams,
 } from "./create.ts";
 import type { SessionPatch, SessionPatchOptions } from "./patch.ts";
+import { reconcileSessionHistory } from "./reconcile.ts";
 import { requestSessionRecovery } from "./recover.ts";
 import type {
   SessionConnectionOwner,
@@ -182,6 +183,20 @@ export function createSessionMutations(host: SessionMutationsHost) {
       // Creation precedes canonical rows; claim placement before any event or
       // list publication can assign this key an ordinary roster position.
       host.notifyCreated(result.key);
+      const resultAgentId = host.readState().agentId;
+      // Carry its settings across that same publication gap while refresh runs.
+      if (result.session) {
+        const state = host.readState();
+        const reconciled = reconcileSessionHistory(
+          state.result,
+          result.session,
+          state.result?.defaults,
+          resultAgentId ? { resultAgentId } : undefined,
+        );
+        if (reconciled !== state.result) {
+          host.publish({ ...state, result: reconciled });
+        }
+      }
       if (requestParams.worktree === true || Boolean(requestParams.execNode?.trim())) {
         preparedWorkSessionKeys.add(result.key.trim());
       }
@@ -190,7 +205,7 @@ export function createSessionMutations(host: SessionMutationsHost) {
       } else if (preparedWorkSessionKeys.has(result.key)) {
         host.publish({ ...host.readState() });
       }
-      const reconciliation = host.refreshReplacement(params.agentId);
+      const reconciliation = host.refreshReplacement(resultAgentId);
       if (options.reconciliation === "background") {
         void reconciliation.catch((error: unknown) => {
           if (host.connection.isCurrent(scope)) {

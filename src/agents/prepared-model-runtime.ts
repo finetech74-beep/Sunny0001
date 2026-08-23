@@ -6,6 +6,7 @@ import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot
 import { registerRuntimeAuthProfileStoreMutationListener } from "./auth-profiles/runtime-snapshots.js";
 import { acquirePreparedModelRuntimeLeaseFromOwners } from "./prepared-model-runtime-lease.js";
 import { registerPreparedRuntimeAuthMaterializationPublisher } from "./prepared-model-runtime-materializations.js";
+import { collectPreparedModelRuntimeDiscoveryProviderIds } from "./prepared-model-runtime.configured.js";
 import {
   PreparedModelRuntimeOwnerNotPublishedError,
   PreparedModelRuntimeOwnerRetention,
@@ -71,12 +72,100 @@ let refreshRequestEpoch = 0;
 let pendingModelRuntimeReplacement: PreparedModelRuntimeReplacement | undefined;
 type AuthMutationEvent = { agentDir?: string; affectsInheritedStores: boolean };
 const pendingAuthMutations: AuthMutationEvent[] = [];
-
+let exhaustedRuntimeDiscoverySnapshots = new WeakSet<PreparedModelRuntimeSnapshot>();
 const replyDispatchPublication = new PreparedReplyDispatchPublicationOwner({
   isGatewayLifecycleActive: () => gatewayLifecycleActive,
   getPendingReplacement: () => pendingModelRuntimeReplacement?.promise,
 });
 export const loadPublishedGatewayReplyDispatchRuntime = replyDispatchPublication.load;
+
+const listPreparedRuntimeDiscoveryProviderIds = (snapshot: PreparedModelRuntimeSnapshot) =>
+  collectPreparedModelRuntimeDiscoveryProviderIds(
+    snapshot.config,
+    snapshot.metadataSnapshot,
+    snapshot.agentId,
+  );
+
+export const isPreparedRuntimeDiscoveryPending = (snapshot: PreparedModelRuntimeSnapshot) => {
+  if (listPreparedRuntimeDiscoveryProviderIds(snapshot).length === 0) {
+    return false;
+  }
+  const discovery = snapshot.readRuntimeDiscovery?.();
+  if (!discovery) {
+    return true;
+  }
+  // Recovery exhaustion controls background backoff, not readiness. Otherwise an automatic
+  // client can cache a successful partial catalog and miss the later publication.
+  return discovery.pendingProviderIds.length > 0;
+};
+
+export const hasExhaustedPreparedRuntimeDiscoveryCatalogs = () =>
+  [...owners.values()].some(
+    (owner) =>
+      owner.provenance === "configured" &&
+      !owner.needsRefresh &&
+      !owner.pending &&
+      Boolean(owner.snapshot && exhaustedRuntimeDiscoverySnapshots.has(owner.snapshot)),
+  );
+
+export async function publishPreparedRuntimeDiscoveryCatalogs(recover = false): Promise<number> {
+  const published = new Set<PreparedModelRuntimeSnapshot>();
+  const retries: Array<{ snapshot: PreparedModelRuntimeSnapshot; providerIds: string[] }> = [];
+  const publish = async (snapshot: PreparedModelRuntimeSnapshot, providerIds: string[]) => {
+    const previousCatalog = snapshot.readRuntimeDiscovery?.()?.catalog;
+    await snapshot.loadRuntimeDiscoveryCatalog!(providerIds);
+    const discovery = snapshot.readRuntimeDiscovery?.();
+    if (discovery?.catalog !== previousCatalog) {
+      published.add(snapshot);
+    }
+    if (discovery?.pendingProviderIds.length) {
+      throw new Error(
+        `runtime discovery unavailable for ${discovery.pendingProviderIds.join(", ")}`,
+      );
+    }
+    exhaustedRuntimeDiscoverySnapshots.delete(snapshot);
+  };
+  for (const owner of owners.values()) {
+    if (
+      owner.provenance !== "configured" ||
+      owner.needsRefresh ||
+      owner.pending ||
+      !owner.snapshot
+    ) {
+      continue;
+    }
+    const { snapshot } = owner;
+    if (
+      recover !== exhaustedRuntimeDiscoverySnapshots.has(snapshot) ||
+      (!recover && snapshot.readRuntimeDiscovery?.() !== undefined)
+    ) {
+      continue;
+    }
+    const providerIds = listPreparedRuntimeDiscoveryProviderIds(snapshot);
+    if (providerIds.length === 0 || !snapshot.loadRuntimeDiscoveryCatalog) {
+      continue;
+    }
+    try {
+      await publish(snapshot, providerIds);
+    } catch {
+      retries.push({ snapshot, providerIds });
+    }
+  }
+  for (const { snapshot, providerIds } of retries) {
+    try {
+      await publish(snapshot, providerIds);
+    } catch (error) {
+      exhaustedRuntimeDiscoverySnapshots.add(snapshot);
+      log.warn(
+        `runtime model discovery failed after retry for agent ${snapshot.agentId ?? "unknown"}: ${String(toStringifiedError(error))}`,
+      );
+    }
+  }
+  if (published.size > 0) {
+    notifyPreparedModelRuntimePublication({ phase: "published" });
+  }
+  return published.size;
+}
 
 /** Resolves a published owner or activates a standalone lifecycle owner. */
 export async function loadPreparedModelRuntimeSnapshot(
@@ -654,6 +743,7 @@ registerPreparedRuntimeAuthMaterializationPublisher(owners, notifyPreparedModelR
 function resetPreparedModelRuntimeSnapshotsForTest(): void {
   pendingModelRuntimeReplacement?.resolve();
   pendingModelRuntimeReplacement = undefined;
+  exhaustedRuntimeDiscoverySnapshots = new WeakSet();
   owners.clear();
   agentBuildCompletions.clear();
   standaloneActivationTails.clear();

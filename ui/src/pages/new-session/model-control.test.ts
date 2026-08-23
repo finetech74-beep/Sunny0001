@@ -1,3 +1,7 @@
+import {
+  DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS,
+  gatewayStartupUnavailableDetails,
+} from "@openclaw/gateway-client/browser";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GatewayAgentRow, ModelCatalogEntry } from "../../api/types.ts";
 import type { ApplicationContext } from "../../app/context.ts";
@@ -96,6 +100,99 @@ describe("new-session model runtime", () => {
 
     expect(control.devicePlacementUnsupportedReason()).toBe(
       devicePlacement ? undefined : "This runtime does not support paired devices",
+    );
+  });
+
+  it("keeps New Session pending until post-ready discovery publishes", async () => {
+    const refreshedPreparedModel: ModelCatalogEntry = {
+      id: "deepseek-v4-flash",
+      name: "DeepSeek V4 Flash",
+      provider: "omniroute",
+      reasoning: true,
+      thinkingDefault: "high",
+      thinkingLevels: ["off", "low", "medium", "high", "xhigh"].map((id) => ({
+        id,
+        label: id,
+      })),
+    };
+    const { context, request } = contextWith([]);
+    const retry = deferred<{ models: ModelCatalogEntry[] }>();
+    const pending = Object.assign(new Error("runtime discovery pending"), {
+      code: "UNAVAILABLE",
+      details: gatewayStartupUnavailableDetails(),
+      retryAfterMs: 100,
+      retryable: true,
+    });
+    request.mockRejectedValueOnce(pending).mockReturnValueOnce(retry.promise);
+    const control = new NewSessionModelControl(() => undefined);
+    const agent = {
+      id: "main",
+      model: { primary: "omniroute/deepseek-v4-flash" },
+      thinkingLevels: ["off", "low", "medium", "high"].map((id) => ({ id, label: id })),
+    };
+
+    control.load(context, "main", true, {
+      agent,
+    });
+
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    expect(
+      renderControl(control, context).querySelector(
+        '[data-chat-model-option="openai/gpt-5.6-luna"]',
+      ),
+    ).toBeNull();
+    expect(request).toHaveBeenCalledWith(
+      "models.list",
+      {
+        agentId: "main",
+        preparedOnly: true,
+        view: "configured",
+        waitForRuntimeDiscovery: true,
+      },
+      { timeoutMs: DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS },
+    );
+    expect(request.mock.calls.some(([method]) => method === "chat.metadata")).toBe(false);
+    expect(request).toHaveBeenCalledTimes(2);
+
+    expect(request).toHaveBeenLastCalledWith(
+      "models.list",
+      {
+        agentId: "main",
+        preparedOnly: true,
+        view: "configured",
+        waitForRuntimeDiscovery: true,
+      },
+      { timeoutMs: DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS },
+    );
+    retry.resolve({ models: [refreshedPreparedModel] });
+    await vi.waitFor(() =>
+      expect(
+        renderControl(control, context, "main", agent).querySelector(
+          '[data-chat-model-option="omniroute/deepseek-v4-flash"]',
+        ),
+      ).not.toBeNull(),
+    );
+    expect(
+      request.mock.calls.every(
+        ([method, params]) =>
+          method !== "models.list" ||
+          ((
+            params as {
+              preparedOnly?: boolean;
+              refresh?: boolean;
+              waitForRuntimeDiscovery?: boolean;
+            }
+          ).preparedOnly === true &&
+            (params as { refresh?: boolean }).refresh !== true &&
+            (params as { waitForRuntimeDiscovery?: boolean }).waitForRuntimeDiscovery === true),
+      ),
+    ).toBe(true);
+    await vi.waitFor(() =>
+      expect(
+        renderControl(control, context, "main", agent)
+          .querySelector('[data-chat-thinking-slider="true"]')
+          ?.getAttribute("data-chat-thinking-values"),
+      ).toBe("off,low,medium,high,xhigh"),
     );
   });
 
@@ -272,7 +369,7 @@ describe("new-session model runtime", () => {
     remountedControl.load(context, "main", true, { agent });
 
     let container = renderControl(remountedControl, context, "main", agent);
-    expect(container.querySelector('[data-chat-model-catalog-state="refreshing"]')).not.toBeNull();
+    expect(container.querySelector("[data-chat-model-catalog-state]")).toBeNull();
     expect(remountedControl.isModelUnavailable(agent)).toBe(false);
     expect(container.textContent).not.toContain(
       "Authentication failed. Review the provider credential or sign-in, then retry.",
@@ -603,20 +700,18 @@ describe("new-session model runtime", () => {
       { id: "gpt-5.6-luna", name: "GPT-5.6 Luna", provider: "openai", available: true },
     ];
     const { context, request } = contextWith(coldModels);
-    const control = new NewSessionModelControl(() => undefined);
+    const notify = vi.fn();
+    const control = new NewSessionModelControl(notify);
     const agent = { id: "main", model: { primary: "openai/gpt-5.6-luna" } };
     control.load(context, "main", true, { agent });
-    await vi.waitFor(() => expect(control.isModelUnavailable(agent)).toBe(true));
+    await vi.waitFor(() => {
+      expect(control.isModelUnavailable(agent)).toBe(true);
+      expect(notify).toHaveBeenCalledTimes(2);
+    });
 
     request.mockRejectedValueOnce(new Error("refresh failed"));
     control.load(context, "main", true, { agent });
-    await vi.waitFor(() =>
-      expect(
-        renderControl(control, context, "main", agent).querySelector(
-          "[data-chat-model-catalog-state]",
-        ),
-      ).toBeNull(),
-    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(4));
     let container = renderControl(control, context, "main", agent);
     expect(container.querySelector('[data-chat-model-select="true"]')?.textContent).toContain(
       "GPT-5.6 Luna",
@@ -627,13 +722,7 @@ describe("new-session model runtime", () => {
     request.mockResolvedValueOnce({ models: availableModels });
     control.load(context, "main", true, { agent });
     await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
-    await vi.waitFor(() =>
-      expect(
-        renderControl(control, context, "main", agent).querySelector(
-          "[data-chat-model-catalog-state]",
-        ),
-      ).toBeNull(),
-    );
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(6));
     expect(control.isModelUnavailable(agent)).toBe(false);
     container = renderControl(control, context, "main", agent);
     expect(
@@ -707,7 +796,7 @@ describe("new-session model runtime", () => {
     });
 
     let container = renderControl(control, context);
-    expect(container.querySelector('[data-chat-model-catalog-state="refreshing"]')).not.toBeNull();
+    expect(container.querySelector("[data-chat-model-catalog-state]")).toBeNull();
     expect(container.querySelectorAll("[data-chat-model-option]")).toHaveLength(2);
 
     container
@@ -896,6 +985,32 @@ describe("new-session model runtime", () => {
       model: "openai/gpt-5.6-sol",
       thinkingLevel: "",
     });
+  });
+
+  it("does not validate an explicit model against the default model's thinking levels", async () => {
+    const { context } = contextWith([
+      {
+        id: "gpt-5.6-sol",
+        name: "GPT-5.6 Sol",
+        provider: "openai",
+        reasoning: true,
+      },
+      {
+        id: "gpt-5.6-luna",
+        name: "GPT-5.6 Luna",
+        provider: "openai",
+        reasoning: true,
+        thinkingLevels: [{ id: "low", label: "low" }],
+      },
+    ]);
+    const control = new NewSessionModelControl(() => undefined);
+
+    control.load(context, "main", true, {
+      preference: { model: "openai/gpt-5.6-sol", thinkingLevel: "high" },
+    });
+
+    await vi.waitFor(() => expect(control.selected).toBe("openai/gpt-5.6-sol"));
+    expect(control.thinkingLevel).toBe("high");
   });
 
   it("clears xhigh when an interactive model switch targets a profile ending at high", async () => {
