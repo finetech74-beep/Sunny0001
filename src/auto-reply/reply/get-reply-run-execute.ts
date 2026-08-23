@@ -210,7 +210,15 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
         })
       : undefined);
   setChannelSourceTurnId(sessionCtx, sourceTurnId);
-  const persistGroupSender = replyRoute.chatType === "group" || replyRoute.chatType === "channel";
+  // Persist sender identity for UI attribution: group/channel always; direct
+  // rows only when ingress admits the turn and marks the sender as an external
+  // peer (not the operator's own from-me account), so local turns stay "You".
+  const persistGroupSender =
+    replyRoute.chatType === "group" ||
+    replyRoute.chatType === "channel" ||
+    ((replyRoute.chatType === "direct" || replyRoute.chatType === undefined) &&
+      ctx.InboundAccessAuthorized === true &&
+      sessionCtx.SenderIsSelf !== true);
   const ctxMediaForPersistence = normalizeMediaFacts(ctx.media);
   const unresolvedSourceIndexes = new Set(currentTurnImages.unresolvedSourceIndexes ?? []);
   const persistedCtxMedia = ctxMediaForPersistence.map((fact, index) =>
@@ -302,7 +310,8 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
           // is identical whether this turn is sent as the current turn or
           // replayed as history. See: https://github.com/openclaw/openclaw/issues/3658
           ...(userTurnTimestamp ? { timestamp: userTurnTimestamp } : {}),
-          // Direct transcripts keep their existing identity-storage boundary.
+          // Persist channel sender identity so Control UI can attribute DM
+          // rows to the external contact instead of falling back to "You".
           sender: persistGroupSender
             ? {
                 id: normalizeOptionalString(sessionCtx.SenderId),

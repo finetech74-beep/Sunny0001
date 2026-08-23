@@ -761,6 +761,34 @@ describe("buildIMessageInboundContext", () => {
     expect(ctxPayload.MessageSidFull).toBe("p:0/GUID-current");
   });
 
+  it("marks from-me messages as the operator's own sender identity", async () => {
+    const message = {
+      id: 12346,
+      guid: "p:0/GUID-from-me",
+      sender: "+15555550123",
+      chat_identifier: "+15555550123",
+      destination_caller_id: "+15555550123",
+      text: "Hello from me",
+      is_from_me: true,
+      is_group: false,
+    };
+    const decision = await resolveDecision({ message });
+    expect(decision.kind).toBe("dispatch");
+    if (decision.kind !== "dispatch") {
+      return;
+    }
+
+    const { ctxPayload } = await buildIMessageInboundContext({
+      cfg: {} as OpenClawConfig,
+      decision,
+      message,
+      historyLimit: 0,
+      groupHistories: new Map(),
+    });
+
+    expect(ctxPayload.SenderIsSelf).toBe(true);
+  });
+
   it("keeps generated media notices out of command input", async () => {
     const message = {
       id: 12347,

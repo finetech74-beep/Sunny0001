@@ -216,6 +216,40 @@ describe("trackBackgroundTask", () => {
 });
 
 describe("WhatsApp prepared inbound", () => {
+  it("projects the from-me self-chat fact as SenderIsSelf", () => {
+    const inbound = {
+      channel: "whatsapp",
+      accountId: "work",
+      event: { id: "event-self", fullId: "whatsapp:event-self", timestamp: 1_710_000_000 },
+      from: "whatsapp:+15550001111",
+      sender: { id: "+15550001111", name: "+15550001111", isSelf: true },
+      conversation: { kind: "direct", id: "whatsapp:+15550001111", label: "+15550001111" },
+      route: {
+        agentId: "main",
+        accountId: "work",
+        routeSessionKey: "agent:main:whatsapp:direct:+15550001111",
+      },
+      reply: { to: "whatsapp:+15550001111" },
+      message: {
+        body: "hello from me",
+        bodyForAgent: "hello from me",
+        rawBody: "hello from me",
+        commandBody: "hello from me",
+      },
+    } satisfies PreparedChannelInbound;
+
+    const projected = projectPreparedChannelInbound({
+      inbound,
+      control: { messageReceivedHooks: "core" },
+      buildContext: buildChannelInboundEventContext,
+    });
+
+    expect(projected.context).toMatchObject({
+      SenderIsSelf: true,
+      SenderId: "+15550001111",
+    });
+  });
+
   it("projects portable facts without WhatsApp transport state", () => {
     const inbound = {
       channel: "whatsapp",
