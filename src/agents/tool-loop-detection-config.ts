@@ -49,16 +49,28 @@ export function resolveToolLoopDetectionConfig(params: {
 /**
  * Resolves the runLoop guard values for a runtime-created agent.
  *
- * The guards are on by default at runtime with built-in constants; only an
- * explicit `tools.loopDetection.enabled: false` (global or per-agent) turns
- * them off entirely. Per-key overrides cascade agent-over-global.
+ * The guards are opt-in: when no `tools.loopDetection` block is configured
+ * (global or per-agent), all guards stay disabled and runtime behavior is
+ * unchanged from the pre-guard build. An explicit block engages the built-in
+ * defaults (200 turns / 3 error batches / 3 idle repeats) unless
+ * `enabled: false` opts out; per-key overrides cascade agent-over-global.
  */
 export function resolveLoopGuardRuntimeConfig(params: {
   cfg?: OpenClawConfig;
   agentId?: string;
 }): LoopGuardRuntimeConfig {
   const loopDetection = resolveToolLoopDetectionConfig(params);
-  if (loopDetection && loopDetection.enabled === false) {
+  if (loopDetection === undefined) {
+    // No block configured anywhere: preserve pre-guard behavior. The guards
+    // engage only when an operator explicitly opts in by adding a
+    // `tools.loopDetection` block.
+    return {
+      maxTurns: undefined,
+      maxConsecutiveErrorBatches: undefined,
+      maxIdleRepeatCalls: undefined,
+    };
+  }
+  if (loopDetection.enabled === false) {
     return {
       maxTurns: undefined,
       maxConsecutiveErrorBatches: undefined,
@@ -66,10 +78,10 @@ export function resolveLoopGuardRuntimeConfig(params: {
     };
   }
   return {
-    maxTurns: loopDetection?.turnLimit ?? LOOP_GUARD_DEFAULT_MAX_TURNS,
+    maxTurns: loopDetection.turnLimit ?? LOOP_GUARD_DEFAULT_MAX_TURNS,
     maxConsecutiveErrorBatches:
-      loopDetection?.maxConsecutiveErrorBatches ?? LOOP_GUARD_DEFAULT_MAX_CONSECUTIVE_ERROR_BATCHES,
+      loopDetection.maxConsecutiveErrorBatches ?? LOOP_GUARD_DEFAULT_MAX_CONSECUTIVE_ERROR_BATCHES,
     maxIdleRepeatCalls:
-      loopDetection?.maxIdleRepeatCalls ?? LOOP_GUARD_DEFAULT_MAX_IDLE_REPEAT_CALLS,
+      loopDetection.maxIdleRepeatCalls ?? LOOP_GUARD_DEFAULT_MAX_IDLE_REPEAT_CALLS,
   };
 }

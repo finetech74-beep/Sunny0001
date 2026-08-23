@@ -106,9 +106,23 @@ describe("createAgentSession loop-guard config", () => {
       return guards;
     };
 
-    // Config-resolved values with no loopDetection settings keep the built-in
-    // defaults on (guards enabled).
+    // Configless (no tools.loopDetection block anywhere): guards stay off,
+    // preserving pre-guard runtime behavior (opt-in product policy).
     await expect(readGuards(resolveLoopGuardRuntimeConfig({}))).resolves.toEqual({
+      maxTurns: undefined,
+      maxConsecutiveErrorBatches: undefined,
+      maxIdleRepeatCalls: undefined,
+    });
+
+    // An explicit tools.loopDetection block engages the built-in defaults
+    // (guards on: 200 turns / 3 error batches / 3 idle repeats).
+    await expect(
+      readGuards(
+        resolveLoopGuardRuntimeConfig({
+          cfg: { tools: { loopDetection: {} } },
+        }),
+      ),
+    ).resolves.toEqual({
       maxTurns: 200,
       maxConsecutiveErrorBatches: 3,
       maxIdleRepeatCalls: 3,

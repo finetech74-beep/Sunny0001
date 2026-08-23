@@ -6,15 +6,13 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { clampThinkingLevel } from "@openclaw/ai/internal/runtime";
-import {
-  resolveThinkingDefaultForModel,
-  type ThinkingCatalogEntry,
-} from "../../auto-reply/thinking.js";
+import { resolveThinkingDefaultForModel } from "../../auto-reply/thinking.js";
 import { createSessionEntryWithTranscript } from "../../config/sessions/session-accessor.js";
 import { bindStreamLlmRuntime } from "../../llm/model-runtime-binding.js";
 import type { Message, Model } from "../../llm/types.js";
 import { sanitizeCompactionReplayMessages } from "../compaction-replay.js";
 import { getAgentDir } from "../config.js";
+import { projectModelThinkingCompat } from "../model-catalog-lookup.js";
 import {
   Agent,
   type AgentMessage,
@@ -56,28 +54,6 @@ import {
   createWriteTool,
   type ToolName,
 } from "./tools/index.js";
-
-type ThinkingCatalogCompat = NonNullable<ThinkingCatalogEntry["compat"]>;
-
-function projectThinkingCatalogCompat(compat: Model["compat"]) {
-  if (!compat || typeof compat !== "object") {
-    return undefined;
-  }
-  const record = compat as Record<string, unknown>;
-  const projected: ThinkingCatalogCompat = {};
-  if (typeof record.thinkingFormat === "string") {
-    projected.thinkingFormat = record.thinkingFormat;
-  }
-  if (record.supportedReasoningEfforts === null) {
-    projected.supportedReasoningEfforts = null;
-  } else if (
-    Array.isArray(record.supportedReasoningEfforts) &&
-    record.supportedReasoningEfforts.every((effort) => typeof effort === "string")
-  ) {
-    projected.supportedReasoningEfforts = record.supportedReasoningEfforts;
-  }
-  return Object.keys(projected).length > 0 ? projected : undefined;
-}
 
 export interface CreateAgentSessionOptions {
   /** Working directory for project-local discovery. Default: process.cwd() */
@@ -132,11 +108,11 @@ export interface CreateAgentSessionOptions {
   withSessionWriteSettlement?: AgentSessionWriteSettlementRunner;
   /**
    * Resolved runLoop guard values for this session's agent. When omitted, the
-   * built-in runtime defaults apply (guards on: 200 turns / 3 error batches /
-   * 3 idle repeats). Pass a config-resolved value (e.g. from
-   * `resolveLoopGuardRuntimeConfig`) so `tools.loopDetection` settings — the
-   * per-key overrides and the `enabled: false` kill switch — take effect on
-   * every native-owner path, not just the embedded runner.
+   * configless default applies (guards off: no loop guardrails). Pass a
+   * config-resolved value (e.g. from `resolveLoopGuardRuntimeConfig`) so
+   * `tools.loopDetection` settings — the per-key overrides and the explicit
+   * block (guards on, 200/3/3) or `enabled: false` kill switch — take effect
+   * on every native-owner path, not just the embedded runner.
    */
   loopGuardConfig?: LoopGuardRuntimeConfig;
 }
@@ -148,8 +124,8 @@ type CreateAgentSessionInternalOptions = Pick<
   beforeToolBatch?: InternalBeforeToolBatchHook;
   /**
    * Resolved runLoop guard values for the embedded runner. When omitted, the
-   * built-in runtime defaults apply (guards on: 200 turns / 3 error batches /
-   * 3 idle repeats). Pass all-`undefined` values to disable the guards.
+   * configless default applies (guards off). Pass all-`undefined` values to
+   * keep the guards disabled, or resolved values to engage them.
    */
   loopGuardConfig?: LoopGuardRuntimeConfig;
 };
@@ -343,8 +319,9 @@ async function createAgentSessionImpl(
   // RunLoop guard values for the agent-core Agent. The embedded runner passes
   // config-resolved values (per-agent over global, `enabled: false` disables);
   // other native owners (worker, compaction) pass their resolved config via
-  // `options.loopGuardConfig`; anything else gets the built-in defaults so no
-  // agent runs without the three loop guardrails.
+  // `options.loopGuardConfig`. Guards are opt-in: without a `tools.loopDetection`
+  // block anywhere, `resolveLoopGuardRuntimeConfig({})` yields all-`undefined`
+  // and the agent runs without the three loop guardrails (pre-guard behavior).
   const loopGuardConfig =
     internalOptions.loopGuardConfig ?? options.loopGuardConfig ?? resolveLoopGuardRuntimeConfig({});
 
@@ -402,7 +379,7 @@ async function createAgentSessionImpl(
   // provider defaults (high, low, adaptive) fall back to DEFAULT_THINKING_LEVEL to avoid
   // silent cost changes for DeepSeek, OpenRouter, xAI, and other providers.
   const modelThinkingProvider = model?.api === "ollama" ? "ollama" : model?.provider;
-  const modelThinkingCompat = model ? projectThinkingCatalogCompat(model.compat) : undefined;
+  const modelThinkingCompat = model ? projectModelThinkingCompat(model.compat) : undefined;
   const resolvedProviderDefault =
     model && modelThinkingProvider
       ? resolveThinkingDefaultForModel({

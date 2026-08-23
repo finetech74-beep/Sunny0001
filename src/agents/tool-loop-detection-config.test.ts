@@ -8,13 +8,21 @@ import {
 } from "./tool-loop-detection-config.js";
 
 describe("resolveLoopGuardRuntimeConfig", () => {
-  it("applies the built-in runtime defaults when no loopDetection config exists", () => {
+  it("keeps every guard off when no loopDetection block exists (opt-in)", () => {
     expect(resolveLoopGuardRuntimeConfig({})).toEqual({
-      maxTurns: 200,
-      maxConsecutiveErrorBatches: 3,
-      maxIdleRepeatCalls: 3,
+      maxTurns: undefined,
+      maxConsecutiveErrorBatches: undefined,
+      maxIdleRepeatCalls: undefined,
     });
     expect(resolveLoopGuardRuntimeConfig({ cfg: { tools: {} } })).toEqual({
+      maxTurns: undefined,
+      maxConsecutiveErrorBatches: undefined,
+      maxIdleRepeatCalls: undefined,
+    });
+  });
+
+  it("engages the built-in defaults when an explicit block exists", () => {
+    expect(resolveLoopGuardRuntimeConfig({ cfg: { tools: { loopDetection: {} } } })).toEqual({
       maxTurns: 200,
       maxConsecutiveErrorBatches: 3,
       maxIdleRepeatCalls: 3,

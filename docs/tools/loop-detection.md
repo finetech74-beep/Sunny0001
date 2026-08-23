@@ -11,10 +11,13 @@ read_when:
 OpenClaw has three cooperating guardrails against runaway loop behavior, all
 configured under `tools.loopDetection`:
 
-1. **RunLoop guards** (on by default at runtime) - three hard cutoffs inside
+1. **RunLoop guards** (opt-in) - three hard cutoffs inside
    the agent-core run loop: a maximum assistant-turn count, a maximum
    consecutive all-error tool batches, and a maximum identical repeated tool
-   call. They end the run gracefully instead of burning tokens.
+   call. They end the run gracefully instead of burning tokens. They engage
+   only when a `tools.loopDetection` block is configured (built-in defaults
+   `200` / `3` / `3`); with no block anywhere, behavior is unchanged from the
+   pre-guard build.
 2. **Loop detection** (`enabled`) - disabled by default. Watches the rolling
    tool-call history for repeated patterns and unknown-tool retries.
 3. **Post-compaction guard** - enabled whenever
@@ -100,11 +103,13 @@ from earlier runs.
 ## RunLoop guards
 
 The three runLoop guards live in the agent-core loop that drives main,
-embedded, worker, and sub-agent runs. They are **on by default at runtime**
-with built-in defaults (`200` turns, `3` consecutive error batches, `3` idle
-repeats) and apply to every agent that runs the native loop, even with no
-`tools.loopDetection` block at all. Per-key values in the config override the
-defaults; `tools.loopDetection.enabled: false` disables all three.
+embedded, worker, and sub-agent runs. They are **opt-in**: they engage only
+when a `tools.loopDetection` block is configured, with built-in defaults
+(`200` turns, `3` consecutive error batches, `3` idle repeats). With no
+`tools.loopDetection` block anywhere, every guard stays off and runtime
+behavior is unchanged from the pre-guard build. Per-key values in the block
+override the defaults; `tools.loopDetection.enabled: false` disables all
+three.
 
 - **Turn limit** (`turnLimit` / `maxTurns`): counts assistant responses in one
   run. Reaching the limit stops the run with a terminal assistant message
@@ -147,19 +152,22 @@ picks it up.
 }
 ```
 
-## Product policy: runLoop guards are on by default
+## Product policy: runLoop guards are opt-in
 
-The runLoop guards are a **deliberate product-policy decision, approved by
-the OpenClaw maintainers**: every agent that runs the native loop gets the
-hard termination conditions (200 assistant turns / 3 consecutive error
-batches / 3 idle repeats) **by default**, with no `tools.loopDetection`
-configuration required. This default-on behavior is the approved strategy
-that shipped with the loop-guard work; the built-in defaults are the values
-resolved when the config leaves them unset.
+The runLoop guards are governed by a **deliberate product-policy decision,
+approved by the OpenClaw maintainers on 2026-08-23: the guards are opt-in.**
+With no `tools.loopDetection` block configured (global or per-agent), every
+guard stays disabled and runtime behavior is unchanged from the pre-guard
+build. An explicit block engages the built-in defaults (`200` turns / `3`
+error batches / `3` idle repeats); `enabled: false` is the explicit opt-out.
 
-- **Default state:** guards enabled with `200` / `3` / `3`. This applies to
-  all existing native sessions after upgrade — no opt-in step is required,
-  and no `tools.loopDetection` block is needed to receive the protection.
+- **Default state:** guards disabled. Existing native sessions behave exactly
+  as before upgrade — no `tools.loopDetection` block is needed to preserve
+  pre-guard behavior, and no guardrail activates without an explicit opt-in.
+- **Opt-in:** adding a `tools.loopDetection` block (global at
+  `tools.loopDetection`, or per-agent at `agents.entries.*.tools.loopDetection`)
+  engages the built-in defaults `200` / `3` / `3`; `enabled: true` or unset
+  both engage them.
 - **Opt-out:** `tools.loopDetection.enabled: false` is the supported escape
   hatch. Setting it disables the runLoop guards, the rolling-history
   detectors, and the post-compaction guard for that scope (global or
@@ -169,21 +177,20 @@ resolved when the config leaves them unset.
   defaults; per-agent `agents.entries.*.tools.loopDetection` overrides apply
   field by field on top of the global block.
 
-This section is the product decision record for the default-on behavior: the
-docs (including the config schema baselines) are part of the diff that ships
-with the implementation, so the approved default strategy is verifiable from
-the repository itself rather than from external discussion.
+This section is the product decision record for the opt-in behavior: the docs
+(including the config schema baselines) are part of the diff that ships with
+the implementation, so the approved strategy is verifiable from the
+repository itself rather than from external discussion.
 
 ## Recommended setup
 
-- Leave `enabled` **unset** for most agents: the runLoop guards are on by
-  default at runtime (200 turns / 3 error batches / 3 idle repeats), so no
-  `tools.loopDetection` block is needed at all. Do **not** set
-  `enabled: false` to "just turn off rolling-history detection" — it disables
-  **all** of the new guardrails, including the runLoop guards and the
-  post-compaction guard, not only the rolling-history detectors.
-- For smaller models that do want rolling-history detection, set
-  `enabled: true` explicitly.
+- Add a `tools.loopDetection` block when you want the guardrails: the runLoop
+  guards engage at 200 turns / 3 error batches / 3 idle repeats with no
+  further tuning needed.
+- Leave `enabled` **unset** inside the block for most agents: the built-in
+  guard defaults apply, and the block is the opt-in.
+- For smaller models that want rolling-history detection, set
+  `enabled: true` explicitly (the block also engages the runLoop guards).
 - Lower `turnLimit` for long-lived background agents where a runaway would be
   most expensive.
 - To disable everything — runLoop guards, rolling-history detectors, and the

@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { mapThinkingLevelForProvider } from "../../agents/embedded-agent-runner/utils.js";
 import type { SandboxContext } from "../../agents/sandbox/types.js";
-import type {
-  LocalTurnPlacementClaim,
-  SessionPlacementAdmissionProvider,
-  SessionPlacementTurnParams,
+import {
+  withSessionPlacementForcedTerminalSettlement,
+  type LocalTurnPlacementClaim,
+  type SessionPlacementAdmissionProvider,
+  type SessionPlacementTurnParams,
 } from "../../agents/session-placement-admission.js";
 import { convertToLlm } from "../../agents/sessions/messages.js";
 import { SessionManager } from "../../agents/sessions/session-manager.js";
@@ -15,7 +16,10 @@ import { emitAgentRunStatusEvent } from "../../infra/agent-run-status-events.js"
 import { redactSensitiveText } from "../../logging/redact.js";
 import { parseWorkerLaunchPlan } from "../../worker/launch-descriptor.js";
 import { WORKER_PROVIDER_REPLAY_LOCAL_RETRY_MESSAGE } from "../../worker/transcript-message.js";
+import { prepareGitHubPublicationAvailability } from "../github-publication-availability.js";
 import {
+  STALE_WORKER_BUILD_REASON,
+  StaleWorkerBuildError,
   supportsWorkerExecutionContextLaunch,
   supportsWorkerLoopGuardLaunch,
 } from "./admission.js";
@@ -26,16 +30,18 @@ import type {
   WorkerSessionPlacementStore,
   WorkerSessionTurnClaim,
 } from "./placement-store.js";
-import { WorkerRunnerUnavailableError } from "./tunnel-contract.js";
+import { WorkerRunnerCapacityError, WorkerRunnerUnavailableError } from "./tunnel-contract.js";
 import { resolveWorkerBrowserLaunchPlan } from "./worker-browser-launch-plan.js";
 import {
   claimWorkerTurn,
+  rejectPendingWorkerResult,
   releaseClaimIfOwned,
   requireActivePlacement,
   resolvePlacementIdentity,
   waitForTurnOperation,
 } from "./worker-turn-admission.js";
 import {
+  WorkerCapabilityFenceError,
   failHandedOffTurn,
   WorkerTurnExecutionError,
   type ActiveWorkerPlacement,
@@ -66,9 +72,11 @@ type WorkerTurnLauncherOptions = {
   environments: WorkerTurnEnvironmentService;
   placements: WorkerSessionPlacementStore;
   resolveWorkspacePath: (identity: ReturnType<typeof resolvePlacementIdentity>) => Promise<string>;
-  recoverPendingWorkspaceResult: (environmentId: string) => Promise<void>;
+  reconcileActivePlacement: (environmentId: string) => Promise<void>;
   workspaceOperations: WorkerWorkspaceOperationCoordinator;
   redispatchReclaimed: (placement: ReclaimedWorkerPlacement) => Promise<ActiveWorkerPlacement>;
+  prepareAcceptedWorkspacePublication?: (claim: WorkerSessionTurnClaim) => Promise<void>;
+  publishAcceptedWorkspace?: (claim: WorkerSessionTurnClaim) => Promise<void>;
 };
 
 async function executeLocalTurn<T>(params: {
@@ -83,10 +91,13 @@ async function executeLocalTurn<T>(params: {
     runId: params.claim.runId,
     owner: { kind: "local" },
   });
+  // Forced terminalization and ordinary completion share this exact-claim closure.
+  // Replacement fencing makes a late finally harmless after recovery settles it.
+  const settle = () => releaseClaimIfOwned(params.placements, turnClaim);
   try {
-    return await params.runLocal();
+    return await withSessionPlacementForcedTerminalSettlement(settle, params.runLocal);
   } finally {
-    await releaseClaimIfOwned(params.placements, turnClaim);
+    await settle();
   }
 }
 
@@ -95,15 +106,23 @@ async function executeWorkerTurn(params: {
   onHandoff: () => void;
   placement: ActiveWorkerPlacement;
   placements: WorkerSessionPlacementStore;
+  reconcileActivePlacement: (environmentId: string) => Promise<void>;
   workspaceOperations: WorkerWorkspaceOperationCoordinator;
   turn: SessionPlacementTurnParams;
   turnClaim: WorkerSessionTurnClaim;
   localWorkspaceDir: string;
+  prepareAcceptedWorkspacePublication?: (claim: WorkerSessionTurnClaim) => Promise<void>;
+  publishAcceptedWorkspace?: (claim: WorkerSessionTurnClaim) => Promise<void>;
 }) {
   const { placement, turn } = params;
   const modelRef = assertSupportedTurn(turn);
   const environment = params.environments.get(placement.environmentId);
   const bootstrapReceipt = environment?.bootstrapReceipt;
+  // Provider reconciliation records current-build teardown before placement repair. Consume
+  // that fact before launch so canonical reconciliation can persist the same cause.
+  if (environment?.error === STALE_WORKER_BUILD_REASON) {
+    throw new StaleWorkerBuildError();
+  }
   if (
     !environment ||
     environment.state !== "attached" ||
@@ -116,16 +135,22 @@ async function executeWorkerTurn(params: {
     throw new Error("Active worker placement does not match its attached environment");
   }
   if (!supportsWorkerExecutionContextLaunch(bootstrapReceipt)) {
-    throw new Error(
+    throw new WorkerCapabilityFenceError(
       "Active worker bundle lacks the current execution-context capability; reprovision the worker before launch",
     );
   }
   if (!supportsWorkerLoopGuardLaunch(bootstrapReceipt)) {
-    throw new Error(
+    throw new WorkerCapabilityFenceError(
       "Active worker bundle lacks the loop-guard capability; reprovision the worker before launch",
     );
   }
   await recoverWorkspaceBeforeTurn(params);
+  const githubPublicationAvailable = await prepareGitHubPublicationAvailability({
+    sessionId: placement.sessionId,
+    sessionKey: placement.sessionKey,
+    agentId: placement.agentId,
+    assertCurrent: () => params.placements.validateTurnClaim(params.turnClaim),
+  });
 
   const startedAt = Date.now();
   turn.onExecutionStarted?.({ lifecycleGeneration: turn.lifecycleGeneration });
@@ -181,11 +206,7 @@ async function executeWorkerTurn(params: {
     model: modelRef.model,
   });
 
-  const credential = await params.environments.acquireTurnCredential({
-    environmentId: placement.environmentId,
-    ownerEpoch: placement.activeOwnerEpoch,
-    sessionId: placement.sessionId,
-  });
+  const credential = await params.environments.acquireTurnCredential(params.turnClaim);
   const tunnel = await waitForTurnOperation({
     operation: params.environments.startTunnel({
       environmentId: placement.environmentId,
@@ -199,11 +220,13 @@ async function executeWorkerTurn(params: {
     desktop: environment.desktop,
     modelRef,
     turn,
+    githubPublicationAvailable,
   });
   params.placements.authorizeWorkerTurnTools(params.turnClaim, toolAuthority.allowedToolNames);
   const { operationalRunInstance, runtimeIdentity } = await prepareWorkerAgentRuntimeIdentity({
     agentId: placement.agentId,
     runtimeInstanceId: placement.environmentId,
+    placements: params.placements,
     sessionKey: placement.sessionKey,
     turn,
     turnClaim: params.turnClaim,
@@ -230,7 +253,7 @@ async function executeWorkerTurn(params: {
     messages: initialMessages,
     build: (agentRuntimeIdentityToken, windowedMessages) =>
       parseWorkerLaunchPlan({
-        version: 3,
+        version: 4,
         admission: {
           environmentId: placement.environmentId,
           credential: credential.credential,
@@ -248,6 +271,12 @@ async function executeWorkerTurn(params: {
           prompt: turn.prompt,
           suppressPromptTranscript: true,
           workspaceDir: placement.remoteWorkspaceDir,
+          ...(turn.permissionMode
+            ? {
+                permissionMode: turn.permissionMode,
+                workerContainmentRoot: placement.remoteWorkspaceDir,
+              }
+            : {}),
           modelRef,
           inferenceOptions: reasoning ? { reasoning } : {},
           ...(turn.extraSystemPrompt === undefined ? {} : { systemPrompt: turn.extraSystemPrompt }),
@@ -298,9 +327,12 @@ async function executeWorkerTurn(params: {
       handoffAbort.abort(handoffError);
     }
   };
+  if (!tunnel.launchTurn) {
+    throw new Error("Worker tunnel does not support worker turns");
+  }
   const processPromise = tunnel.launchTurn({
     plan,
-    placementGeneration: placement.generation,
+    turnClaim: params.turnClaim,
     timeoutMs: turn.timeoutMs,
     signal: turn.abortSignal
       ? AbortSignal.any([turn.abortSignal, handoffAbort.signal])
@@ -364,6 +396,12 @@ async function executeWorkerTurn(params: {
     localWorkspaceDir: params.localWorkspaceDir,
     transcriptTarget,
     tunnel,
+    ...(params.prepareAcceptedWorkspacePublication
+      ? { prepareAcceptedWorkspacePublication: params.prepareAcceptedWorkspacePublication }
+      : {}),
+    ...(params.publishAcceptedWorkspace
+      ? { publishAcceptedWorkspace: params.publishAcceptedWorkspace }
+      : {}),
   });
   if (workspaceConflict) {
     const reportedWorkspaceConflict = workspaceConflict;
@@ -428,14 +466,25 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
         agentId: placement.agentId,
         sessionKey: placement.sessionKey,
       });
-      if (!options.environments.resolveSshIdentity) {
-        throw new Error("Remote-exec sandbox identity resolver is unavailable");
+      const preparedPlacement = options.placements.get(params.sessionId);
+      if (
+        preparedPlacement?.state !== "active" ||
+        preparedPlacement.executionMode !== "remote-exec" ||
+        preparedPlacement.agentId !== placement.agentId ||
+        preparedPlacement.sessionKey !== placement.sessionKey ||
+        preparedPlacement.environmentId !== placement.environmentId ||
+        preparedPlacement.activeOwnerEpoch !== placement.activeOwnerEpoch ||
+        preparedPlacement.generation !== placement.generation
+      ) {
+        throw new Error("Remote-exec placement changed while preparing its managed workspace");
       }
       const sandbox = await createRemoteExecPlacementSandbox({
         config: params.config,
         environments: {
           get: options.environments.get,
-          resolveSshIdentity: options.environments.resolveSshIdentity,
+          ...(options.environments.resolveSshIdentity
+            ? { resolveSshIdentity: options.environments.resolveSshIdentity }
+            : {}),
         },
         localWorkspaceDir,
         placement,
@@ -444,11 +493,26 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
       if (
         current?.state !== "active" ||
         current.executionMode !== "remote-exec" ||
+        current.agentId !== placement.agentId ||
+        current.sessionKey !== placement.sessionKey ||
         current.environmentId !== placement.environmentId ||
         current.activeOwnerEpoch !== placement.activeOwnerEpoch ||
         current.generation !== placement.generation
       ) {
         throw new Error("Remote-exec placement changed while preparing its sandbox");
+      }
+      const currentEnvironment = options.environments.get(placement.environmentId);
+      if (
+        currentEnvironment?.state !== "attached" ||
+        currentEnvironment.environmentId !== placement.environmentId ||
+        currentEnvironment.ownerEpoch !== placement.activeOwnerEpoch ||
+        currentEnvironment.attachedSessionIds.length !== 1 ||
+        currentEnvironment.attachedSessionIds[0] !== placement.sessionId ||
+        (sandbox.backendId === "node" &&
+          "placementNodeId" in sandbox &&
+          currentEnvironment.nodeDeviceId !== sandbox.placementNodeId)
+      ) {
+        throw new Error("Remote-exec environment changed while preparing its sandbox");
       }
       return sandbox;
     },
@@ -474,6 +538,18 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
         routablePlacement = await options.redispatchReclaimed(routablePlacement);
       }
       const identity = resolvePlacementIdentity(claim, routablePlacement);
+      if (
+        routablePlacement.state === "draining" &&
+        options.placements
+          .listPendingWorkspaceResults()
+          .some((pending) => pending.sessionId === identity.sessionId)
+      ) {
+        await rejectPendingWorkerResult({
+          placements: options.placements,
+          sessionId: identity.sessionId,
+          ...(turn.abortSignal ? { signal: turn.abortSignal } : {}),
+        });
+      }
       let placement = requireActivePlacement(routablePlacement);
       // The placement owns the managed worktree. Callers can carry a default or stale
       // workspace path, but remote results must only reconcile into that canonical root.
@@ -521,7 +597,14 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
           },
           placement,
           placements: options.placements,
+          reconcileActivePlacement: options.reconcileActivePlacement,
           localWorkspaceDir,
+          ...(options.prepareAcceptedWorkspacePublication
+            ? { prepareAcceptedWorkspacePublication: options.prepareAcceptedWorkspacePublication }
+            : {}),
+          ...(options.publishAcceptedWorkspace
+            ? { publishAcceptedWorkspace: options.publishAcceptedWorkspace }
+            : {}),
           workspaceOperations: options.workspaceOperations,
           turn,
           turnClaim,
@@ -531,6 +614,13 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
           : await executeWorkerTurn(executionParams);
         return result;
       } catch (error) {
+        if (error instanceof StaleWorkerBuildError) {
+          await options.reconcileActivePlacement(placement.environmentId);
+          const reconciled = options.placements.get(placement.sessionId);
+          if (reconciled) {
+            requireActivePlacement(reconciled);
+          }
+        }
         const pendingWorkspaceResult = options.placements
           .listPendingWorkspaceResults()
           .find(
@@ -549,10 +639,13 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
             // could discard the terminal event's durably fenced file results.
             options.placements.handoffWorkspaceResultRecovery(turnClaim);
           }
-          await options.recoverPendingWorkspaceResult(placement.environmentId);
+          await options.reconcileActivePlacement(placement.environmentId);
           throw error;
         }
-        if (error instanceof WorkerRunnerUnavailableError && !handedOff) {
+        if (
+          error instanceof WorkerRunnerCapacityError ||
+          (error instanceof WorkerRunnerUnavailableError && !handedOff)
+        ) {
           await releaseClaimIfOwned(options.placements, turnClaim);
           throw error;
         }
@@ -590,6 +683,21 @@ export function createWorkerSessionTurnPlacementProvider(options: WorkerTurnLaun
             // The outer fallback cycle owns run-terminal normalization.
             throw error;
           }
+        }
+        if (error instanceof WorkerCapabilityFenceError) {
+          // A capability-fenced bundle cannot serve this or any later turn:
+          // releasing the claim would leave the placement active and dispatch
+          // would keep re-selecting the unusable worker. Fail the placement so
+          // the reclaim barrier reprovisions with a bundle that carries the
+          // required launch capability.
+          await failHandedOffTurn({
+            environments: options.environments,
+            placements: options.placements,
+            placement,
+            turnClaim,
+            error,
+          });
+          throw error;
         }
         if (handedOff) {
           await failHandedOffTurn({

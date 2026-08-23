@@ -224,7 +224,11 @@ describe("prepareEmbeddedAttemptAgentSession", () => {
     expect(sessionCall?.[1]).toMatchObject({
       beforeToolBatch: undefined,
       contextOverflowRecoveryOwner: "caller",
-      loopGuardConfig: { maxTurns: 200, maxConsecutiveErrorBatches: 3, maxIdleRepeatCalls: 3 },
+      loopGuardConfig: {
+        maxTurns: undefined,
+        maxConsecutiveErrorBatches: undefined,
+        maxIdleRepeatCalls: undefined,
+      },
     });
     expect(sessionCall?.[0]).not.toHaveProperty("contextOverflowRecoveryOwner");
     expect(fixture.setActiveToolsByName).toHaveBeenCalledWith(fixture.sessionToolAllowlist);
@@ -263,7 +267,11 @@ describe("prepareEmbeddedAttemptAgentSession", () => {
     expect(hoisted.createAgentSessionForEmbeddedRunner.mock.calls[0]?.[1]).toMatchObject({
       beforeToolBatch: undefined,
       contextOverflowRecoveryOwner: "session",
-      loopGuardConfig: { maxTurns: 200, maxConsecutiveErrorBatches: 3, maxIdleRepeatCalls: 3 },
+      loopGuardConfig: {
+        maxTurns: undefined,
+        maxConsecutiveErrorBatches: undefined,
+        maxIdleRepeatCalls: undefined,
+      },
     });
   });
 

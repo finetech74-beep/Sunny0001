@@ -6,6 +6,10 @@ import {
   GATEWAY_CLIENT_MODES,
 } from "../../packages/gateway-protocol/src/client-info.js";
 import {
+  type SessionPermissionMode,
+  SessionPermissionModeSchema,
+} from "../../packages/gateway-protocol/src/schema/sessions-row.js";
+import {
   type WorkerConnectParams,
   type WorkerConnectRequestFrame,
   WorkerConnectRequestFrameSchema,
@@ -33,14 +37,18 @@ import {
   type WorkerConnectionEndpoint,
 } from "./worker-connection-endpoint.js";
 
-const LAUNCH_VERSION = 3;
+const LAUNCH_VERSION = 4;
 
 export type WorkerBrowserLaunchDescriptor = {
   cdpUrl: string;
   launcherPath: string;
 };
 
-type WorkerLaunchAssignment = {
+type WorkerLaunchPermissionContext =
+  | { permissionMode: SessionPermissionMode; workerContainmentRoot: string }
+  | { permissionMode?: never; workerContainmentRoot?: never };
+
+type WorkerLaunchAssignment = WorkerLaunchPermissionContext & {
   /** Host placement namespace used for worker-local policy, hooks, and audit attribution. */
   agentId: string;
   operationalRunInstance: OperationalRunInstanceRef;
@@ -73,8 +81,9 @@ type WorkerLaunchAssignment = {
    * process boundary.
    *
    * Wire semantics after JSON serialization:
-   * - Omitted: worker-side built-in defaults (guards on: 200/3/3). The
-   *   gateway only emits the field toward bundles that advertise the
+   * - Omitted: guards off (pre-guard behavior). The guards are opt-in: the
+   *   gateway only emits the field when the operator configured a
+   *   `tools.loopDetection` block, and only toward bundles that advertise the
    *   `worker-loop-guard-v1` protocol feature; older bundles reject unknown
    *   launch fields and keep their pre-guard loop until reprovisioned.
    * - `{}` (empty object): all guards explicitly disabled (`enabled: false`).
@@ -88,7 +97,7 @@ type WorkerLaunchAdmission = Omit<WorkerConnectParams["admission"], "runId"> & {
 };
 
 export type WorkerLaunchPlan = {
-  version: 3;
+  version: 4;
   admission: WorkerLaunchAdmission;
   assignment: WorkerLaunchAssignment;
 };
@@ -233,8 +242,20 @@ function parseAssignment(value: unknown): WorkerLaunchAssignment | undefined {
         "liveEvents",
         "toolAuthority",
       ],
-      ["systemPrompt", "browser", "loopGuardConfig"],
+      ["systemPrompt", "browser", "permissionMode", "workerContainmentRoot", "loopGuardConfig"],
     )
+  ) {
+    return undefined;
+  }
+  const hasPermissionMode = Object.hasOwn(value, "permissionMode");
+  const hasContainmentRoot = Object.hasOwn(value, "workerContainmentRoot");
+  if (
+    hasPermissionMode !== hasContainmentRoot ||
+    (hasPermissionMode &&
+      (!Value.Check(SessionPermissionModeSchema, value.permissionMode) ||
+        typeof value.workerContainmentRoot !== "string" ||
+        !isIdentifier(value.workerContainmentRoot) ||
+        !isAbsoluteHostPath(value.workerContainmentRoot)))
   ) {
     return undefined;
   }
@@ -389,7 +410,7 @@ export function parseWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescrip
   }
   return completeWorkerLaunchDescriptor(
     {
-      version: value.version as 3,
+      version: value.version as 4,
       admission: value.admission as WorkerLaunchAdmission,
       assignment: value.assignment as WorkerLaunchAssignment,
     },

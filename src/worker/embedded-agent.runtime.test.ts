@@ -50,6 +50,7 @@ async function runTurnWithGuardState(
       operationalRunInstance: { instanceId: "worker-instance", runId: "worker-run" },
       agentRuntimeIdentityToken: "test-identity-token",
       cwd,
+      workerContainmentRoot: cwd,
       stateDir: cwd,
       sessionId: "worker-session",
       sessionKey: "worker-session-key",
@@ -74,11 +75,11 @@ async function runTurnWithGuardState(
 }
 
 describe("worker session loop-guard resolution", () => {
-  it("defaults to the built-in runtime defaults when no state is serialized", async () => {
+  it("keeps guards off when no state is serialized (opt-in fallback)", async () => {
     await expect(runTurnWithGuardState(undefined)).resolves.toEqual({
-      maxTurns: 200,
-      maxConsecutiveErrorBatches: 3,
-      maxIdleRepeatCalls: 3,
+      maxTurns: undefined,
+      maxConsecutiveErrorBatches: undefined,
+      maxIdleRepeatCalls: undefined,
     });
   });
 
