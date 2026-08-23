@@ -117,7 +117,10 @@ function stripChannelSchema(schema: ConfigSchema): ConfigSchema {
   }
   const channelsNode = asSchemaObject(root.properties.channels);
   if (channelsNode) {
-    channelsNode.properties = {};
+    // Everything declared here comes from ChannelsSchema; per-channel entries are
+    // merged in later from plugin metadata. Clearing the map dropped the core keys
+    // from every generated surface (Control UI form, `config schema`, doc baseline)
+    // while the runtime still accepted them, so keep what the core schema owns.
     channelsNode.required = [];
     channelsNode.additionalProperties = true;
   }

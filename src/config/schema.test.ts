@@ -10,6 +10,34 @@ import { ToolsSchema } from "./zod-schema.agent-runtime.js";
 import { OpenClawSchema } from "./zod-schema.js";
 
 describe("config schema", () => {
+  it("keeps every core channels key that ChannelsSchema owns", () => {
+    // `channels` mixes plugin channel entries with core keys. The strip that
+    // clears per-channel entries used to take these with it, so they vanished
+    // from the schema surface while the runtime still accepted them. Assert
+    // parity with the core schema rather than a key list, so a new core field
+    // cannot reintroduce the bug by being forgotten here.
+    // Use the same conversion call as computeBaseConfigSchemaStablePayload, so an
+    // input-only core field cannot be missing from the expectation and get dropped.
+    const coreChannels = OpenClawSchema.toJSONSchema({
+      io: "input",
+      target: "draft-07",
+      unrepresentable: "any",
+    }) as { properties?: { channels?: { properties?: Record<string, unknown> } } };
+    const coreKeys = Object.keys(
+      expectDefined(coreChannels.properties?.channels, "core channels schema node").properties ??
+        {},
+    );
+    const schema = baseSchema.schema as { properties?: Record<string, unknown> };
+    const channels = expectDefined(schema.properties?.channels, "channels schema node") as {
+      properties?: Record<string, unknown>;
+    };
+
+    // The built schema also carries plugin channel entries, so assert every core
+    // key survived rather than exact equality.
+    expect(coreKeys.length).toBeGreaterThan(0);
+    expect(Object.keys(channels.properties ?? {})).toEqual(expect.arrayContaining(coreKeys));
+  });
+
   type SchemaInput = NonNullable<Parameters<typeof buildConfigSchemaCore>[0]>;
   let baseSchema: ReturnType<typeof buildConfigSchemaCore>;
   let pluginUiHintInput: SchemaInput;
