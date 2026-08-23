@@ -1,5 +1,6 @@
 import { getPluginToolMeta } from "../../../plugins/tools.js";
 import { createBundleLspToolRuntime } from "../../agent-bundle-lsp-runtime.js";
+import { loadSessionMcpConfig } from "../../agent-bundle-mcp-runtime-config.js";
 import {
   getOrCreateSessionMcpRuntime,
   materializeBundleMcpToolsForRun,
@@ -17,6 +18,8 @@ import type { prepareEmbeddedAttemptSetup } from "./attempt-setup.js";
 import {
   applyEmbeddedAttemptToolsAllow,
   shouldCreateBundleLspRuntimeForAttempt,
+  listMaterializableMcpServerNames,
+  mcpAllowlistLooksLikeCollisionSuffix,
   shouldCreateBundleMcpRuntimeForAttempt,
 } from "./attempt-tool-construction-plan.js";
 import type { prepareEmbeddedAttemptToolBase } from "./attempt-tool-prepare.js";
@@ -82,20 +85,66 @@ export async function prepareEmbeddedAttemptBundleTools(params: {
           isRuntimeToolAllowed(definition.function.name, effectiveToolsAllow),
         )
       : providedClientTools;
-  const bundleMcpEnabled =
-    !params.attempt.forceRestartSafeTools &&
-    !params.attempt.forceCodeModeReconciliationTools &&
-    shouldCreateBundleMcpRuntimeForAttempt({
-      toolsEnabled,
-      disableTools: params.attempt.disableTools || params.isRawModelRun,
-      toolsAllow: params.attempt.toolsAllow,
-    });
+  const configuredMcpServers = params.attempt.config?.mcp?.servers;
+  const configuredMcpServerNames = listMaterializableMcpServerNames({
+    servers: configuredMcpServers,
+    toolOverrides: params.attempt.toolOverrides,
+  });
   const bundleMetadataSnapshot = params.getCurrentAttemptPluginMetadataSnapshot();
   // Scoped registries are partial views; only complete snapshots can bypass bundle discovery.
   const bundleManifestRegistry =
     bundleMetadataSnapshot?.pluginIds === undefined
       ? bundleMetadataSnapshot?.manifestRegistry
       : undefined;
+  // Match shouldCreateBundleMcpRuntimeForAttempt's no-tools exits before any
+  // session MCP discovery. Discovery merges configured + bundled servers and
+  // must not run for toolsEnabled=false, disableTools, or raw-model attempts.
+  const mcpDiscoveryAllowed =
+    toolsEnabled &&
+    !params.attempt.disableTools &&
+    !params.isRawModelRun &&
+    !params.attempt.forceRestartSafeTools &&
+    !params.attempt.forceCodeModeReconciliationTools;
+  const mcpPrecheck = {
+    toolsEnabled,
+    disableTools: params.attempt.disableTools || params.isRawModelRun,
+    toolsAllow: params.attempt.toolsAllow,
+    mcpServerNames: configuredMcpServerNames,
+  };
+  // Prefer enabled/materializable keys. Disabled and session-disabled servers
+  // do not reserve collision suffixes at runtime. loadSessionMcpConfig merges
+  // bundled servers and is reserved for collision-suffix globs those keys
+  // cannot resolve.
+  let mergedMcpServerNames = configuredMcpServerNames;
+  let bundleMcpEnabled =
+    mcpDiscoveryAllowed &&
+    shouldCreateBundleMcpRuntimeForAttempt({
+      ...mcpPrecheck,
+      mcpDeclaredServerNames: mergedMcpServerNames,
+    });
+  if (
+    mcpDiscoveryAllowed &&
+    !bundleMcpEnabled &&
+    configuredMcpServerNames.length > 0 &&
+    mcpAllowlistLooksLikeCollisionSuffix({
+      toolsAllow: params.attempt.toolsAllow,
+      mcpServerNames: configuredMcpServerNames,
+    })
+  ) {
+    mergedMcpServerNames = Object.keys(
+      loadSessionMcpConfig({
+        workspaceDir: params.effectiveWorkspace,
+        cfg: params.attempt.config,
+        logDiagnostics: false,
+        manifestRegistry: bundleManifestRegistry,
+        toolOverrides: params.attempt.toolOverrides,
+      }).loaded.mcpServers,
+    );
+    bundleMcpEnabled = shouldCreateBundleMcpRuntimeForAttempt({
+      ...mcpPrecheck,
+      mcpDeclaredServerNames: mergedMcpServerNames,
+    });
+  }
   const bundleMcpSessionRuntime = bundleMcpEnabled
     ? await getOrCreateSessionMcpRuntime({
         sessionId: params.attempt.sessionId,

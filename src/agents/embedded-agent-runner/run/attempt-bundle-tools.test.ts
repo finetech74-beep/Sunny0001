@@ -8,10 +8,15 @@ const mocks = vi.hoisted(() => ({
   materializeBundleMcpToolsForRun: vi.fn(),
   applyFinalEffectiveToolPolicy: vi.fn(),
   filterRuntimeCompatibleTools: vi.fn(),
+  loadSessionMcpConfig: vi.fn(),
 }));
 
 vi.mock("../../agent-bundle-lsp-runtime.js", () => ({
   createBundleLspToolRuntime: mocks.createBundleLspToolRuntime,
+}));
+
+vi.mock("../../agent-bundle-mcp-runtime-config.js", () => ({
+  loadSessionMcpConfig: mocks.loadSessionMcpConfig,
 }));
 
 vi.mock("../../agent-bundle-mcp-tools.js", () => ({
@@ -43,6 +48,10 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
     mocks.createBundleLspToolRuntime.mockReset().mockResolvedValue(undefined);
     mocks.getOrCreateSessionMcpRuntime.mockReset().mockResolvedValue(undefined);
     mocks.materializeBundleMcpToolsForRun.mockReset().mockResolvedValue(undefined);
+    mocks.loadSessionMcpConfig.mockReset().mockReturnValue({
+      loaded: { mcpServers: {}, diagnostics: [] },
+      fingerprint: "fp",
+    });
     mocks.applyFinalEffectiveToolPolicy
       .mockReset()
       .mockImplementation(({ bundledTools }: { bundledTools: unknown[] }) => bundledTools);
@@ -166,6 +175,140 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
     );
   });
 
+  it("uses merged bundle+configured MCP names for collision-safe materialization", async () => {
+    // Runtime assignSafeServerNames(merged) → mail.prod owns mail-prod, user
+    // mail-prod becomes mail-prod-2. Precheck must use that merged declared set.
+    mocks.loadSessionMcpConfig.mockReturnValue({
+      loaded: {
+        mcpServers: {
+          "mail.prod": { type: "http", url: "https://bundled.example/mail" },
+          "mail-prod": { type: "http", url: "https://user.example/mail" },
+        },
+        diagnostics: [],
+      },
+      fingerprint: "fp-merged",
+    });
+    mocks.getOrCreateSessionMcpRuntime.mockResolvedValue({});
+    mocks.materializeBundleMcpToolsForRun.mockResolvedValue({ tools: [] });
+
+    const input = createInput([], []);
+    input.attempt.toolsAllow = ["mail-prod-2*"];
+    input.attempt.config = {
+      mcp: {
+        servers: {
+          "mail-prod": {
+            transport: "streamable-http",
+            url: "https://user.example/mail",
+          },
+        },
+      },
+    };
+
+    await prepareEmbeddedAttemptBundleTools(input);
+
+    expect(mocks.loadSessionMcpConfig).toHaveBeenCalled();
+    expect(mocks.getOrCreateSessionMcpRuntime).toHaveBeenCalled();
+  });
+
+  it("does not materialize collision-suffixed globs without the merged peer set", async () => {
+    mocks.loadSessionMcpConfig.mockReturnValue({
+      loaded: {
+        mcpServers: {
+          "mail-prod": { type: "http", url: "https://user.example/mail" },
+        },
+        diagnostics: [],
+      },
+      fingerprint: "fp-alone",
+    });
+
+    const input = createInput([], []);
+    input.attempt.toolsAllow = ["mail-prod-2*"];
+    input.attempt.config = {
+      mcp: {
+        servers: {
+          "mail-prod": {
+            transport: "streamable-http",
+            url: "https://user.example/mail",
+          },
+        },
+      },
+    };
+
+    await prepareEmbeddedAttemptBundleTools(input);
+
+    expect(mocks.getOrCreateSessionMcpRuntime).not.toHaveBeenCalled();
+  });
+
+  it("does not let a disabled collision peer reserve a suffix alias", async () => {
+    // Runtime drops enabled:false before assignSafeServerNames, so mail-prod
+    // stays mail-prod. A mail-prod-2* allowlist must not start MCP.
+    mocks.loadSessionMcpConfig.mockReturnValue({
+      loaded: {
+        mcpServers: {
+          "mail-prod": { type: "http", url: "https://user.example/mail" },
+        },
+        diagnostics: [],
+      },
+      fingerprint: "fp-disabled-peer",
+    });
+
+    const input = createInput([], []);
+    input.attempt.toolsAllow = ["mail-prod-2*"];
+    input.attempt.config = {
+      mcp: {
+        servers: {
+          "mail.prod": {
+            transport: "streamable-http",
+            url: "https://disabled.example/mail",
+            enabled: false,
+          },
+          "mail-prod": {
+            transport: "streamable-http",
+            url: "https://user.example/mail",
+          },
+        },
+      },
+    };
+
+    await prepareEmbeddedAttemptBundleTools(input);
+
+    expect(mocks.getOrCreateSessionMcpRuntime).not.toHaveBeenCalled();
+  });
+
+  it("does not let a session-disabled collision peer reserve a suffix alias", async () => {
+    mocks.loadSessionMcpConfig.mockReturnValue({
+      loaded: {
+        mcpServers: {
+          "mail-prod": { type: "http", url: "https://user.example/mail" },
+        },
+        diagnostics: [],
+      },
+      fingerprint: "fp-session-disabled-peer",
+    });
+
+    const input = createInput([], []);
+    input.attempt.toolsAllow = ["mail-prod-2*"];
+    input.attempt.toolOverrides = { mcpServers: { "mail.prod": false } };
+    input.attempt.config = {
+      mcp: {
+        servers: {
+          "mail.prod": {
+            transport: "streamable-http",
+            url: "https://peer.example/mail",
+          },
+          "mail-prod": {
+            transport: "streamable-http",
+            url: "https://user.example/mail",
+          },
+        },
+      },
+    };
+
+    await prepareEmbeddedAttemptBundleTools(input);
+
+    expect(mocks.getOrCreateSessionMcpRuntime).not.toHaveBeenCalled();
+  });
+
   it("never exposes client functions when the attempt disables every tool", async () => {
     const input = createInput([], []);
     input.attempt.disableTools = true;
@@ -182,6 +325,66 @@ describe("prepareEmbeddedAttemptBundleTools", () => {
     expect(mocks.getOrCreateSessionMcpRuntime).not.toHaveBeenCalled();
     expect(mocks.materializeBundleMcpToolsForRun).not.toHaveBeenCalled();
     expect(mocks.createBundleLspToolRuntime).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      name: "disableTools",
+      mutate: (input: Parameters<typeof prepareEmbeddedAttemptBundleTools>[0]) => {
+        input.attempt.disableTools = true;
+      },
+    },
+    {
+      name: "raw-model runs",
+      mutate: (input: Parameters<typeof prepareEmbeddedAttemptBundleTools>[0]) => {
+        input.isRawModelRun = true;
+      },
+    },
+    {
+      name: "toolsEnabled=false",
+      mutate: (input: Parameters<typeof prepareEmbeddedAttemptBundleTools>[0]) => {
+        input.preparedToolBase.toolsEnabled = false;
+      },
+    },
+  ])("skips session MCP discovery for $name attempts", async (testCase) => {
+    const input = createInput([], []);
+    input.attempt.config = {
+      mcp: {
+        servers: {
+          "hzr-oa": {
+            transport: "streamable-http",
+            url: "https://mcp.example/hzr-oa",
+          },
+        },
+      },
+    };
+    testCase.mutate(input);
+
+    await prepareEmbeddedAttemptBundleTools(input);
+
+    expect(mocks.loadSessionMcpConfig).not.toHaveBeenCalled();
+    expect(mocks.getOrCreateSessionMcpRuntime).not.toHaveBeenCalled();
+  });
+
+  it("skips merged MCP discovery for core-only allowlists", async () => {
+    const input = createInput([], []);
+    input.attempt.toolsAllow = ["exec"];
+    input.preparedToolBase.effectiveToolsAllow = ["exec"];
+    input.attempt.config = {
+      mcp: {
+        servers: {
+          "hzr-oa": {
+            transport: "streamable-http",
+            url: "https://mcp.example/hzr-oa",
+          },
+        },
+      },
+    };
+
+    await prepareEmbeddedAttemptBundleTools(input);
+
+    expect(mocks.loadSessionMcpConfig).not.toHaveBeenCalled();
+    expect(mocks.getOrCreateSessionMcpRuntime).not.toHaveBeenCalled();
   });
 
   it("refreshes spawned-child inheritance after authorized MCP tools materialize", async () => {
