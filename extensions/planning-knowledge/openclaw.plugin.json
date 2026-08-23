@@ -1,0 +1,84 @@
+{
+  "id": "planning-knowledge",
+  "name": "Planning Knowledge",
+  "description": "Private retrieval and explicit Planning-owned capture for personal Knowledge Notes. Canonical refs remain note:notes/knowledge/<slug>.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "scriptPath": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Explicit OneLibrary planning_knowledge_index.py path."
+      },
+      "sourceRoot": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Explicit notes/knowledge source root."
+      },
+      "indexPath": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Explicit derived planning_personal index path."
+      },
+      "writerScriptPath": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Explicit Planning-owned knowledge_notes.py writer path."
+      },
+      "maintenanceScriptPath": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Explicit read-only Planning knowledge_maintenance.py path."
+      },
+      "pythonExecutable": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Python executable for the OneLibrary CLI."
+      },
+      "mode": {
+        "anyOf": [
+          {
+            "type": "string",
+            "const": "text"
+          },
+          {
+            "type": "string",
+            "const": "semantic"
+          },
+          {
+            "type": "string",
+            "const": "hybrid"
+          }
+        ]
+      },
+      "timeoutMs": {
+        "type": "integer",
+        "minimum": 100,
+        "maximum": 120000
+      }
+    },
+    "additionalProperties": false
+  },
+  "version": "2026.8.1",
+  "contracts": {
+    "tools": [
+      "planning_knowledge_search",
+      "planning_knowledge_capture",
+      "planning_knowledge_maintenance"
+    ]
+  },
+  "toolMetadata": {
+    "planning_knowledge_search": {
+      "optional": true
+    },
+    "planning_knowledge_capture": {
+      "optional": true
+    },
+    "planning_knowledge_maintenance": {
+      "optional": true
+    }
+  }
+}
