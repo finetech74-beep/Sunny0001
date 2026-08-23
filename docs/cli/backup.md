@@ -247,17 +247,21 @@ OpenClaw canonicalizes paths before building the archive: if config, the credent
 
 During archive creation, OpenClaw excludes known live-mutation paths before `tar` reads them. This avoids races between a file's recorded size and concurrent writes. The filter applies these state-relative rules under each backed-up state directory:
 
-| State-relative scope                         | Skipped file suffixes         |
-| -------------------------------------------- | ----------------------------- |
-| `sessions/**`                                | `.jsonl`, `.log`              |
-| `agents/<agentId>/sessions/**`               | `.jsonl`, `.log`              |
-| `cron/runs/**`                               | `.jsonl`, `.log`              |
-| `logs/**`                                    | `.jsonl`, `.log`              |
-| `delivery-queue/**`                          | `.json`, `.delivered`, `.tmp` |
-| `session-delivery-queue/**`                  | `.json`, `.delivered`, `.tmp` |
-| Any path under the backed-up state directory | `.sock`, `.pid`, `.tmp`       |
+| State-relative scope                         | Skipped entries                                       |
+| -------------------------------------------- | ----------------------------------------------------- |
+| `sessions/**`                                | `.jsonl`, `.log`                                      |
+| `agents/<agentId>/sessions/**`               | `.jsonl`, `.log`                                      |
+| `cron/runs/**`                               | `.jsonl`, `.log`                                      |
+| `logs/**`                                    | `.jsonl`, `.log`                                      |
+| `delivery-queue/**`                          | `.json`, `.delivered`, `.tmp`                         |
+| `session-delivery-queue/**`                  | `.json`, `.delivered`, `.tmp`                         |
+| `browser/<profile>/user-data/`               | `SingletonCookie`, `SingletonLock`, `SingletonSocket` |
+| `sandbox/skills-workspaces/**`               | All entries                                           |
+| Any path under the backed-up state directory | `.sock`, `.pid`, `.tmp`                               |
 
 These rules do not filter workspace files outside the state directory. They also omit completed transcript and log files that match the table, so retain those records separately when needed. The JSON result's `skippedVolatileCount` reports how many files were intentionally omitted.
+
+Chromium singleton entries coordinate one running browser on one host and are recreated when that profile starts; the rest of the profile's `user-data/` remains in the archive. Sandbox skills workspaces are generated copies of the current skill sources and are materialized again when OpenClaw prepares the next sandbox context after restore.
 
 SQLite databases under the state directory are captured with SQLite's online backup API and compacted offline with `VACUUM` so deleted-page remnants do not enter the archive, and live WAL/SHM files are not copied. A plugin-owned database that requires unavailable owner-defined SQLite capabilities fails closed rather than falling back to a direct file copy. SQLite files included through workspace backups are copied as workspace files and are not covered by the compaction guarantee.
 
