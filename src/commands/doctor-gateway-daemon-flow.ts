@@ -25,6 +25,7 @@ import {
 import { renderSystemdUnavailableHints } from "../daemon/systemd-hints.js";
 import { classifySystemdUnavailableDetail } from "../daemon/systemd-unavailable.js";
 import { resolveGatewayBindHost, resolveGatewayRequiredListenHosts } from "../gateway/net.js";
+import { isContainerEnvironment } from "../infra/container-environment.js";
 import { NON_DEFAULT_INSTALL_SERVICE_SKIP_REASON } from "../infra/gateway-supervision.js";
 import { formatPortDiagnostics, isExpectedGatewayListeners } from "../infra/ports-format.js";
 import { inspectPortConnections, inspectPortUsage } from "../infra/ports-inspect.js";
@@ -205,6 +206,29 @@ async function noteGatewayServiceInspectionFailure(
 }
 
 /**
+ * Runs local port diagnostics for the Gateway: port usage, established clients,
+ * and conflict detection. Shared between the container and host repair paths to
+ * avoid duplication.
+ */
+async function runGatewayPortDiagnostics(cfg: OpenClawConfig, deep: boolean): Promise<void> {
+  const port = resolveGatewayPort(cfg, process.env);
+  const bindHost = await resolveGatewayBindHost(
+    cfg.gateway?.bind ?? "loopback",
+    cfg.gateway?.customBindHost,
+  );
+  const diagnostics = await inspectPortUsage(port, {
+    probeHosts: resolveGatewayRequiredListenHosts(bindHost),
+  });
+  await maybeReportEstablishedGatewayClients({ cfg, deep, port });
+  if (
+    diagnostics.status === "busy" &&
+    !isExpectedGatewayListeners(diagnostics.listeners, diagnostics.port)
+  ) {
+    note(formatPortDiagnostics(diagnostics).join("\n"), "Gateway port");
+  }
+}
+
+/**
  * Repairs or diagnoses the local gateway service after the health check fails.
  *
  * Remote gateway mode is only diagnosed; local mode may bootstrap launchd, install missing
@@ -231,6 +255,20 @@ export async function maybeRepairGatewayDaemon(params: {
     return;
   }
   if (params.healthSkipped && params.cfg.gateway?.mode === "remote") {
+    return;
+  }
+
+  // Container environments (Docker, Kubernetes, Podman) have externally managed
+  // lifecycle; skip host service probing and repair while still running port
+  // diagnostics so operators see actionable recovery information.
+  if (isContainerEnvironment()) {
+    if (params.cfg.gateway?.mode !== "remote") {
+      await runGatewayPortDiagnostics(params.cfg, params.options.deep ?? false);
+    }
+    note(
+      "Container lifecycle is externally managed; skipping host service installation.",
+      "Gateway",
+    );
     return;
   }
 

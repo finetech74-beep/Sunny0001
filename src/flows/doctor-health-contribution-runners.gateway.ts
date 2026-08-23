@@ -1,5 +1,6 @@
 import { note } from "../../packages/terminal-core/src/note.js";
 import { isDefaultInstallIdentity } from "../config/paths.js";
+import { isContainerEnvironment } from "../infra/container-environment.js";
 import { NON_DEFAULT_INSTALL_SERVICE_SKIP_REASON } from "../infra/gateway-supervision.js";
 import { runCoreContributionHealth } from "./doctor-health-contribution-core.js";
 import type { DoctorHealthFlowContext } from "./doctor-health-contribution-types.js";
@@ -22,6 +23,17 @@ export async function runClaudeCliHealth(ctx: DoctorHealthFlowContext): Promise<
 export async function runGatewayServicesHealth(ctx: DoctorHealthFlowContext): Promise<void> {
   if (!isDefaultInstallIdentity(ctx.env ?? process.env)) {
     note(NON_DEFAULT_INSTALL_SERVICE_SKIP_REASON, "Gateway");
+    return;
+  }
+  if (isContainerEnvironment()) {
+    // Return silently on healthy runs; the explanatory note belongs only on the
+    // unhealthy daemon-repair path where recovery actions are actually skipped.
+    if (!ctx.healthOk) {
+      note(
+        "Container lifecycle is externally managed; skipping host service configuration.",
+        "Gateway",
+      );
+    }
     return;
   }
   const {

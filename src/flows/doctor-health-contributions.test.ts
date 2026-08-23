@@ -269,6 +269,10 @@ vi.mock("../commands/doctor-gateway-daemon-flow.js", () => ({
   maybeRepairGatewayDaemon: mocks.maybeRepairGatewayDaemon,
 }));
 
+vi.mock("../infra/container-environment.js", () => ({
+  isContainerEnvironment: vi.fn(() => false),
+}));
+
 vi.mock("../daemon/service.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../daemon/service.js")>();
   return {

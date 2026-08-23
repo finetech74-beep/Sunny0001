@@ -120,6 +120,10 @@ vi.mock("../infra/wsl.js", () => ({
   isWSL: vi.fn(async () => false),
 }));
 
+vi.mock("../infra/container-environment.js", () => ({
+  isContainerEnvironment: vi.fn(() => false),
+}));
+
 vi.mock("../../packages/terminal-core/src/note.js", () => ({
   note,
 }));
@@ -986,5 +990,23 @@ describe("maybeRepairGatewayDaemon", () => {
     expect(healthCommand).toHaveBeenCalledOnce();
     expect(service.restart).not.toHaveBeenCalled();
     // The restart prompt was shown but user declined (createPrompter returned false for it).
+  });
+
+  it("skips host service management when running in a container environment", async () => {
+    setPlatform("linux");
+    const { isContainerEnvironment } = await import("../infra/container-environment.js");
+    vi.mocked(isContainerEnvironment).mockReturnValue(true);
+
+    await runNonInteractiveRepair();
+
+    // Service probing (isLoaded, readRuntime) should not be invoked in a container.
+    expect(service.isLoaded).not.toHaveBeenCalled();
+    expect(service.readRuntime).not.toHaveBeenCalled();
+    expect(service.install).not.toHaveBeenCalled();
+    expect(service.restart).not.toHaveBeenCalled();
+    expect(note).toHaveBeenCalledWith(
+      "Container lifecycle is externally managed; skipping host service installation.",
+      "Gateway",
+    );
   });
 });
