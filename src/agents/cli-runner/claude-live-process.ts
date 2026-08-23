@@ -9,6 +9,7 @@ import type {
   CliThinkingProgress,
   CliToolResultDelta,
   CliToolUseStartDelta,
+  CliToolUseUpdateDelta,
   CliUsage,
 } from "../cli-output-contracts.js";
 import { resolveExecDefaults } from "../exec-defaults.js";
@@ -84,6 +85,7 @@ type BeginClaudeTurnParams = {
   onThinkingDelta?: (delta: CliThinkingDelta) => void;
   onThinkingProgress?: (progress: CliThinkingProgress) => void;
   onToolUseStart?: (delta: CliToolUseStartDelta) => void;
+  onToolUseUpdate?: (delta: CliToolUseUpdateDelta) => void;
   onToolResult?: (delta: CliToolResultDelta) => void;
   resolveToolResultTerminalOutcome?: (
     delta: CliToolResultDelta,

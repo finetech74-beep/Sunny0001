@@ -18,6 +18,7 @@ import type {
   CliThinkingProgress,
   CliToolResultDelta,
   CliToolUseStartDelta,
+  CliToolUseUpdateDelta,
   CliUsage,
 } from "../cli-output-contracts.js";
 import { pickCliSessionId } from "../cli-output-records.js";
@@ -568,6 +569,7 @@ export function createClaudeTurn(params: {
   onThinkingDelta?: (delta: CliThinkingDelta) => void;
   onThinkingProgress?: (progress: CliThinkingProgress) => void;
   onToolUseStart?: (delta: CliToolUseStartDelta) => void;
+  onToolUseUpdate?: (delta: CliToolUseUpdateDelta) => void;
   onToolResult?: (delta: CliToolResultDelta) => void;
   resolveToolResultTerminalOutcome?: (
     delta: CliToolResultDelta,
@@ -617,6 +619,12 @@ export function createClaudeTurn(params: {
       onToolUseStart: (delta) => {
         markClaudeLiveToolStarted(turn, delta);
         params.onToolUseStart?.(delta);
+      },
+      onToolUseUpdate: (delta) => {
+        // Late snapshot args are a non-start update: do not re-mark the tool
+        // as started (markClaudeLiveToolStarted would re-emit the diagnostic
+        // and inflate toolEventCount); only forward the enriched args.
+        params.onToolUseUpdate?.(delta);
       },
       onToolResult: (delta) => {
         markClaudeLiveToolCompleted(turn, delta, params.resolveToolResultTerminalOutcome?.(delta));

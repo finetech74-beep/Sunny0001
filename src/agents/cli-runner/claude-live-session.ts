@@ -15,6 +15,7 @@ import type {
   CliThinkingProgress,
   CliToolResultDelta,
   CliToolUseStartDelta,
+  CliToolUseUpdateDelta,
   CliUsage,
 } from "../cli-output-contracts.js";
 import { isTimeoutError, FailoverError, resolveFailoverStatus } from "../failover-error.js";
@@ -66,6 +67,7 @@ type RunClaudeTurnParams = {
   onThinkingDelta?: (delta: CliThinkingDelta) => void;
   onThinkingProgress?: (progress: CliThinkingProgress) => void;
   onToolUseStart?: (delta: CliToolUseStartDelta) => void;
+  onToolUseUpdate?: (delta: CliToolUseUpdateDelta) => void;
   onToolResult?: (delta: CliToolResultDelta) => void;
   resolveToolResultTerminalOutcome?: (
     delta: CliToolResultDelta,
@@ -585,6 +587,7 @@ async function runSerializedClaudeTurn(
     onThinkingDelta: params.onThinkingDelta,
     onThinkingProgress: params.onThinkingProgress,
     onToolUseStart: params.onToolUseStart,
+    onToolUseUpdate: params.onToolUseUpdate,
     onToolResult: params.onToolResult,
     resolveToolResultTerminalOutcome: params.resolveToolResultTerminalOutcome,
     onCommentaryText: params.onCommentaryText,
