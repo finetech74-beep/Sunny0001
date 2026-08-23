@@ -513,6 +513,8 @@ export function createExecTool(
             turnSourceTo: defaults?.currentChannelId,
             turnSourceAccountId: defaults?.accountId,
             turnSourceThreadId: defaults?.currentThreadTs,
+            turnSourceSenderId: defaults?.senderId,
+            config: defaults?.config,
             scopeKey: defaults?.scopeKey,
             approvalFollowupText: defaults?.approvalFollowupText,
             approvalFollowup: defaults?.approvalFollowup,
