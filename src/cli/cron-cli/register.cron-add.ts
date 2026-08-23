@@ -148,6 +148,15 @@ export function registerCronAddCommand(cron: Command) {
       .option("--no-output-timeout-seconds <n>", "No-output timeout seconds for command jobs")
       .option("--output-max-bytes <n>", "Maximum captured stdout/stderr bytes for command jobs")
       .option("--light-context", "Use lightweight bootstrap context for agent jobs", false)
+      .option(
+        "--precheck-command <shell>",
+        "Zero-token shell gate before the payload (exit 0=work, 2=skip; see #112371)",
+      )
+      .option(
+        "--precheck-timeout-ms <n>",
+        "Timeout for --precheck-command in milliseconds (default 30000)",
+      )
+      .option("--precheck-cwd <path>", "Working directory for --precheck-command")
       .option("--tools <list>", "Tool allow-list (e.g. exec,read,write or exec read write)")
       .option("--announce", "Fallback-deliver final text to a chat", false)
       .option("--deliver", "Deprecated (use --announce). Fallback-delivers final text to a chat.")
@@ -511,6 +520,32 @@ export function registerCronAddCommand(cron: Command) {
               sessionTarget,
               wakeMode,
               payload: resolvedPayload,
+              ...(() => {
+                const precheckCommand = normalizeOptionalString(opts.precheckCommand);
+                const timeoutRaw = normalizeOptionalString(opts.precheckTimeoutMs);
+                const precheckCwd = normalizeOptionalString(opts.precheckCwd);
+                const hasAncillary = timeoutRaw !== undefined || precheckCwd !== undefined;
+                if (!precheckCommand) {
+                  if (hasAncillary) {
+                    throw new Error(
+                      "--precheck-timeout-ms/--precheck-cwd require --precheck-command on cron add",
+                    );
+                  }
+                  return {};
+                }
+                const timeoutMs = parseStrictPositiveInteger(opts.precheckTimeoutMs);
+                if (timeoutRaw !== undefined && timeoutMs === undefined) {
+                  throw new Error("Invalid --precheck-timeout-ms (must be a positive integer).");
+                }
+                return {
+                  precheck: {
+                    kind: "exec" as const,
+                    command: precheckCommand,
+                    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                    ...(precheckCwd ? { cwd: precheckCwd } : {}),
+                  },
+                };
+              })(),
               delivery: deliveryMode
                 ? {
                     mode: deliveryMode,

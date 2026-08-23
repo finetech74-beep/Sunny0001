@@ -6,6 +6,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import { executeSqliteQuerySync } from "../../infra/kysely-sync.js";
 import { normalizeOptionalAccountId } from "../../routing/account-id.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
+import { normalizeCronJobPrecheck } from "../job-precheck.js";
 import { normalizeCronJobIdentityFields } from "../normalize-job-identity.js";
 import { normalizeCronJobInput } from "../normalize.js";
 import { getInvalidPersistedCronJobReason } from "../persisted-shape.js";
@@ -226,8 +227,9 @@ function normalizeCronJobForSqlite(job: CronStoreFile["jobs"][number]): CronStor
     ...normalized,
     createdAtMs,
     updatedAtMs,
+    // SAFETY: state validated as record; CronJobState is the persisted shape.
     state: isRecord(normalized.state) ? (normalized.state as CronJobState) : {},
-  } as CronStoredJob;
+  } as CronStoredJob; // SAFETY: normalized job fields match CronStoredJob
 }
 
 function countUnpersistableCronJobs(store: CronStoreFile): number {
@@ -351,6 +353,29 @@ function rowToCronJob(row: CronJobRow, jobJson: Record<string, unknown>): CronSt
     payload,
     ...(delivery ? { delivery } : {}),
     ...(failureAlert !== undefined ? { failureAlert } : {}),
+    ...(() => {
+      const cfg = tryParseJsonObject(row.job_json) ?? {};
+      // SAFETY: tryParseJsonObject returns a plain object map; precheck is validated next.
+      // Present-but-invalid precheck must fail the whole row so loadedCronStoreFromRows
+      // quarantines it (invalid-precheck) instead of fail-open payload execution.
+      const rawPrecheck = (cfg as Record<string, unknown>).precheck;
+      if (rawPrecheck === undefined || rawPrecheck === null) {
+        return {};
+      }
+      try {
+        const precheck = normalizeCronJobPrecheck(rawPrecheck);
+        // Absent/null is the only no-gate state. Present values that normalize to
+        // undefined (e.g. {}, blank command, scalar, unsupported kind) must quarantine
+        // — not fail-open by dropping the gate (ClawSweeper P1).
+        if (!precheck) {
+          throw new Error("invalid-precheck");
+        }
+        return { precheck };
+      } catch {
+        // Signal invalid row to caller via throw — caught by loadedCronStoreFromRows.
+        throw new Error("invalid-precheck");
+      }
+    })(),
     state: stateFromRow(row),
   };
 }
@@ -361,6 +386,7 @@ export function projectCronJobThroughStorageCodec(job: CronStoredJob): CronStore
   if (!normalized) {
     throw new Error(`cannot project invalid cron job ${job.id}`);
   }
+  // SAFETY: bindCronJobRow returns the sqlite row binding for a normalized job.
   const row = bindCronJobRow("config-revision", normalized, 0) as CronJobRow;
   const projected = rowToCronJob(row, asOptionalObjectRecord(safeParseJson(row.job_json)) ?? {});
   if (!projected) {
@@ -598,7 +624,17 @@ export function loadedCronStoreFromRows(rows: CronJobRow[]): LoadedCronStore {
   for (const [index, row] of rows.entries()) {
     const parsedJobJson = asOptionalObjectRecord(safeParseJson(row.job_json));
     const jobJson = parsedJobJson ?? {};
-    const job = rowToCronJob(row, jobJson);
+    let job: CronStoredJob | null = null;
+    let precheckInvalid = false;
+    try {
+      job = rowToCronJob(row, jobJson);
+    } catch (err) {
+      if (err instanceof Error && err.message === "invalid-precheck") {
+        precheckInvalid = true;
+      } else {
+        throw err;
+      }
+    }
     const configJob = mergeFailureDestinationProjection(
       parsedJobJson ?? (job ? stripJobRuntimeFields(job) : {}),
       job,
@@ -612,9 +648,10 @@ export function loadedCronStoreFromRows(rows: CronJobRow[]): LoadedCronStore {
     if (!job) {
       invalidConfigRows.push({
         sourceIndex: index,
-        reason:
-          getInvalidPersistedCronJobReason(configJob) ??
-          (scheduleFromRow(row, jobJson) ? "invalid-payload" : "invalid-schedule"),
+        reason: precheckInvalid
+          ? "invalid-precheck"
+          : (getInvalidPersistedCronJobReason(configJob) ??
+            (scheduleFromRow(row, jobJson) ? "invalid-payload" : "invalid-schedule")),
         job: configJob,
         ...(runtimeEntry.state ? { state: runtimeEntry.state } : {}),
         ...(runtimeEntry.updatedAtMs !== undefined
