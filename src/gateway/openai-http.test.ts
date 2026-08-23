@@ -487,6 +487,90 @@ describe("OpenAI-compatible HTTP API (e2e)", () => {
             messages: [{ role: "user", content: "hi" }],
           },
           {
+            "x-openclaw-message-to": "channel:24514",
+            "x-openclaw-account-id": "acct-7",
+            "x-openclaw-thread-id": "thread-42",
+            "x-openclaw-scopes": "operator.admin, operator.write",
+          },
+        );
+        expect(res.status).toBe(200);
+        const optsTargetHeaders = getFirstAgentCall() as
+          | {
+              to?: string;
+              accountId?: string;
+              threadId?: string | number;
+              deliver?: boolean;
+              bestEffortDeliver?: boolean;
+            }
+          | undefined;
+        expect(optsTargetHeaders?.to).toBe("channel:24514");
+        expect(optsTargetHeaders?.accountId).toBe("acct-7");
+        expect(optsTargetHeaders?.threadId).toBe("thread-42");
+        // A target is routing context only; the turn itself must stay undelivered.
+        expect(optsTargetHeaders?.deliver).toBe(false);
+        expect(optsTargetHeaders?.bestEffortDeliver).toBe(false);
+        await res.text();
+      }
+
+      {
+        // Delivery targets mint a later out-of-turn channel send, so they are
+        // owner-level: a write-scoped identity-bearing caller must be rejected.
+        agentCommandMock.mockClear();
+        const res = await postChatCompletions(
+          port,
+          {
+            model: "openclaw",
+            messages: [{ role: "user", content: "hi" }],
+          },
+          { "x-openclaw-message-to": "channel:24514" },
+        );
+        expect(res.status).toBe(403);
+        const json = (await res.json()) as { error?: { message?: string; type?: string } };
+        expect(json.error?.type).toBe("forbidden");
+        expect(json.error?.message).toBe("missing scope: operator.admin");
+        expect(agentCommandMock).toHaveBeenCalledTimes(0);
+      }
+
+      {
+        mockAgentOnce([{ text: "hello" }]);
+        const res = await postChatCompletions(port, {
+          model: "openclaw",
+          messages: [{ role: "user", content: "hi" }],
+        });
+        expect(res.status).toBe(200);
+        const optsNoTargetHeaders = getFirstAgentCall() as
+          | { to?: string; accountId?: string; threadId?: string | number }
+          | undefined;
+        expect(optsNoTargetHeaders?.to).toBeUndefined();
+        expect(optsNoTargetHeaders?.accountId).toBeUndefined();
+        expect(optsNoTargetHeaders?.threadId).toBeUndefined();
+        await res.text();
+      }
+
+      {
+        mockAgentOnce([{ text: "hello" }]);
+        const res = await postChatCompletions(
+          port,
+          {
+            model: "openclaw",
+            messages: [{ role: "user", content: "hi" }],
+          },
+          { "x-openclaw-message-to": "   " },
+        );
+        expect(res.status).toBe(200);
+        expect((getFirstAgentCall() as { to?: string } | undefined)?.to).toBeUndefined();
+        await res.text();
+      }
+
+      {
+        mockAgentOnce([{ text: "hello" }]);
+        const res = await postChatCompletions(
+          port,
+          {
+            model: "openclaw",
+            messages: [{ role: "user", content: "hi" }],
+          },
+          {
             "x-openclaw-model": "openai/gpt-5.4",
             "x-openclaw-scopes": "operator.admin, operator.write",
           },
@@ -3825,6 +3909,7 @@ describe("OpenAI-compatible HTTP API (e2e)", () => {
               authorization: "Bearer secret",
               "x-openclaw-scopes": "operator.approvals",
               "x-openclaw-sender-is-owner": "false",
+              "x-openclaw-message-to": "channel:24514",
             },
           );
 
@@ -3832,6 +3917,11 @@ describe("OpenAI-compatible HTTP API (e2e)", () => {
           await res.text();
           expect(agentCommandMock).toHaveBeenCalledTimes(1);
           expect(firstAgentCommandOptions()?.senderIsOwner).toBe(true);
+          // Shared-secret callers carry owner semantics, so the owner-level
+          // delivery-target header is accepted and forwarded.
+          expect((firstAgentCommandOptions() as { to?: string } | undefined)?.to).toBe(
+            "channel:24514",
+          );
         }
 
         agentCommandMock.mockClear();
