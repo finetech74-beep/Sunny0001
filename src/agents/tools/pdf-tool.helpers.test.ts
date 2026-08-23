@@ -11,7 +11,7 @@ const pdfMetadataPlugins = vi.hoisted(() => [
     mediaUnderstandingProviderMetadata: {
       anthropic: { capabilities: ["image"], nativeDocumentInputs: ["pdf"] },
       google: { capabilities: ["image"], nativeDocumentInputs: ["pdf"] },
-      openai: { capabilities: ["image"], nativeDocumentInputs: [] },
+      openai: { capabilities: ["image"], nativeDocumentInputs: ["pdf"] },
     },
   },
 ]);
@@ -118,7 +118,9 @@ describe("providerSupportsNativePdf", () => {
     expect(providerSupportsNativePdf("google")).toBe(true);
   });
 
-  it("returns false for openai", () => {
+  it("enables OpenAI only for the public Responses transport", () => {
+    expect(providerSupportsNativePdf("openai", "openai-responses")).toBe(true);
+    expect(providerSupportsNativePdf("openai", "openai-chatgpt-responses")).toBe(false);
     expect(providerSupportsNativePdf("openai")).toBe(false);
   });
 

@@ -42,8 +42,17 @@ export function resolvePdfInputs(record: Record<string, unknown>): string[] {
 }
 
 /** Checks whether a provider supports native PDF document input. */
-export function providerSupportsNativePdf(provider: string): boolean {
-  return providerSupportsNativePdfDocument({ providerId: provider });
+export function providerSupportsNativePdf(provider: string, api?: string): boolean {
+  if (!providerSupportsNativePdfDocument({ providerId: provider })) {
+    return false;
+  }
+  // OpenAI's public Responses API accepts input_file. The ChatGPT/Codex
+  // transport is a different protocol and does not currently expose that
+  // request shape, so provider-wide capability alone is not sufficient.
+  if (provider.trim().toLowerCase() === "openai") {
+    return api === "openai-responses";
+  }
+  return true;
 }
 
 /** Parses a page range string into sorted, unique, 1-based page numbers within `maxPages`. */

@@ -792,13 +792,26 @@ describe("createPdfTool", () => {
     });
   });
 
-  it("uses extraction fallback for non-native models", async () => {
+  it("uses the native path for public OpenAI Responses without eager extraction", async () => {
     await withTempPdfAgentDir(async (agentDir) => {
-      await stubPdfToolInfra(agentDir, {
-        provider: "openai",
-        api: "openai-responses",
-        input: ["text"],
-      });
+      await stubPdfToolInfra(agentDir, { provider: "openai", api: "openai-responses" });
+      vi.spyOn(pdfNativeProviders, "openaiAnalyzePdf").mockResolvedValue("native OpenAI summary");
+      const extractSpy = vi.spyOn(pdfExtractModule, "extractPdfContent");
+      const result = await requirePdfTool(
+        (await loadCreatePdfTool())({ config: withPdfModel(OPENAI_PDF_MODEL), agentDir }),
+      ).execute("t1", { prompt: "summarize", pdf: "/tmp/doc.pdf" });
+      expect(pdfNativeProviders.openaiAnalyzePdf).toHaveBeenCalledWith(
+        expect.objectContaining({ modelId: "gpt-5.4-mini" }),
+      );
+      expect(extractSpy).not.toHaveBeenCalled();
+      expect(result.content).toEqual([{ type: "text", text: "native OpenAI summary" }]);
+      expectFields(result.details, { native: true, model: OPENAI_PDF_MODEL });
+    });
+  });
+
+  it("uses extraction fallback for the ChatGPT/Codex transport", async () => {
+    await withTempPdfAgentDir(async (agentDir) => {
+      await stubPdfToolInfra(agentDir, { provider: "openai", api: "openai-chatgpt-responses" });
       const extractSpy = vi.spyOn(pdfExtractModule, "extractPdfContent").mockResolvedValue({
         text: "Extracted content",
         images: [],
@@ -809,13 +822,10 @@ describe("createPdfTool", () => {
         content: [{ type: "text", text: "fallback summary" }],
       } as never);
 
-      const cfg = withPdfModel(OPENAI_PDF_MODEL);
-      const tool = requirePdfTool((await loadCreatePdfTool())({ config: cfg, agentDir }));
-
-      const result = await tool.execute("t1", {
-        prompt: "summarize",
-        pdf: "/tmp/doc.pdf",
-      });
+      const tool = requirePdfTool(
+        (await loadCreatePdfTool())({ config: withPdfModel(OPENAI_PDF_MODEL), agentDir }),
+      );
+      const result = await tool.execute("t1", { prompt: "summarize", pdf: "/tmp/doc.pdf" });
 
       expect(extractSpy).toHaveBeenCalledTimes(1);
       expect(result.content).toEqual([{ type: "text", text: "fallback summary" }]);
@@ -823,7 +833,7 @@ describe("createPdfTool", () => {
         native: false,
         model: OPENAI_PDF_MODEL,
       });
-      expect(firstCompletionContext()?.systemPrompt).toBeUndefined();
+      expect(firstCompletionContext()?.systemPrompt).toContain("Analyze the provided PDF content");
     });
   });
 
