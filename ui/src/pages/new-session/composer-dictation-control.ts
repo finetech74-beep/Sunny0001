@@ -32,18 +32,27 @@ type NewSessionDictationOptions = {
 export class NewSessionDictationControl {
   private readonly devicePicker: ComposerMicrophonePicker;
   private dictation: ComposerDictationController | null = null;
+  private owner: { key: string } | null = null;
 
   constructor(private readonly options: NewSessionDictationOptions) {
     this.devicePicker = new ComposerMicrophonePicker(options.requestUpdate);
   }
 
   dispose(): void {
+    this.owner = null;
     this.dictation?.dispose();
     this.dictation = null;
     this.devicePicker.dispose();
   }
 
-  render() {
+  render(ownerKey: string) {
+    if (this.owner?.key !== ownerKey) {
+      this.owner = { key: ownerKey };
+      this.dictation?.dispose();
+      this.dictation = null;
+    }
+    const owner = this.owner;
+    const ownsDraft = () => this.owner === owner;
     const client = this.options.getClient();
     const connected = this.options.isConnected() && client !== null;
     const enabled = this.options.canCommit();
@@ -53,9 +62,9 @@ export class NewSessionDictationControl {
       enabled,
       realtimeTalkActive: false,
       onCommit: (transcript: string) => {
-        // Placement can claim the draft while an in-flight dictation request
-        // finishes. Revalidate at commit so the claimed draft stays immutable.
-        if (!this.options.canCommit()) {
+        // Route changes replace draft ownership while finalization is asynchronous.
+        // Object identity keeps even an A -> B -> A transition from accepting A's result.
+        if (!ownsDraft() || !this.options.canCommit()) {
           return;
         }
         this.options.onClearError(t("newSession.dictationHoldToSpeak"));
@@ -65,9 +74,21 @@ export class NewSessionDictationControl {
         }
         this.options.requestUpdate();
       },
-      onError: this.options.onError,
-      onStateChange: this.options.requestUpdate,
-      onTap: () => this.options.onError(t("newSession.dictationHoldToSpeak")),
+      onError: (message: string) => {
+        if (ownsDraft()) {
+          this.options.onError(message);
+        }
+      },
+      onStateChange: () => {
+        if (ownsDraft()) {
+          this.options.requestUpdate();
+        }
+      },
+      onTap: () => {
+        if (ownsDraft()) {
+          this.options.onError(t("newSession.dictationHoldToSpeak"));
+        }
+      },
     };
     this.dictation ??= new ComposerDictationController(dictationOptions);
     this.dictation.update(dictationOptions);

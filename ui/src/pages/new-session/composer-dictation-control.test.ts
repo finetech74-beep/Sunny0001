@@ -7,18 +7,26 @@ const dictationHarness = vi.hoisted(() => ({
     onCommit: (transcript: string) => void;
     onTap: () => void;
   },
+  controllers: [] as Array<{ active: boolean; handlePointerDown: () => void }>,
 }));
 
 vi.mock("../chat/composer-dictation.ts", () => ({
   ComposerDictationController: class {
+    active = false;
+
     constructor(options: { onCommit: (transcript: string) => void; onTap: () => void }) {
       dictationHarness.options = options;
+      dictationHarness.controllers.push(this);
     }
     update(options: { onCommit: (transcript: string) => void; onTap: () => void }) {
       dictationHarness.options = options;
     }
-    dispose() {}
-    handlePointerDown() {}
+    dispose() {
+      this.active = false;
+    }
+    handlePointerDown() {
+      this.active = true;
+    }
   },
 }));
 
@@ -39,6 +47,7 @@ import { NewSessionDictationControl } from "./composer-dictation-control.ts";
 describe("NewSessionDictationControl", () => {
   beforeEach(() => {
     dictationHarness.options = null;
+    dictationHarness.controllers = [];
   });
 
   it("drops a final transcript when cloud placement claims the draft in flight", () => {
@@ -56,7 +65,7 @@ describe("NewSessionDictationControl", () => {
       requestUpdate: vi.fn(),
     });
 
-    control.render();
+    control.render("agent-a");
     canCommit = false;
     dictationHarness.options?.onCommit("spoken task");
 
@@ -82,7 +91,7 @@ describe("NewSessionDictationControl", () => {
       requestUpdate: vi.fn(),
     });
 
-    control.render();
+    control.render("agent-a");
     dictationHarness.options?.onTap();
     const hint = "Hold the microphone to dictate, then release to insert what you said.";
     expect(onError).toHaveBeenCalledWith(hint);
@@ -91,5 +100,37 @@ describe("NewSessionDictationControl", () => {
 
     expect(onClearError).toHaveBeenCalledWith(hint);
     expect(onMessage).toHaveBeenCalledWith("spoken task");
+  });
+
+  it("cancels active dictation and drops its late transcript when the route owner changes", () => {
+    const insertTranscript = vi.fn(() => "route B draft");
+    const onMessage = vi.fn();
+    const control = new NewSessionDictationControl({
+      textarea: { captureSelection: vi.fn(), insertTranscript } as never,
+      getClient: () => ({}) as never,
+      isConnected: () => true,
+      canCommit: () => true,
+      onMessage,
+      onError: vi.fn(),
+      onClearError: vi.fn(),
+      requestUpdate: vi.fn(),
+    });
+
+    control.render("agent-a");
+    const routeAController = dictationHarness.controllers[0];
+    routeAController?.handlePointerDown();
+    const routeACommit = dictationHarness.options?.onCommit;
+
+    control.render("agent-a");
+    expect(dictationHarness.controllers).toHaveLength(1);
+    expect(routeAController?.active).toBe(true);
+
+    control.render("agent-b");
+    routeACommit?.("late route A transcript");
+
+    expect(routeAController?.active).toBe(false);
+    expect(dictationHarness.controllers).toHaveLength(2);
+    expect(insertTranscript).not.toHaveBeenCalled();
+    expect(onMessage).not.toHaveBeenCalled();
   });
 });

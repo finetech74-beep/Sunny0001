@@ -27,7 +27,12 @@ import { ConnectMachineSetupState, renderConnectMachineDialog } from "./connect-
 import { isWorktreeNameValid } from "./create-params.ts";
 import { renderDetailChip, resolveDetailChip } from "./detail-chip.ts";
 import { DraftGatewayState } from "./draft-gateway-state.ts";
-import { restoreDraft, retainDraft } from "./draft-navigation-handoff.ts";
+import {
+  activateDraft,
+  restoreDraft,
+  restoreDraftOwner,
+  retainDraft,
+} from "./draft-navigation-handoff.ts";
 import { DraftPlaceBrowser } from "./draft-place-browser.ts";
 import { DraftPlaceState } from "./draft-place-state.ts";
 import { DraftSubmissionFlow } from "./draft-submission-flow.ts";
@@ -72,6 +77,7 @@ class NewSessionPage extends OpenClawLightDomElement {
   private readonly submission: DraftSubmissionFlow;
   private readonly dictation: NewSessionDictationControl;
   private readonly subscriptions: SubscriptionsController;
+  private readonly flushDraft = () => this.submission.draftPersistence.persistNow();
 
   constructor() {
     super();
@@ -103,7 +109,7 @@ class NewSessionPage extends OpenClawLightDomElement {
         onCloudState: (error) => this.submission.setError(error),
         onPendingCloudReset: () => this.submission.resetPendingCloudWithoutClearingStorage(),
         onRecoveryReady: (gatewayUrl, recoveryScope) =>
-          this.submission.restorePendingCloudRecovery(gatewayUrl, recoveryScope),
+          restoreDraftOwner(this.submission, gatewayUrl, recoveryScope),
         onAdoptAgentDefaults: () =>
           this.place.adoptAgentDefaults({
             preserveSelectedAgent: true,
@@ -235,11 +241,13 @@ class NewSessionPage extends OpenClawLightDomElement {
     super.connectedCallback();
     document.addEventListener("keydown", this, true);
     document.addEventListener("pointerdown", this, true);
+    window.addEventListener("beforeunload", this.flushDraft);
   }
 
   override disconnectedCallback() {
     document.removeEventListener("keydown", this, true);
     document.removeEventListener("pointerdown", this, true);
+    window.removeEventListener("beforeunload", this.flushDraft);
     retainDraft(this.context, this.submission, this.openedFor, this.messageOwnerKey);
     this.subscriptions.clear();
     this.gateway.invalidateDiscovery(
@@ -273,9 +281,7 @@ class NewSessionPage extends OpenClawLightDomElement {
       agentsReady && this.place.agentId ? (this.place.selectedAgent()?.id ?? "") : "",
       this.context?.config.current.cliAgentsEnabled === true && !catalog.isTarget(this.data),
     );
-    const openKey = this.data
-      ? catalog.routeKey(this.data)
-      : catalog.routeKeyFromSearch(window.location.search);
+    const openKey = this.routeOwnerKey();
     const resolvedAgentId = this.data?.agentId ?? "";
     const groupDefaults = catalog.groupDefaultsKey(this.data);
     if (this.openedFor !== openKey) {
@@ -304,6 +310,7 @@ class NewSessionPage extends OpenClawLightDomElement {
       });
     }
     this.place.restorePreferenceSelections();
+    activateDraft(this.submission, openKey);
   }
 
   private invalidateGatewayDiscovery(
@@ -331,6 +338,12 @@ class NewSessionPage extends OpenClawLightDomElement {
     this.browser.close();
     this.connectMachine.close();
     this.place.adoptAgentDefaults();
+  }
+
+  private routeOwnerKey(): string {
+    return this.data
+      ? catalog.routeKey(this.data)
+      : catalog.routeKeyFromSearch(window.location.search);
   }
 
   private setMessage(message: string, ownerKey = catalog.routeKey(this.data)) {
@@ -572,7 +585,7 @@ class NewSessionPage extends OpenClawLightDomElement {
           requestUpdate: () => this.requestUpdate(),
           submitting: this.submission.submitting,
           textareaController: this.submission.composerTextarea,
-          voiceControl: this.dictation.render(),
+          voiceControl: this.dictation.render(this.routeOwnerKey()),
           messageLocked: Boolean(this.submission.pendingCloud.sessionKey),
           terminalAction: this.submission.showStartInTerminal()
             ? {

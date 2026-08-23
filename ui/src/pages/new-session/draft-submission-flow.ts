@@ -1,11 +1,8 @@
 import type {
   ProjectsAddResult,
   SessionPermissionMode,
-  SessionsCatalogStartTerminalResult,
 } from "../../../../packages/gateway-protocol/src/index.js";
 import { selectApplicationSession } from "../../app/agent-selection.ts";
-import type { ApplicationContext, ApplicationNavigationOptions } from "../../app/context.ts";
-import { navigateWithRouteTransition } from "../../app/route-transition.ts";
 import { t } from "../../i18n/index.ts";
 import {
   readSessionMethodAccess,
@@ -17,9 +14,9 @@ import { deleteCloudDraftSession } from "../../lib/sessions/cloud-startup.ts";
 import { sessionNavigationTarget } from "../../lib/sessions/route-navigation.ts";
 import { normalizeAgentId } from "../../lib/sessions/session-key.ts";
 import { isTerminalAvailable } from "../../lib/terminal-availability.ts";
-import { createManagedWorktree } from "../../lib/worktrees/create-worktree.ts";
 import { buildChatApiAttachments, restoreChatApiAttachments } from "../chat/attachment-api.ts";
 import { requiresChatModelSetup } from "../chat/chat-model-setup.ts";
+import { CHAT_COMPOSER_DRAFT_STORAGE_ERROR } from "../chat/composer-persistence.ts";
 import { prepareInitialUserMessageHandoff } from "../chat/initial-turn-handoff.ts";
 import { NewSessionAttachmentDraft } from "./attachment-draft.ts";
 import * as catalog from "./catalog-target.ts";
@@ -31,17 +28,20 @@ import {
   type NewSessionVisibility,
 } from "./create-params.ts";
 import type { DraftGatewayState } from "./draft-gateway-state.ts";
+import { NewSessionDraftPersistence } from "./draft-persistence.ts";
 import type { DraftPlaceState } from "./draft-place-state.ts";
 import type {
   DraftSubmissionCallbacks,
   DraftSubmissionSnapshot,
 } from "./draft-submission-contract.ts";
 import { retainRejectedInitialTurn } from "./rejected-initial-turn.ts";
+import { navigateToStartedSession } from "./started-session-navigation.ts";
 import {
   PAGE_RENDERED_GATES,
   resolveNewSessionSubmitBlock,
   type NewSessionSubmitBlock,
 } from "./submit-gates.ts";
+import { readNewSessionTerminalStartAccess, startNewSessionInTerminal } from "./terminal-start.ts";
 
 export class DraftSubmissionFlow {
   private visibilityValue: NewSessionVisibility = "normal";
@@ -55,6 +55,7 @@ export class DraftSubmissionFlow {
   readonly pendingCloud = new PendingCloudRecoveryState();
   readonly attachmentDraft: NewSessionAttachmentDraft;
   readonly composerTextarea = new NewSessionComposerTextareaController();
+  readonly draftPersistence: NewSessionDraftPersistence;
 
   constructor(
     private readonly gateway: DraftGatewayState,
@@ -62,7 +63,26 @@ export class DraftSubmissionFlow {
     private readonly read: () => DraftSubmissionSnapshot,
     private readonly callbacks: DraftSubmissionCallbacks,
   ) {
-    this.attachmentDraft = new NewSessionAttachmentDraft(callbacks.requestUpdate);
+    this.draftPersistence = new NewSessionDraftPersistence(
+      () => ({
+        message: this.messageValue,
+        attachments: this.attachmentDraft.attachments,
+        incognito: this.visibilityValue === "incognito",
+      }),
+      (message, attachments, resetVisibility) => {
+        this.draftPersistence.noteDraftReplaced();
+        this.messageValue = message;
+        this.attachmentDraft.restore(attachments);
+        this.visibilityValue = resetVisibility ? "normal" : this.visibilityValue;
+      },
+      () => {
+        this.errorValue = CHAT_COMPOSER_DRAFT_STORAGE_ERROR;
+        this.callbacks.requestUpdate();
+      },
+    );
+    this.attachmentDraft = new NewSessionAttachmentDraft(callbacks.requestUpdate, () =>
+      this.draftPersistence.noteUserMutation(),
+    );
   }
 
   get visibility(): NewSessionVisibility {
@@ -91,6 +111,13 @@ export class DraftSubmissionFlow {
 
   setMessage(message: string) {
     this.messageValue = message;
+    this.draftPersistence.noteUserMutation();
+    this.callbacks.requestUpdate();
+  }
+
+  restoreMessage(message: string) {
+    this.draftPersistence.noteDraftReplaced();
+    this.messageValue = message;
     this.callbacks.requestUpdate();
   }
 
@@ -100,8 +127,10 @@ export class DraftSubmissionFlow {
   }
 
   setVisibility(visibility: NewSessionVisibility) {
+    const wasIncognito = this.visibilityValue === "incognito";
+    const publish = this.callbacks.requestUpdate;
     this.visibilityValue = visibility;
-    this.callbacks.requestUpdate();
+    this.draftPersistence.transitionIncognito(wasIncognito, visibility === "incognito", publish);
   }
 
   setError(error: string | null) {
@@ -269,7 +298,11 @@ export class DraftSubmissionFlow {
         submissionSnapshot: () => this.read(),
         requiresModelSetup: () => this.requiresModelSetup(),
         submissionAccess: () => this.submissionAccess(),
-        terminalStartAccess: () => this.terminalStartAccess(),
+        terminalStartAccess: () =>
+          readNewSessionTerminalStartAccess(
+            this.read().context?.gateway.snapshot,
+            this.place.worktree,
+          ),
         cloudProfileForSubmission: () => this.cloudProfileForSubmission(),
         cloudDisabledReason: () => this.cloudDisabledReason(),
         cloudRuntimeUnsupportedReason: () => this.cloudRuntimeUnsupportedReason(),
@@ -336,6 +369,7 @@ export class DraftSubmissionFlow {
       this.pendingCloud.restored = false;
     } else {
       this.clearPendingCloudRecovery();
+      this.draftPersistence.noteDraftReplaced();
       this.messageValue = "";
     }
     this.errorValue = null;
@@ -361,22 +395,6 @@ export class DraftSubmissionFlow {
     }
     this.applyRecoveryDraft(recovery);
     this.callbacks.requestUpdate();
-  }
-
-  private navigateToStartedSession(
-    context: ApplicationContext,
-    options: ApplicationNavigationOptions,
-  ): Promise<void> {
-    // Keep transition code on the lazy new-session path instead of the startup bundle.
-    return navigateWithRouteTransition({
-      document,
-      from: "new-session",
-      to: "chat",
-      prefersReducedMotion:
-        globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false,
-      prepare: () => context.preload("chat", options),
-      navigate: () => context.navigateAndWait("chat", options),
-    }).catch(() => undefined);
   }
 
   async submit() {
@@ -550,6 +568,18 @@ export class DraftSubmissionFlow {
         ) {
           return;
         }
+        await this.draftPersistence.clearSubmittedDraft();
+        if (
+          requestId !== this.submitRequestToken ||
+          !isSubmissionLifecycleCurrent() ||
+          !this.pendingCloud.owns(
+            submissionGatewayUrl,
+            submissionRecoveryScope,
+            recovery.sessionKey,
+          )
+        ) {
+          return;
+        }
         this.pendingCloud.reset();
         this.attachmentDraft.clearAfterSubmit(true);
         selectApplicationSession({
@@ -558,7 +588,7 @@ export class DraftSubmissionFlow {
           sessionKey: result.key,
           agentId: submissionAgentId,
         });
-        await this.navigateToStartedSession(
+        await navigateToStartedSession(
           context,
           sessionNavigationTarget({
             context,
@@ -592,6 +622,10 @@ export class DraftSubmissionFlow {
           { runId: result.initialRun.runId, messageSeq: result.initialRun.messageSeq },
         );
       }
+      await this.draftPersistence.clearSubmittedDraft();
+      if (requestId !== this.submitRequestToken) {
+        return;
+      }
       this.attachmentDraft.clearAfterSubmit(!handedOffAttachments);
       if (requestId !== this.submitRequestToken) {
         return;
@@ -602,7 +636,7 @@ export class DraftSubmissionFlow {
         sessionKey: result.key,
         agentId: submissionAgentId,
       });
-      await this.navigateToStartedSession(
+      await navigateToStartedSession(
         context,
         sessionNavigationTarget({
           context,
@@ -642,32 +676,29 @@ export class DraftSubmissionFlow {
     this.callbacks.closeTransientUi();
     this.callbacks.requestUpdate();
     try {
-      let cwd = this.place.folder.trim() || this.place.workspacePath();
-      if (this.place.worktree) {
-        const created = await createManagedWorktree(client, {
-          repoRoot: cwd,
-          name: this.place.worktreeName,
-          baseRef: this.place.baseRef,
-        });
-        if (requestId !== this.submitRequestToken || this.gateway.client !== client) {
-          return;
-        }
-        cwd = created.path;
-      }
-      const result = await client.request<SessionsCatalogStartTerminalResult>(
-        "sessions.catalog.startTerminal",
+      const result = await startNewSessionInTerminal(
+        client,
         {
           catalogId,
-          ...(this.place.execNode ? { hostId: `node:${this.place.execNode}` } : {}),
           agentId,
-          cwd,
-          ...(initialMessage ? { initialMessage } : {}),
+          cwd: this.place.folder.trim() || this.place.workspacePath(),
+          execNode: this.place.execNode,
+          initialMessage,
+          worktree: this.place.worktree,
+          worktreeName: this.place.worktreeName,
+          baseRef: this.place.baseRef,
         },
+        () => requestId === this.submitRequestToken && this.gateway.client === client,
       );
+      if (!result || requestId !== this.submitRequestToken || this.gateway.client !== client) {
+        return;
+      }
+      await this.draftPersistence.clearSubmittedDraft();
       if (requestId !== this.submitRequestToken || this.gateway.client !== client) {
         return;
       }
       this.messageValue = "";
+      this.attachmentDraft.clearAfterSubmit(true);
       openTerminalSessionInTerminal(result.sessionId);
     } catch (error) {
       if (requestId === this.submitRequestToken && this.gateway.client === client) {
@@ -682,23 +713,9 @@ export class DraftSubmissionFlow {
   }
 
   disconnect() {
+    this.draftPersistence.disconnect();
     this.attachmentDraft.reset({ release: true });
     this.composerTextarea.disconnect();
-  }
-
-  private terminalStartAccess(): SessionMethodAccess {
-    const gateway = this.read().context?.gateway.snapshot;
-    const terminalAccess = readSessionMethodAccess(gateway, {
-      method: "sessions.catalog.startTerminal",
-      requiredScope: "operator.admin",
-    });
-    if (!terminalAccess.allowed || !this.place.worktree) {
-      return terminalAccess;
-    }
-    return readSessionMethodAccess(gateway, {
-      method: "worktrees.create",
-      requiredScope: "operator.admin",
-    });
   }
 
   private cloudProfileForSubmission(): string {
@@ -724,6 +741,7 @@ export class DraftSubmissionFlow {
     });
     this.visibilityValue = recovery.createParams?.incognito === true ? "incognito" : "normal";
     this.messageValue = recovery.message;
-    this.attachmentDraft.replace(restoreChatApiAttachments(recovery.attachments));
+    this.draftPersistence.noteDraftReplaced();
+    this.attachmentDraft.restore(restoreChatApiAttachments(recovery.attachments));
   }
 }

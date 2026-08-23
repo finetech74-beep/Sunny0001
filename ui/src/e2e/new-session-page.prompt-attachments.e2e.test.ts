@@ -665,7 +665,6 @@ suite.define(() => {
 
       await navigate("new-session");
       await composer.waitFor();
-      await pastePng(composer);
       await page.getByRole("img", { name: "pixel.png" }).waitFor();
       await navigate("chat");
       await page.waitForURL((url) => url.pathname.endsWith("/chat"));
