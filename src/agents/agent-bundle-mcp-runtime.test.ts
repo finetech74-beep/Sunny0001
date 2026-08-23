@@ -13,6 +13,7 @@ import {
   makeTempDir,
   useAutoCleanupTempDirTracker,
 } from "../../test/helpers/temp-dir.js";
+import * as logger from "../logger.js";
 import { createCombinedSessionMcpRuntime } from "./agent-bundle-mcp-combined.js";
 import {
   completeDeferredSessionMcpRuntimeRetirement,
@@ -5157,6 +5158,91 @@ describe("requester-scoped MCP connection resolution", () => {
 });
 
 describe("disposeSession timeout", () => {
+  it(
+    "captures split UTF-8 stderr emitted while the MCP server shuts down",
+    { timeout: 15_000 },
+    async () => {
+      const logSpy = vi.spyOn(logger, "logDebug").mockImplementation(() => {});
+      const tempDir = tempDirTracker.make("bundle-mcp-dispose-stderr-");
+      const serverPath = path.join(tempDir, "shutdown-diagnostics.mjs");
+
+      await writeExecutable(
+        serverPath,
+        `#!/usr/bin/env node
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\\n");
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  while (true) {
+    const newline = buffer.indexOf("\\n");
+    if (newline < 0) return;
+    const line = buffer.slice(0, newline).replace(/\\r$/, "");
+    buffer = buffer.slice(newline + 1);
+    if (!line.trim()) continue;
+    const message = JSON.parse(line);
+    if (message.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          protocolVersion: message.params?.protocolVersion ?? "2025-03-26",
+          capabilities: { tools: {} },
+          serverInfo: { name: "shutdown-diagnostics", version: "1.0.0" },
+        },
+      });
+    } else if (message.method === "tools/list") {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          tools: [{ name: "probe", description: "probe", inputSchema: { type: "object" } }],
+        },
+      });
+    }
+  }
+});
+
+process.stdin.on("end", () => {
+  const diagnostic = Buffer.from("teardown 你好", "utf8");
+  const splitAt = Buffer.byteLength("teardown ") + 1;
+  process.stderr.write(diagnostic.subarray(0, splitAt));
+  setTimeout(() => process.stderr.end(diagnostic.subarray(splitAt)), 10);
+});`,
+      );
+
+      const runtime = await getOrCreateSessionMcpRuntime({
+        sessionId: "session-dispose-stderr",
+        sessionKey: "agent:test:session-dispose-stderr",
+        workspaceDir: tempDir,
+        cfg: {
+          mcp: {
+            servers: {
+              shutdownDiagnostics: {
+                command: process.execPath,
+                args: [serverPath],
+              },
+            },
+          },
+        },
+      });
+
+      try {
+        const catalog = await runtime.getCatalog();
+        expect(catalog.tools).toHaveLength(1);
+
+        await runtime.dispose();
+
+        expect(logSpy).toHaveBeenCalledWith("bundle-mcp:shutdownDiagnostics: teardown 你好");
+      } finally {
+        logSpy.mockRestore();
+      }
+    },
+  );
+
   it(
     "force-closes transport and client when terminateSession hangs past the timeout",
     { timeout: 15_000 },

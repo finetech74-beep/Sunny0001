@@ -223,6 +223,57 @@ describe("node host MCP manager", () => {
     expect(docs.close).toHaveBeenCalledOnce();
   });
 
+  it("keeps stderr attached until normal client shutdown completes", async () => {
+    let releaseClose: (() => void) | undefined;
+    const closeGate = new Promise<void>((resolve) => {
+      releaseClose = resolve;
+    });
+    const order: string[] = [];
+    const client = createClient({ tools: [tool("search")] });
+    client.close.mockImplementation(async () => {
+      order.push("close-start");
+      await closeGate;
+      order.push("close-end");
+    });
+    const detachStderr = vi.fn(() => order.push("detach"));
+    const manager = await startNodeHostMcpManager(
+      { docs: { command: "docs" } },
+      {
+        createClient: () => client,
+        resolveTransport: () => ({ ...transport, detachStderr }),
+        warn: vi.fn(),
+      },
+    );
+
+    const closing = manager.close();
+    await vi.waitFor(() => expect(client.close).toHaveBeenCalledOnce());
+    expect(detachStderr).not.toHaveBeenCalled();
+
+    releaseClose?.();
+    await closing;
+    expect(order).toEqual(["close-start", "close-end", "detach"]);
+  });
+
+  it("keeps stderr attached while a failed startup closes its client", async () => {
+    const order: string[] = [];
+    const client = createClient({ connectError: new Error("boom") });
+    client.close.mockImplementation(async () => {
+      order.push("close");
+    });
+    const detachStderr = vi.fn(() => order.push("detach"));
+
+    await startNodeHostMcpManager(
+      { broken: { command: "broken" } },
+      {
+        createClient: () => client,
+        resolveTransport: () => ({ ...transport, detachStderr }),
+        warn: vi.fn(),
+      },
+    );
+
+    expect(order).toEqual(["close", "detach"]);
+  });
+
   it("sanitizes and deterministically deduplicates descriptor names", async () => {
     const manager = await startManagerWithTools([
       { serverName: "123 docs", tools: [tool("find.item"), tool("find-item")] },
