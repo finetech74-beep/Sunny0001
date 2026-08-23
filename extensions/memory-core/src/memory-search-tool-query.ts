@@ -78,6 +78,7 @@ export async function executeMemorySearchToolQuery(params: {
           : query.defaultSources
         : undefined);
 
+  let dirtyAtQuery = active.manager.status().dirty ?? false;
   const searchOnce = async () => {
     const allowedSources = searchSources ? new Set(searchSources) : undefined;
     const searchesSessions = searchSources?.includes("sessions") === true;
@@ -117,10 +118,16 @@ export async function executeMemorySearchToolQuery(params: {
       throw error;
     }
     active = refreshed;
+    // Re-capture dirty for the refreshed manager so the staleness signal
+    // reflects the manager that actually serviced this query.
+    dirtyAtQuery = active.manager.status().dirty ?? false;
     searched = await searchOnce();
   }
 
-  const status = active.manager.status();
+  // Sample dirty at query time, not after the fire-and-forget search sync may
+  // have cleared it. This preserves the stale warning for results read from a
+  // pre-refresh index.
+  const status = { ...active.manager.status(), dirty: dirtyAtQuery };
   const indexIdentity = asNullableRecord(asNullableRecord(status.custom)?.indexIdentity);
   const pausedIndexIdentityReason =
     indexIdentity?.status === "mismatched" || indexIdentity?.status === "missing"

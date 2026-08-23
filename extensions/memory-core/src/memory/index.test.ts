@@ -1318,10 +1318,17 @@ describe("memory index", () => {
         reason: "index metadata is missing",
       });
 
-      const results = await nextManager.search("alpha");
+      // The search-triggered sync is fire-and-forget; the first search triggers
+      // the background metadata rebuild. Wait for it to settle before asserting
+      // post-sync state and re-searching for up-to-date results.
+      await nextManager.search("alpha");
 
-      expect(nextManager.status().dirty).toBe(false);
+      await vi.waitFor(() => {
+        expect(nextManager.status().dirty).toBe(false);
+      });
       expect(nextManager.status().custom?.indexIdentity).toEqual({ status: "valid" });
+
+      const results = await nextManager.search("alpha");
       expect(results.some((result) => result.path.endsWith("memory/2026-01-12.md"))).toBe(false);
       expect(results.some((result) => result.path.endsWith("memory/2026-01-13.md"))).toBe(true);
     } finally {

@@ -9,17 +9,10 @@ export async function startAsyncSearchSync(params: {
   if (!params.enabled || (!params.dirty && !params.sessionsDirty)) {
     return;
   }
-  if (params.sessionsDirty && !params.dirty) {
-    // Session reconciliation can enumerate and parse a large transcript corpus. Keep
-    // the existing sync admission/close ownership while letting indexed searches proceed.
-    void params.sync({ reason: "search" }).catch(params.onError);
-    return;
-  }
-  try {
-    await params.sync({ reason: "search" });
-  } catch (err: unknown) {
-    params.onError(err);
-  }
+  // Search-triggered sync is background maintenance that refreshes the existing
+  // index for subsequent searches. It must not block the bounded tool deadline;
+  // a forced bootstrap sync already handles the empty-index case before this point.
+  void params.sync({ reason: "search" }).catch(params.onError);
 }
 
 export async function awaitPendingManagerWork(params: {
