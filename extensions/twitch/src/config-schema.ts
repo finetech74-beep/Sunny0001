@@ -20,6 +20,8 @@ const TwitchAccountShape = {
   enabled: z.boolean().optional(),
   /** Allow channel-initiated configuration writes */
   configWrites: z.boolean().optional(),
+  /** Group/channel transcript window; see docs/gateway/config-channels.md. */
+  historyLimit: z.number().int().min(0).optional(),
   /** Allowlist of Twitch user IDs who can interact with the bot (use IDs for safety, not usernames) */
   allowFrom: z.array(z.string()).optional(),
   /** Roles allowed to interact with the bot (e.g., ["moderator", "vip", "subscriber"]) */
@@ -52,6 +54,9 @@ const TwitchConfigBaseShape = {
   configWrites: z.boolean().optional(),
   markdown: MarkdownConfigSchema.optional(),
   defaultAccount: z.string().optional(),
+  // Both union branches are closed, so the root override has to live in the
+  // shared base or a multi-account config rejects `channels.twitch.historyLimit`.
+  historyLimit: z.number().int().min(0).optional(),
 };
 
 /**
