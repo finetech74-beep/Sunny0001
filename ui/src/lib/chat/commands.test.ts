@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   buildFallbackSlashCommands,
   buildSlashCommandsFromEntries,
+  findInlineSlashCompletion,
   getRemoteCommandEntries,
   getSkillCommandCompletions,
   getSlashCommandCompletions,
@@ -16,6 +17,67 @@ import {
 
 afterEach(() => {
   replaceSlashCommands(buildFallbackSlashCommands());
+});
+
+describe("findInlineSlashCompletion", () => {
+  it("finds slash tokens at the start or in normal prose", () => {
+    expect(findInlineSlashCompletion("/thi")).toEqual({
+      query: "thi",
+      start: 0,
+      end: 4,
+      inline: false,
+    });
+    expect(findInlineSlashCompletion("Please use /wea")).toEqual({
+      query: "wea",
+      start: 11,
+      end: 15,
+      inline: true,
+    });
+  });
+
+  it("uses the caret and replaces the complete token", () => {
+    expect(findInlineSlashCompletion("Use /weather tomorrow", 8)).toEqual({
+      query: "wea",
+      start: 4,
+      end: 12,
+      inline: true,
+    });
+    expect(findInlineSlashCompletion("/thinking please", 4)).toEqual({
+      query: "thi",
+      start: 0,
+      end: 9,
+      inline: true,
+    });
+  });
+
+  it("ignores URLs, paths, and escaped double slashes", () => {
+    expect(findInlineSlashCompletion("https://example.com/wea")).toBeNull();
+    expect(findInlineSlashCompletion("Open tmp/wea")).toBeNull();
+    expect(findInlineSlashCompletion("Use //wea")).toBeNull();
+  });
+
+  it("limits inline suggestions to safe directives and visible skills", () => {
+    applyRemoteEntries([
+      {
+        name: "weather",
+        textAliases: ["/weather"],
+        description: "Weather skill",
+        source: "skill",
+        skillModelVisible: true,
+        scope: "text",
+        acceptsArgs: true,
+      },
+    ]);
+    expect(
+      getSlashCommandCompletions("weather", { inlineOnly: true }).map((entry) => entry.name),
+    ).toEqual(["weather"]);
+    expect(getSlashCommandCompletions("reset", { inlineOnly: true })).toEqual([]);
+    expect(getSlashCommandCompletions("elevated", { inlineOnly: true })).toEqual([]);
+    expect(getSlashCommandCompletions("exec", { inlineOnly: true })).toEqual([]);
+    expect(
+      getSlashCommandCompletions("think", { inlineOnly: true }).map((entry) => entry.name),
+    ).toContain("think");
+  });
 });
 
 const requireRecord = createRequireRecord("record", "expected-label-object");

@@ -4,6 +4,7 @@ import { restoreHistoryCaret, scrollActiveMenuOptionIntoView } from "./chat-comp
 import { handleSkillMenuKeydown, type SkillMenuHost } from "./chat-composer-skill-menu.ts";
 import {
   getActiveSlashMenuOptionId,
+  handleInlineSlashArgKeyDown,
   resetSlashMenuState,
   selectSlashArg,
   selectSlashCommand,
@@ -91,6 +92,10 @@ export function createComposerKeyDownHandler({
     }
 
     if (props.connected && handleSkillMenuKeydown(event, state, skillMenuHost, requestUpdate)) {
+      return;
+    }
+
+    if (props.connected && handleInlineSlashArgKeyDown(event, props, requestUpdate, sendShortcut)) {
       return;
     }
 

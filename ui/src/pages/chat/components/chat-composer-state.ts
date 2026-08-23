@@ -9,6 +9,7 @@ import type { ChatComposerProps, ChatComposerState } from "./chat-composer-types
 
 function createChatComposerState(): ChatComposerState {
   return {
+    slashCommandDispatchConnected: false,
     slashMenuOpen: false,
     slashMenuItems: [],
     slashMenuIndex: 0,
@@ -16,6 +17,7 @@ function createChatComposerState(): ChatComposerState {
     slashMenuCommand: null,
     slashMenuArgItems: [],
     slashCommandRefreshPending: false,
+    slashMenuCompletion: null,
     skillMenuOpen: false,
     skillMenuItems: [],
     skillMenuIndex: 0,
