@@ -1,11 +1,20 @@
 const RFB_3_8_VERSION = Buffer.from("RFB 003.008\n", "ascii");
 const MAX_PENDING_BYTES = 64 * 1024;
 
-type RfbClientPhase = "version" | "security" | "authResponse" | "clientInit" | "messages";
+type RfbClientPhase =
+  | "version"
+  | "security"
+  | "authResponse"
+  | "ardAuthResponse"
+  | "clientInit"
+  | "messages";
 const FIXED_PHASE_LENGTHS: Record<Exclude<RfbClientPhase, "messages">, number> = {
   version: RFB_3_8_VERSION.length,
   security: 1,
   authResponse: 16,
+  // Apple Remote Desktop sends 128 encrypted credential bytes followed by
+  // the 128-byte Diffie-Hellman public key advertised by macOS Screen Sharing.
+  ardAuthResponse: 256,
   clientInit: 1,
 };
 
@@ -44,7 +53,9 @@ export function createRfbClientMessageFilter(
       case 4:
         return 8;
       case 5:
-        return 6;
+        // noVNC's extended pointer event sets the marker bit in the button mask
+        // and appends one byte for buttons 8-15.
+        return pending.length < 2 ? 2 : (pending[1] & 0x80) !== 0 ? 7 : 6;
       case 6:
         // noVNC marks extended clipboard payloads with a negative signed length.
         return pending.length < 8 ? 8 : 8 + Math.abs(pending.readInt32BE(4));
@@ -53,6 +64,12 @@ export function createRfbClientMessageFilter(
       case 248:
         // ClientFence's payload length byte follows its 8-byte fixed header.
         return pending.length < 9 ? 9 : 9 + pending.readUInt8(8);
+      case 251:
+        // SetDesktopSize has one fixed 16-byte screen record in noVNC.
+        return 24;
+      case 255:
+        // QEMU extended key event: type, subtype, down flag, keysym, keycode.
+        return 12;
       default:
         return `unsupported RFB client message type ${pending[0]}`;
     }
@@ -72,10 +89,12 @@ export function createRfbClientMessageFilter(
         phase = "clientInit";
       } else if (securityType === 2) {
         phase = "authResponse";
+      } else if (securityType === 30) {
+        phase = "ardAuthResponse";
       } else {
         return `unsupported RFB security type ${securityType}`;
       }
-    } else if (phase === "authResponse") {
+    } else if (phase === "authResponse" || phase === "ardAuthResponse") {
       forwarded.push(pending);
       phase = "clientInit";
     } else if (phase === "clientInit") {

@@ -16,6 +16,15 @@ function vncAuthHandshake(): Buffer {
   ]);
 }
 
+function ardAuthHandshake(): Buffer {
+  return Buffer.concat([
+    VERSION,
+    Buffer.from([30]),
+    Buffer.from(Array.from({ length: 256 }, (_, index) => index % 256)),
+    Buffer.from([1]),
+  ]);
+}
+
 function enterMessagePhase() {
   const filter = createRfbClientMessageFilter();
   expect(filter.filter(noneHandshake())).toEqual({ forward: noneHandshake() });
@@ -26,9 +35,23 @@ describe("RFB view-only client message filter", () => {
   it.each([
     ["None", noneHandshake()],
     ["VncAuth", vncAuthHandshake()],
+    ["ARD", ardAuthHandshake()],
   ])("forwards a complete %s handshake byte-identically", (_name, handshake) => {
     const filter = createRfbClientMessageFilter();
     expect(filter.filter(handshake)).toEqual({ forward: handshake });
+  });
+
+  it("buffers a fragmented ARD authentication response before ClientInit", () => {
+    const filter = createRfbClientMessageFilter();
+    const auth = ardAuthHandshake();
+
+    expect(filter.filter(auth.subarray(0, 100))).toEqual({
+      forward: auth.subarray(0, VERSION.length + 1),
+    });
+    expect(filter.filter(auth.subarray(100, 240))).toEqual({ forward: Buffer.alloc(0) });
+    expect(filter.filter(auth.subarray(240))).toEqual({
+      forward: auth.subarray(VERSION.length + 1),
+    });
   });
 
   it.each([
@@ -81,15 +104,23 @@ describe("RFB view-only client message filter", () => {
     const framebufferUpdateRequest = Buffer.from([3, 1, 0, 0, 0, 0, 0, 64, 0, 64]);
     const keyEvent = Buffer.from([4, 1, 0, 0, 0, 0, 0, 65]);
     const pointerEvent = Buffer.from([5, 1, 0, 10, 0, 20]);
+    const extendedPointerEvent = Buffer.from([5, 0x80, 0, 10, 0, 20, 1]);
     const cutText = Buffer.concat([Buffer.from([6, 0, 0, 0, 0, 0, 0, 3]), Buffer.from("abc")]);
+    const setDesktopSize = Buffer.alloc(24);
+    setDesktopSize[0] = 251;
+    const extendedKeyEvent = Buffer.alloc(12);
+    extendedKeyEvent[0] = 255;
 
     const result = filter.filter(
       Buffer.concat([
         keyEvent,
         setPixelFormat,
         pointerEvent,
+        extendedPointerEvent,
         setEncodings,
         cutText,
+        setDesktopSize,
+        extendedKeyEvent,
         framebufferUpdateRequest,
       ]),
     );
@@ -187,8 +218,8 @@ describe("RFB view-only client message filter", () => {
 
   it("fails closed on unknown message types", () => {
     const filter = enterMessagePhase();
-    expect(filter.filter(Buffer.from([255]))).toEqual({
-      error: "unsupported RFB client message type 255",
+    expect(filter.filter(Buffer.from([254]))).toEqual({
+      error: "unsupported RFB client message type 254",
     });
   });
 
