@@ -85,6 +85,7 @@ export async function runHostedChannelSetup(
   prompter: WizardPrompter,
   beforePersistentApply: (runtime: RuntimeEnv) => Promise<void>,
   runtime?: RuntimeEnv,
+  signal?: AbortSignal,
 ): Promise<HostedSetupCompletion> {
   const { createChannelSetupTransaction, setupChannels } =
     await import("../commands/onboard-channels.js");
@@ -108,7 +109,9 @@ export async function runHostedChannelSetup(
           quickstartDefaults: true,
           skipDmPolicyPrompt: true,
           skipConfirm: true,
+          beforeExternalEffect: async () => await beforePersistentApply(setupRuntime),
           beforePersistentEffect: async () => await beforePersistentApply(setupRuntime),
+          ...(signal ? { signal } : {}),
           onPostWriteHook: (hook) => channelSetup.onPostWriteHook(hook),
         }),
         afterWrite: async (committedConfig) => {
