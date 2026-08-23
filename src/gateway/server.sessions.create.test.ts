@@ -772,6 +772,30 @@ test("createGatewaySession rejects explicit and key-derived unconfigured creatio
   expect(prepareLifecycle).not.toHaveBeenCalled();
 });
 
+test("createGatewaySession rejects a permission mode without a prepared session root", async () => {
+  await createSessionStoreDir();
+  try {
+    const { createGatewaySession } = await import("./session-create-service.js");
+
+    await expect(
+      createGatewaySession({
+        cfg: getRuntimeConfig(),
+        agentId: "main",
+        commandSource: "test",
+        permissionMode: "guarded",
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: "INVALID_REQUEST",
+        message: "permission mode requires a session root; choose Default or a rooted session",
+      },
+    });
+  } finally {
+    closeOpenClawAgentDatabasesForTest();
+  }
+});
+
 test("createGatewaySession rechecks admin scope after incognito inheritance resolves", async () => {
   await createSessionStoreDir();
   try {

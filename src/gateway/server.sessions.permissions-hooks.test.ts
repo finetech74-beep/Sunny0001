@@ -278,6 +278,61 @@ test("session:patch hook does not fire after scope rejection", async () => {
   ws.close();
 });
 
+test("sessions.patch rejects rootless permission modes and preserves Default recovery", async () => {
+  const { storePath } = await createSessionStoreDir();
+  const sessionKey = "agent:main:main";
+  await writeSessionStore({
+    entries: {
+      main: sessionStoreEntry("sess-rootless-permission", { label: "original-label" }),
+    },
+  });
+  sessionHookMocks.triggerInternalHook.mockClear();
+
+  const ws = await openPermissionClient({
+    id: GATEWAY_CLIENT_IDS.WEBCHAT_UI,
+    mode: GATEWAY_CLIENT_MODES.UI,
+    scopes: ["operator.admin"],
+  });
+
+  const rejected = await rpcReq(ws, "sessions.patch", {
+    key: sessionKey,
+    label: "should-not-persist",
+    permissionMode: "full",
+  });
+
+  expect(rejected).toMatchObject({
+    ok: false,
+    error: {
+      code: "INVALID_REQUEST",
+      message: "permission mode requires a session root; choose Default or a rooted session",
+    },
+  });
+  expect(loadSessionEntry({ sessionKey, storePath })).toMatchObject({
+    label: "original-label",
+    sessionId: "sess-rootless-permission",
+  });
+  expect(loadSessionEntry({ sessionKey, storePath })).not.toHaveProperty("permissionMode");
+  expect(sessionHookMocks.triggerInternalHook).not.toHaveBeenCalled();
+
+  await upsertSessionEntryCore(
+    { sessionKey, storePath },
+    sessionStoreEntry("sess-rootless-permission", {
+      label: "original-label",
+      permissionMode: "full",
+    }),
+  );
+  const recovered = await rpcReq(ws, "sessions.patch", {
+    key: sessionKey,
+    permissionMode: null,
+  });
+
+  expect(recovered.ok).toBe(true);
+  expect(loadSessionEntry({ sessionKey, storePath })).not.toHaveProperty("permissionMode");
+  expect(sessionHookMocks.triggerInternalHook).toHaveBeenCalledTimes(1);
+
+  ws.close();
+});
+
 test("session:patch hook only fires after successful patch", async () => {
   const dir = makeTempDir(permHookTempDirs, "openclaw-sessions-success-hook-");
   const storePath = path.join(dir, "sessions.json");

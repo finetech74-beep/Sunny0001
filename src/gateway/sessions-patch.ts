@@ -168,6 +168,8 @@ function normalizeSessionToolOverrides(
 export async function projectSessionsPatchEntry(params: {
   cfg: OpenClawConfig;
   existingEntry?: SessionEntry;
+  /** Canonical root prepared by session creation before mode projection. */
+  preparedSessionRoot?: string;
   isLabelInUse: (label: string) => boolean;
   storeKey: string;
   agentId?: string;
@@ -259,6 +261,9 @@ export async function projectSessionsPatchEntry(params: {
         sessionId: randomUUID(),
         updatedAt: Math.max(existing?.updatedAt ?? 0, now),
       };
+  if (params.preparedSessionRoot) {
+    next.sessionRoot = params.preparedSessionRoot;
+  }
   if (existing && !existing.sessionId) {
     delete next.label;
     delete next.category;
@@ -569,12 +574,12 @@ export async function projectSessionsPatchEntry(params: {
       next.execNode = trimmed;
     }
   }
-  if ("permissionMode" in patch) {
-    if (patch.permissionMode === null) {
-      delete next.permissionMode;
-    } else if (patch.permissionMode !== undefined) {
-      next.permissionMode = patch.permissionMode;
-    }
+  if (patch.permissionMode === null) {
+    delete next.permissionMode;
+  } else if (patch.permissionMode && !next.sessionRoot) {
+    return invalid("permission mode requires a session root; choose Default or a rooted session");
+  } else if (patch.permissionMode) {
+    next.permissionMode = patch.permissionMode;
   }
   if ("model" in patch) {
     const agentModelFallback = isAgentSessionModelPatchOrigin()

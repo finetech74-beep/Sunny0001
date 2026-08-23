@@ -1655,6 +1655,24 @@ describe("gateway sessions patch", () => {
     expect(cleared.sessionRoot).toBe("/workspace/project");
   });
 
+  test.each(["read-only", "guarded", "workspace", "full"] as const)(
+    "rejects %s permission mode when the session has no recorded root",
+    async (permissionMode) => {
+      const store = mainStoreEntry({});
+
+      const result = await runPatch({
+        store,
+        patch: { key: MAIN_SESSION_KEY, permissionMode },
+      });
+
+      expectPatchError(
+        result,
+        "permission mode requires a session root; choose Default or a rooted session",
+      );
+      expect(store[MAIN_SESSION_KEY]?.permissionMode).toBeUndefined();
+    },
+  );
+
   test("clears a node cwd when changing or clearing the node binding", async () => {
     const store = mainStoreEntry({
       execHost: "node",
