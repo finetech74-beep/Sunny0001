@@ -81,6 +81,7 @@ export function createMatrixReplyDispatcher(config: {
   const hasRepliedRef = { value: false };
   let finalReplyDeliveryFailed = false;
   let nonFinalReplyDeliveryFailed = false;
+  let latestReasoningStreamText = "";
   const beginNextBlockDraft = () => {
     // Each block owns a new draft generation; prior retained/consumed state must not
     // suppress settlement or cleanup for the next provider-visible event.
@@ -489,6 +490,19 @@ export function createMatrixReplyDispatcher(config: {
         beginNextBlockDraft();
       }
       runtime.error?.(`matrix ${info.kind} reply failed: ${String(err)}`);
+    },
+    onReasoningStream: (payload: { text?: string }) => {
+      latestReasoningStreamText = normalizeOptionalString(payload.text) ?? "";
+      return false;
+    },
+    onReasoningEnd: async () => {
+      const text = latestReasoningStreamText;
+      latestReasoningStreamText = "";
+      if (!text) {
+        return false;
+      }
+      await dispatcherOptions.deliver({ text, isReasoning: true }, { kind: "block" });
+      return true;
     },
     onReplyStart: typingCallbacks.onReplyStart,
     onIdle: typingCallbacks.onIdle,

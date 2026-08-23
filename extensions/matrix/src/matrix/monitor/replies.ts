@@ -1,3 +1,4 @@
+import { formatReasoningMessage } from "openclaw/plugin-sdk/agent-runtime";
 // Matrix plugin module implements replies behavior.
 import {
   createChannelPartialDeliveryError,
@@ -13,6 +14,7 @@ import { stripReasoningTagsFromText } from "openclaw/plugin-sdk/text-chunking";
 import { getMatrixRuntime } from "../../runtime.js";
 import type { MatrixClient } from "../sdk.js";
 import { chunkMatrixText, sendMessageMatrix } from "../send.js";
+import { MsgType } from "../send/types.js";
 import type { MatrixSendResult } from "../send/types.js";
 import type { MarkdownTableMode, OpenClawConfig, ReplyPayload, RuntimeEnv } from "./runtime-api.js";
 
@@ -92,6 +94,14 @@ function createMatrixReplyDeliveryResult(
   };
 }
 
+function resolveMatrixReasoningReplyText(text?: string): string | undefined {
+  const raw = typeof text === "string" ? text.trim() : "";
+  const reasoningPrefix = "Reasoning:\n";
+  const body = raw.startsWith(reasoningPrefix) ? raw.slice(reasoningPrefix.length).trim() : raw;
+  const formatted = formatReasoningMessage(body);
+  return formatted || undefined;
+}
+
 function resolveVisibleMatrixReplyText(text?: string): string | undefined {
   if (typeof text !== "string") {
     return undefined;
@@ -139,9 +149,12 @@ export async function deliverMatrixReplies(params: {
   const acceptedResults: MatrixSendResult[] = [];
   try {
     for (const reply of params.replies) {
-      const visibleText = resolveVisibleMatrixReplyText(reply.text);
+      const isReasoningPayload = reply.isReasoning === true;
+      const visibleText = isReasoningPayload
+        ? resolveMatrixReasoningReplyText(reply.text)
+        : resolveVisibleMatrixReplyText(reply.text);
       const hasMedia = Boolean(reply?.mediaUrl) || (reply?.mediaUrls?.length ?? 0) > 0;
-      if (reply.isReasoning === true || (!hasMedia && reply.text && visibleText === undefined)) {
+      if (!isReasoningPayload && !hasMedia && reply.text && visibleText === undefined) {
         logVerbose("matrix reply suppressed as reasoning-only");
         continue;
       }
@@ -194,6 +207,7 @@ export async function deliverMatrixReplies(params: {
             replyToId: replyToIdForReply,
             threadId: params.threadId,
             accountId: params.accountId,
+            ...(isReasoningPayload ? { msgtype: MsgType.Notice } : {}),
             onDeliveryResult,
           });
         }
