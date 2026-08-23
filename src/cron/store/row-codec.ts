@@ -6,6 +6,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import { executeSqliteQuerySync } from "../../infra/kysely-sync.js";
 import { normalizeOptionalAccountId } from "../../routing/account-id.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
+import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
 import { normalizeCronJobIdentityFields } from "../normalize-job-identity.js";
 import { normalizeCronJobInput } from "../normalize.js";
 import { getInvalidPersistedCronJobReason } from "../persisted-shape.js";
@@ -401,6 +402,20 @@ function incrementCronStoreEpoch(db: DatabaseSync, storeKey: string): void {
   );
 }
 
+export function readCronStoreEpoch(db: DatabaseSync, storeKey: string): number {
+  if (!tableExists(db, "cron_store_epochs")) {
+    return 0;
+  }
+  const row = executeSqliteQuerySync(
+    db,
+    getCronStoreKysely(db)
+      .selectFrom("cron_store_epochs")
+      .select("store_epoch")
+      .where("store_key", "=", storeKey),
+  ).rows[0];
+  return row?.store_epoch ?? 0;
+}
+
 /** Materializes retired ownership; the caller's transaction commits row and epoch updates together. */
 export function materializeCronRowAgentOwners(
   db: DatabaseSync,
@@ -482,6 +497,7 @@ export function deleteStaleCronJobFamilyRows(
         .where("store_key", "=", row.store_key)
         .where("job_id", "=", row.job_id),
     );
+    incrementCronStoreEpoch(db, row.store_key);
   }
   return staleRows.length;
 }
@@ -517,6 +533,7 @@ export function replaceCronRows(
         .where("store_key", "=", storeKey)
         .where("job_id", "=", row.job_id),
     );
+    incrementCronStoreEpoch(db, storeKey);
   }
   return normalizedJobs;
 }
@@ -540,6 +557,7 @@ export function upsertCronJobRow(
       .values(values)
       .onConflict((conflict) => conflict.columns(["store_key", "job_id"]).doUpdateSet(values)),
   );
+  incrementCronStoreEpoch(db, storeKey);
   return normalized;
 }
 
@@ -562,6 +580,7 @@ export function deleteCronJobRowInDatabase(
       .where("store_key", "=", storeKey)
       .where("job_id", "=", jobId),
   );
+  incrementCronStoreEpoch(db, storeKey);
 }
 
 /** Updates only mutable runtime columns without rewriting full job config JSON. */
@@ -584,6 +603,9 @@ export function updateCronRuntimeRows(
         .where("store_key", "=", storeKey)
         .where("job_id", "=", job.id),
     );
+  }
+  if (store.jobs.length > 0) {
+    incrementCronStoreEpoch(db, storeKey);
   }
 }
 
