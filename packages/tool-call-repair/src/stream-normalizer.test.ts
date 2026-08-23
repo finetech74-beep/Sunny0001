@@ -139,6 +139,9 @@ async function normalize(
       const scrubbed = scrubMessage(message, { preserveEmptyTextBlocks });
       return scrubbed ? { kind: "scrubbed", ...scrubbed } : undefined;
     },
+    // resolveTestFenceRanges protects exactly fenced regions, the shape the carried fence
+    // scan models, so these fence-suite tests opt the fast path in.
+    protectedRangesFenceCompatible: options.protectFences === true,
     resolveProtectedRanges: options.protectFences ? resolveTestFenceRanges : undefined,
   });
 }
@@ -738,6 +741,133 @@ describe("normalizePlainTextToolCallStreamEvents over-cap XML", () => {
     expect(resolvedLengths).toContain(visibleChunks.join("").length + candidate.length);
     expect(resolvedLengths.length).toBeLessThanOrEqual(3);
     expect(textDeltas(events).join("")).toBe(visibleChunks.join(""));
+  });
+
+  it("materializes accumulated Markdown when an inline span blocks the fast path", async () => {
+    const resolvedLengths: number[] = [];
+    // Inline code spans are a shape the carried fence scan deliberately does not model,
+    // so the authoritative full parse must still run — and still stay bounded.
+    const visibleChunks = Array.from({ length: 1_000 }, () => "ordinary `code` prose\n");
+    const candidate = ["[read]", '{"path":"example.txt"}', "[/read]"].join("\n");
+    const events = await collectNormalizedEvents(
+      [...visibleChunks.map((delta) => streamTextDelta(delta)), streamTextDelta(candidate)],
+      {
+        matcher,
+        createPromotedToolCallEvents: () => [],
+        normalizeTerminalMessage: () => undefined,
+        protectedRangesFenceCompatible: true,
+        resolveProtectedRanges: (text) => {
+          resolvedLengths.push(text.length);
+          return [];
+        },
+      },
+    );
+
+    expect(resolvedLengths).toContain(visibleChunks.join("").length + candidate.length);
+    expect(resolvedLengths.length).toBeLessThanOrEqual(3);
+    expect(textDeltas(events).join("")).toBe(visibleChunks.join(""));
+  });
+
+  it("does not carry an open fence from a finished completion into the next one", async () => {
+    // The done branch clears the protection context; carried block state must clear with
+    // it, or the next completion starts "inside" the previous fence and its first line is
+    // wrongly treated as protected literal text.
+    const firstText = "```toml\n[read.section]\n";
+    const call = ["[read]", '{"path":"secret.txt"}', "[/read]"].join("\n");
+    const events = await normalize(
+      [
+        streamTextDelta(firstText),
+        doneAssistantEvent("stop", textContent(firstText), "stop"),
+        streamTextDelta(`${call}\n`),
+        doneAssistantEvent("stop", textContent(`${call}\n`), "stop"),
+      ],
+      { protectFences: true },
+    );
+
+    expect(textDeltas(events).join("")).not.toContain('{"path":"secret.txt"}');
+  });
+
+  it("keeps protection resolution bounded across a bracket-dense fenced answer", async () => {
+    let resolverCalls = 0;
+    // `[read...` is candidate-shaped for this matcher, so every line trips the candidate
+    // check while staying protected by the surrounding fence.
+    const fenced = [
+      "```toml",
+      ...Array.from({ length: 300 }, (_, index) => `[read.section.${index}]\nname = "svc"`),
+      "```",
+      "",
+    ].join("\n");
+    // Split so every '[' lands at the end of its own delta, which is what makes a real
+    // provider stream trip the candidate check on nearly every line.
+    const deltas = fenced.split(/(?<=\[)/);
+    const events = await collectNormalizedEvents(
+      deltas.map((delta) => streamTextDelta(delta)),
+      {
+        matcher,
+        createPromotedToolCallEvents: () => [],
+        normalizeTerminalMessage: () => undefined,
+        protectedRangesFenceCompatible: true,
+        resolveProtectedRanges: (text) => {
+          resolverCalls += 1;
+          return resolveTestFenceRanges(text);
+        },
+      },
+    );
+
+    // Before the carried fence state existed this resolved the whole accumulated
+    // response once per bracket delta (hundreds of full parses over a growing buffer).
+    expect(resolverCalls).toBeLessThanOrEqual(3);
+    expect(textDeltas(events).join("")).toBe(fenced);
+  });
+
+  it("still protects an unfenced caller-defined range when the fast path is not opted in", async () => {
+    // The carried fence scan only ever proves fence state. A resolver whose protected
+    // ranges are not fences at all (unlike resolveTestFenceRanges/findCodeRegions) would be
+    // silently bypassed if the stream trusted the fast path's "not protected" verdict for
+    // it, so this must go through the full resolver instead — this caller never opts in.
+    const OPEN_MARK = "<<PROTECT>>";
+    const CLOSE_MARK = "<<END>>";
+    const resolveMarkedRanges = (text: string) => {
+      const ranges: Array<{ end: number; start: number }> = [];
+      let cursor = 0;
+      for (;;) {
+        const start = text.indexOf(OPEN_MARK, cursor);
+        if (start === -1) {
+          break;
+        }
+        const close = text.indexOf(CLOSE_MARK, start + OPEN_MARK.length);
+        const end = close === -1 ? text.length : close + CLOSE_MARK.length;
+        ranges.push({ start, end });
+        cursor = end;
+      }
+      return ranges;
+    };
+    const call = ["[read]", '{"path":"secret.txt"}', "[/read]"].join("\n");
+    // A trailing newline keeps every line complete; an unfinished final line is a shape the
+    // fast path already declines on its own, which would mask the bug this test targets.
+    const text = `${OPEN_MARK}\n${call}\n${CLOSE_MARK}\n`;
+    const events = await collectNormalizedEvents(
+      [streamTextDelta(text), doneAssistantEvent("stop", textContent(text), "stop")],
+      {
+        matcher,
+        createPromotedToolCallEvents: () => [],
+        normalizeTerminalMessage: ({ message }) => {
+          const scrubbed = projectScrubbedPlainTextToolCallMessage({
+            matcher,
+            message,
+            resolveProtectedRanges: resolveMarkedRanges,
+          });
+          return scrubbed ? { kind: "scrubbed", ...scrubbed } : undefined;
+        },
+        resolveProtectedRanges: resolveMarkedRanges,
+      },
+    );
+
+    expect(textDeltas(events).join("")).toBe(text);
+    expect(events.at(-1)).toMatchObject({
+      type: "done",
+      message: { content: textContent(text), stopReason: "stop" },
+    });
   });
 
   it("still scrubs an unfenced call from live deltas and the terminal message", async () => {
