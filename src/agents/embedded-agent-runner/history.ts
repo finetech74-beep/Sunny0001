@@ -4,6 +4,8 @@
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { normalizeAccountId } from "../../routing/account-id.js";
+import { resolveNormalizedAccountEntry } from "../../routing/account-lookup.js";
 import type { AgentMessage } from "../runtime/index.js";
 
 const THREAD_SUFFIX_REGEX = /^(.*)(?::(?:thread|topic):\d+)$/i;
@@ -89,14 +91,34 @@ export function limitHistoryTurns(
   return messages;
 }
 
+/** Raw channel-config fields this resolver reads, at channel root or under `accounts.<id>`. */
+type HistoryLimitChannelConfig = {
+  historyLimit?: number;
+  dmHistoryLimit?: number;
+  dms?: Record<string, { historyLimit?: number }>;
+  accounts?: Record<string, HistoryLimitChannelConfig | undefined>;
+};
+
+/**
+ * Session-key segments that name a conversation kind rather than an account.
+ *
+ * Only consulted when the caller passes no routed account. `<channel>:<account>:<direct|dm>:<peer>`
+ * and `<channel>:<kind>:<peer>` are indistinguishable when the account id is
+ * itself one of these tokens, so without a routed account such a key keeps the
+ * root reading, matching the behavior before account scope existed.
+ */
+const SESSION_KIND_SEGMENTS = new Set(["dm", "direct", "channel", "group"]);
+
 /**
  * Extract provider + user ID from a session key and look up dmHistoryLimit.
  * Supports per-DM overrides and provider defaults.
  * For channel/group sessions, uses historyLimit from provider config.
+ * Account-scoped values override the channel root for that account.
  */
 export function getHistoryLimitFromSessionKey(
   sessionKey: string | undefined,
   config: OpenClawConfig | undefined,
+  accountId?: string | null,
 ): number | undefined {
   if (!sessionKey || !config) {
     return undefined;
@@ -110,20 +132,36 @@ export function getHistoryLimitFromSessionKey(
     return undefined;
   }
 
-  const kind = normalizeOptionalLowercaseString(providerParts[1]);
-  const userIdRaw = providerParts.slice(2).join(":");
-  const userId = stripThreadSuffix(userIdRaw);
+  // session.dmScope "per-account-channel-peer" adds an account segment:
+  // `<channel>:<account>:<direct|dm>:<peer>` instead of `<channel>:<kind>:<peer>`.
+  // Only treat segment 1 as an account when it is not itself a kind token,
+  // otherwise a root key whose peer id begins with `direct:` reads as
+  // account-scoped and the wrong `dms` entry is selected. Peer ids keep the raw
+  // split because `dms` keys may contain colons (`user:thread:abc`).
+  const accountCandidate = normalizeOptionalLowercaseString(providerParts[1]) ?? "";
+  const kindCandidate = normalizeOptionalLowercaseString(providerParts[2]) ?? "";
+  const isDirectKind = kindCandidate === "direct" || kindCandidate === "dm";
+  // The routed account is authoritative when the caller has one: it lets an
+  // account legitimately named `direct` or `dm` resolve its own entries, which
+  // the kind-token guard alone cannot do. The guard stays for callers that pass
+  // no account, where the key really is ambiguous.
+  const routedAccountCandidate = accountId?.trim();
+  const routedMatchesSegment = Boolean(
+    routedAccountCandidate &&
+    accountCandidate.length > 0 &&
+    normalizeAccountId(accountCandidate) === normalizeAccountId(routedAccountCandidate),
+  );
+  const hasAccountSegment =
+    isDirectKind && (routedMatchesSegment || !SESSION_KIND_SEGMENTS.has(accountCandidate));
+  const accountSegments = hasAccountSegment ? 1 : 0;
+  const kind = normalizeOptionalLowercaseString(providerParts[1 + accountSegments]);
+  const userId = stripThreadSuffix(providerParts.slice(2 + accountSegments).join(":"));
+  const routedAccountId = accountId ?? (hasAccountSegment ? providerParts[1] : undefined);
 
   const resolveProviderConfig = (
     cfg: OpenClawConfig | undefined,
     providerId: string,
-  ):
-    | {
-        historyLimit?: number;
-        dmHistoryLimit?: number;
-        dms?: Record<string, { historyLimit?: number }>;
-      }
-    | undefined => {
+  ): HistoryLimitChannelConfig | undefined => {
     const channels = cfg?.channels;
     if (!channels || typeof channels !== "object") {
       return undefined;
@@ -137,11 +175,7 @@ export function getHistoryLimitFromSessionKey(
       if (!value || typeof value !== "object" || Array.isArray(value)) {
         return undefined;
       }
-      return value as {
-        historyLimit?: number;
-        dmHistoryLimit?: number;
-        dms?: Record<string, { historyLimit?: number }>;
-      };
+      return value as HistoryLimitChannelConfig;
     }
     return undefined;
   };
@@ -151,19 +185,40 @@ export function getHistoryLimitFromSessionKey(
     return undefined;
   }
 
+  // Channel schemas accept these keys at the channel root and under `accounts.<id>`,
+  // so an account value must win for that account or it validates and is silently
+  // ignored. The routed account id is canonical, while config keys are operator
+  // text, so both sides normalize before matching (`accounts["Work Team"]` must
+  // match the routed `work-team`).
+  const trimmedAccountId = routedAccountId?.trim();
+  const accountConfig = trimmedAccountId
+    ? resolveNormalizedAccountEntry(
+        providerConfig.accounts,
+        normalizeAccountId(trimmedAccountId),
+        normalizeAccountId,
+      )
+    : undefined;
+
   // For DM sessions: per-DM override -> dmHistoryLimit.
   // Accept both "direct" (new) and "dm" (legacy) for backward compat.
   if (kind === "dm" || kind === "direct") {
-    if (userId && providerConfig.dms?.[userId]?.historyLimit !== undefined) {
-      return providerConfig.dms[userId].historyLimit;
+    if (userId) {
+      // An explicit account `dms` map replaces the root map under the account
+      // merge contract, so pick the owning map before indexing. Falling back per
+      // entry would leak root per-peer overrides into that account.
+      const dms = accountConfig?.dms ?? providerConfig.dms;
+      const perDmLimit = dms?.[userId]?.historyLimit;
+      if (perDmLimit !== undefined) {
+        return perDmLimit;
+      }
     }
-    return providerConfig.dmHistoryLimit;
+    return accountConfig?.dmHistoryLimit ?? providerConfig.dmHistoryLimit;
   }
 
   // For channel/group sessions: use historyLimit from provider config
   // This prevents context overflow in long-running channel sessions
   if (kind === "channel" || kind === "group") {
-    return providerConfig.historyLimit;
+    return accountConfig?.historyLimit ?? providerConfig.historyLimit;
   }
 
   return undefined;
