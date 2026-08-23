@@ -613,11 +613,23 @@ export function printVerificationStatus(
     }
     printVerificationTrustDiagnostics(status);
     printVerificationBackupStatus(status);
-    console.log(`Recovery key stored: ${status.recoveryKeyStored ? "yes" : "no"}`);
+    printRecoveryKeyStoredLine(status);
     printTimestamp("Recovery key created at", status.recoveryKeyCreatedAt);
     console.log(`Pending verifications: ${status.pendingVerifications}`);
   } else {
-    console.log(`Recovery key stored: ${status.recoveryKeyStored ? "yes" : "no"}`);
+    printRecoveryKeyStoredLine(status);
   }
   printVerificationGuidance(status, accountId);
+}
+
+// --include-recovery-key fetches the raw key, but text mode never prints a
+// secret by default -- without this line that flag silently does nothing in
+// text mode, dead-ending an operator who does not already know --json exists.
+function printRecoveryKeyStoredLine(status: MatrixCliVerificationStatus): void {
+  console.log(`Recovery key stored: ${status.recoveryKeyStored ? "yes" : "no"}`);
+  if (status.recoveryKey) {
+    console.log(
+      "Recovery key: available (re-run with --json to include the raw key value in output)",
+    );
+  }
 }

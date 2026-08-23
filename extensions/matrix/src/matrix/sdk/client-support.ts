@@ -17,6 +17,8 @@ export type MatrixOwnDeviceVerificationStatus = {
   recoveryKeyStored: boolean;
   recoveryKeyCreatedAt: string | null;
   recoveryKeyId: string | null;
+  /** Only populated when the caller opts in via includeRecoveryKey; never fetched otherwise. */
+  recoveryKey?: string | null;
   backupVersion: string | null;
   backup: MatrixRoomKeyBackupStatus;
   serverDeviceKnown: boolean | null;
