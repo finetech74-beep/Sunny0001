@@ -3350,9 +3350,6 @@ button.chat-pr__diff {
   overflow-wrap: anywhere;
 }
 
-/* The editor's own row. It holds nothing but the text now — the buttons that
-   used to flank it moved into the footer — so it exists only to own the
-   multiline inset and to be the flex item that grows. */
 .agent-chat__composer-input-row {
   display: flex;
   align-items: flex-end;

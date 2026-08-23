@@ -630,11 +630,6 @@ export class ChatSessionRailElement extends OpenClawLightDomElement {
         ${this.companion.exchanges.length === 0 && !this.companion.pendingQuestion
           ? this.renderStarters()
           : nothing}
-        <!-- Same composer surface as the transcript and new-session pages: the
-             prompt on top, the action row docked beneath it. The companion only
-             owns a draft and a send, so its action row carries just those; the
-             shape, corner, border, focus and inset all come from the shared
-             surface rather than from a second set of rules here. -->
         <form
           class="agent-chat__input chat-session-rail__composer"
           data-composer-layout="multiline"

@@ -44,7 +44,6 @@ import {
   resolveSidebarLayoutForBoard,
   sidebarRegionCallbacks,
 } from "./chat-pane-sidebar-layout.ts";
-import { createChatPaneSlotCallbacks } from "./chat-pane-slot-callbacks.ts";
 import {
   dismissChatError,
   resolveAssistantAttachmentAuthToken,
@@ -73,11 +72,15 @@ import {
 import { activeQueuedMessageEdit } from "./queued-message-edit.ts";
 import { hasAbortableSessionRun } from "./run-lifecycle.ts";
 import { scheduleChatScroll } from "./scroll.ts";
-import { SIDEBAR_NARROW_BREAKPOINT_PX, isSidebarSlotVisible } from "./sidebar-layout.ts";
+import {
+  closeSlot,
+  isSidebarSlotVisible,
+  openSlot,
+  SIDEBAR_NARROW_BREAKPOINT_PX as NARROW_PANE_PX,
+} from "./sidebar-layout.ts";
 import { resolveActiveRunOutputTokens, resolveChatProjectionRunId } from "./tool-stream.ts";
 import { configureToolTitleFetcher } from "./tool-titles.ts";
 import { workspaceResultConflictFromPlacement } from "./workspace-conflict.ts";
-
 export class ChatPane extends ChatPaneBrowserAnnotationRender {
   override render() {
     const state = this.state;
@@ -86,18 +89,16 @@ export class ChatPane extends ChatPaneBrowserAnnotationRender {
     }
     void this.ensureTaskSuggestionCloudProfiles();
     const selectedSession = selectedChatSessionRow(state);
-    const selectedSessionId = selectedSession?.sessionId?.trim() || undefined;
     const mutationAccess = readChatPaneMutationAccess(
       this.context.gateway.snapshot,
       state.sessionKey,
     );
-    const projectedObserverDigest = projectSessionObserverDigest(
-      selectedSession?.key ?? state.sessionKey,
-      selectedSession?.observerDigest,
-    );
     const observerDigest = pickFreshestObserverDigest(
       state.observerDigest,
-      projectedObserverDigest,
+      projectSessionObserverDigest(
+        selectedSession?.key ?? state.sessionKey,
+        selectedSession?.observerDigest,
+      ),
     );
     const observerRunId = resolveChatPaneObserverRunId({
       localRunId: state.chatRunId,
@@ -123,20 +124,21 @@ export class ChatPane extends ChatPaneBrowserAnnotationRender {
       layout: state.sidebarLayout,
       paneWidth: this.paneWidth,
     });
-    const {
-      close: closePanelSlot,
-      has: hasPanelSlot,
-      open: openPanelSlot,
-      toggle: togglePanelSlot,
-    } = createChatPaneSlotCallbacks({
-      currentLayout: () => state.sidebarLayout,
-      layout: sidebarLayout,
-      setObserverVisible: this.setSessionObserverVisibility,
-      updateLayout: state.updateSidebarLayout,
-    });
-    const progressCardInRail =
-      this.paneWidth >= SIDEBAR_NARROW_BREAKPOINT_PX &&
-      isSidebarSlotVisible(sidebarLayout, "companion");
+    const hasPanelSlot = (slot: Parameters<typeof openSlot>[1]) =>
+      isSidebarSlotVisible(sidebarLayout, slot);
+    const setPanelSlot = (slot: Parameters<typeof openSlot>[1], visible: boolean) => {
+      if (slot === "companion") {
+        this.setSessionObserverVisibility(visible);
+      }
+      state.updateSidebarLayout(
+        visible ? openSlot(state.sidebarLayout, slot) : closeSlot(state.sidebarLayout, slot),
+      );
+    };
+    const openPanelSlot = (slot: Parameters<typeof openSlot>[1]) => setPanelSlot(slot, true);
+    const closePanelSlot = (slot: Parameters<typeof openSlot>[1]) => setPanelSlot(slot, false);
+    const togglePanelSlot = (slot: Parameters<typeof openSlot>[1]) =>
+      hasPanelSlot(slot) ? closePanelSlot(slot) : openPanelSlot(slot);
+    const progressCardInRail = this.paneWidth >= NARROW_PANE_PX && hasPanelSlot("companion");
     state.chatFollowUpMode = resolveControlUiFollowUpMode(
       state.settings.chatFollowUpMode,
       resolveControlUiServerQueueMode(
@@ -385,7 +387,7 @@ export class ChatPane extends ChatPaneBrowserAnnotationRender {
         modelSetupRequired,
         restartRecoveryTombstoned,
         selectedSessionArchived,
-        selectedSessionId,
+        selectedSessionId: selectedSession?.sessionId?.trim() || undefined,
         sessionKey: state.sessionKey,
         unarchiveAccess: mutationAccess.unarchive,
       }),
@@ -698,7 +700,7 @@ export class ChatPane extends ChatPaneBrowserAnnotationRender {
       layout: sidebarLayout,
       panelDefinitions,
       panelActions,
-      narrow: this.paneWidth < SIDEBAR_NARROW_BREAKPOINT_PX,
+      narrow: this.paneWidth < NARROW_PANE_PX,
       panelTemplates,
       primary,
     });

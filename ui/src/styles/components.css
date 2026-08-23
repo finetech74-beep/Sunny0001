@@ -2231,11 +2231,6 @@ openclaw-chat-session-rail {
   }
 }
 
-/* The companion's composer is the shared composer surface; everything it used to
-   restate here — its own frame, fill, focus border and prompt insets — now comes
-   from .agent-chat__input in chat/layout.css, alongside the panel-specific rules
-   that sit next to it there. */
-
 /* The docked form: a real column in the pane's flex row. It claims layout space
    instead of painting over the thread, so nothing here may float, shadow, or
    blur — those cues would read as an overlay again. */

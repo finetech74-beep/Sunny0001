@@ -31,7 +31,6 @@ import { commitComposerDraft } from "./chat-composer-state.ts";
 import { renderCompactionIndicator, renderFallbackIndicator } from "./chat-composer-status.ts";
 import type { ChatComposerProps, ChatComposerState } from "./chat-composer-types.ts";
 import {
-  closeChatComposerPickerOnEscape,
   handleChatComposerDropdownShow,
   markPointerOpenedChatComposerDropdown,
   restorePointerOpenedChatComposerTrigger,
@@ -302,7 +301,6 @@ export function renderChatComposerView(context: ChatComposerViewContext) {
                 ? "agent-chat__input--offline"
                 : ""}${dictation?.active ? " agent-chat__input--dictating" : ""}"
               data-composer-layout="multiline"
-              @keydown=${closeChatComposerPickerOnEscape}
               @wa-show=${handleChatComposerDropdownShow}
               @wa-after-show=${restorePointerOpenedChatComposerTrigger}
               @click=${(event: MouseEvent) => focusComposerFromChrome(event, canCompose)}

@@ -107,10 +107,6 @@ export function renderMicrophonePicker(props: MicrophonePickerProps) {
       @wa-hide=${props.onClose}
       @wa-select=${(event: CustomEvent<{ item: HTMLElement & { value?: string } }>) => {
         props.onSelect(event.detail.item.value ?? "");
-        // The dropdown hands focus back to its trigger on close, but this trigger
-        // only exists while the control is hovered or keyboard-focused. Left
-        // focused it holds the microphone open with the pointer nowhere near it,
-        // so the choice is made and the control returns to rest.
         releaseMicrophonePickerFocus(event.currentTarget, event.detail.item);
       }}
     >
@@ -333,28 +329,33 @@ export function renderChatPrimaryActions(props: ChatRunControlsProps) {
   // Send holds the trailing edge whatever the draft is. During an active run the
   // same slot shows stop while empty, then becomes the follow-up action as soon
   // as the operator composes content; two competing primary buttons never render.
-  const renderSendAction = (tooltip: string, description: string, label: string) => html`
-    <openclaw-tooltip .content=${props.sending ? t("chat.composer.sendingMessage") : tooltip}>
+  const sendAction = html`
+    <openclaw-tooltip
+      .content=${props.sending
+        ? t("chat.composer.sendingMessage")
+        : hasComposedContent
+          ? activeRunActionTooltip
+          : t("chat.composer.emptyHint")}
+    >
       <button
         class="chat-send-btn chat-send-btn--send${props.sending ? " chat-send-btn--sending" : ""}"
         @pointerdown=${props.onPrimaryActionPointerDown}
         @click=${send}
         ?disabled=${!props.canSend || props.sending || !hasComposedContent}
-        aria-label=${props.sending ? t("chat.composer.sendingMessage") : description}
+        aria-label=${props.sending
+          ? t("chat.composer.sendingMessage")
+          : hasComposedContent
+            ? activeRunActionDescription
+            : t("chat.composer.emptyHint")}
         aria-busy=${props.sending ? "true" : "false"}
       >
         ${props.sending
           ? html`<span class="btn__spinner" aria-hidden="true"></span>`
           : icons.arrowUp}
-        <span class="agent-chat__control-label">${label}</span>
+        <span class="agent-chat__control-label">${activeRunActionLabel}</span>
       </button>
     </openclaw-tooltip>
   `;
-  const sendAction = renderSendAction(
-    hasComposedContent ? activeRunActionTooltip : t("chat.composer.emptyHint"),
-    hasComposedContent ? activeRunActionDescription : t("chat.composer.emptyHint"),
-    activeRunActionLabel,
-  );
   const dictationSendAction = props.dictation?.active
     ? html`
         <span class="sr-only" role="status" aria-live="polite" aria-atomic="true"

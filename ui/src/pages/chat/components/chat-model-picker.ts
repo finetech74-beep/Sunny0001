@@ -15,11 +15,7 @@ import {
   type ChatModelPickerOption,
   type ChatModelPickerTargetGroup,
 } from "./chat-model-picker-options.ts";
-import {
-  closeChatDetailsOnEscape,
-  handleChatComposerDetailsToggle,
-  syncChatPickerOverlay,
-} from "./chat-picker-overlay.ts";
+import { handleChatComposerDetailsToggle, syncChatPickerOverlay } from "./chat-picker-overlay.ts";
 
 export type ChatModelCatalogState = {
   hasSnapshot: boolean;
@@ -220,9 +216,6 @@ function handleModelSearchKeydown(event: KeyboardEvent): void {
 }
 
 function handleModelPickerKeydown(event: KeyboardEvent): void {
-  if (closeChatDetailsOnEscape(event)) {
-    return;
-  }
   const details = event.currentTarget as HTMLDetailsElement;
   if (!details.open || event.target instanceof HTMLInputElement || !/^[1-9]$/u.test(event.key)) {
     return;

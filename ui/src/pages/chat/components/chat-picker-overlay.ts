@@ -159,26 +159,6 @@ export function restorePointerOpenedChatComposerTrigger(event: Event): void {
   }
 }
 
-export function closeChatComposerPickerOnEscape(event: KeyboardEvent): void {
-  if (event.key !== "Escape") {
-    return;
-  }
-  const composer = event.currentTarget;
-  if (!(composer instanceof HTMLElement)) {
-    return;
-  }
-  const picker = Array.from(
-    composer.querySelectorAll<HTMLElement>("details[open], wa-dropdown[open]"),
-  ).at(-1);
-  if (!picker) {
-    return;
-  }
-  event.preventDefault();
-  event.stopPropagation();
-  closeComposerPicker(picker);
-  pickerTrigger(picker)?.focus({ preventScroll: true });
-}
-
 export function syncChatPickerOverlay(details: HTMLDetailsElement): void {
   // Mobile panels span the composer, so anchor to that stable box; desktop
   // panels stay attached to the individual trigger.
@@ -188,19 +168,4 @@ export function syncChatPickerOverlay(details: HTMLDetailsElement): void {
       ? (details.closest(".agent-chat__input") ?? undefined)
       : undefined;
   syncAnchoredOverlay(details, "top", { alignment: "end", anchor: composerAnchor });
-}
-
-export function closeChatDetailsOnEscape(event: KeyboardEvent): boolean {
-  if (event.key !== "Escape") {
-    return false;
-  }
-  const details = event.currentTarget;
-  if (!(details instanceof HTMLDetailsElement) || !details.open) {
-    return false;
-  }
-  event.preventDefault();
-  event.stopPropagation();
-  details.open = false;
-  details.querySelector<HTMLElement>("summary")?.focus({ preventScroll: true });
-  return true;
 }
