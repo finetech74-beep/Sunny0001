@@ -370,7 +370,9 @@ export async function updateGitCheckout(params: {
   } else {
     const fetchFailure = await runRequiredStep(
       "git fetch",
-      ["git", "-C", gitRoot, "fetch", "--all", "--prune", "--tags"],
+      // `--force` so a recreated upstream tag overwrites the local copy instead
+      // of clobber-rejecting; mirrors `--tags --force` in scripts/generate-dependency-release-evidence.mts.
+      ["git", "-C", gitRoot, "fetch", "--all", "--prune", "--tags", "--force"],
       "fetch-failed",
     );
     if (fetchFailure) {

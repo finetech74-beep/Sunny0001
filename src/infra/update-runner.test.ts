@@ -153,7 +153,7 @@ describe("runGatewayUpdate", () => {
       if (key === `git -C ${tempDir} status --porcelain -- :!dist/control-ui/`) {
         return { stdout: "", stderr: "", code: 0 };
       }
-      if (key === `git -C ${tempDir} fetch --all --prune --tags`) {
+      if (key === `git -C ${tempDir} fetch --all --prune --tags --force`) {
         return { stdout: "", stderr: "", code: 0 };
       }
       if (key === `git -C ${tempDir} tag --list v* --sort=-v:refname`) {
@@ -376,7 +376,7 @@ describe("runGatewayUpdate", () => {
       [`git -C ${tempDir} rev-parse --show-toplevel`]: { stdout: tempDir },
       [`git -C ${tempDir} rev-parse HEAD`]: { stdout: "abc123" },
       [`git -C ${tempDir} status --porcelain -- :!dist/control-ui/`]: { stdout: "" },
-      [`git -C ${tempDir} fetch --all --prune --tags`]: { stdout: "" },
+      [`git -C ${tempDir} fetch --all --prune --tags --force`]: { stdout: "" },
       [`git -C ${tempDir} tag --list v* --sort=-v:refname`]: { stdout: `${tagOutput}\n` },
       [`git -C ${tempDir} checkout --detach ${stableTag}`]: { stdout: "" },
     };
@@ -886,7 +886,7 @@ describe("runGatewayUpdate", () => {
       schemaVersions: { state: 3, agent: 11 },
     });
     expect(calls).toContain(`git -C ${tempDir} fetch --all --prune --no-tags`);
-    expect(calls).not.toContain(`git -C ${tempDir} fetch --all --prune --tags`);
+    expect(calls).not.toContain(`git -C ${tempDir} fetch --all --prune --tags --force`);
     const cleanupIndex = calls.findIndex(
       (call) =>
         call.startsWith(`git -C ${tempDir} worktree remove --force `) &&
@@ -1240,7 +1240,7 @@ describe("runGatewayUpdate", () => {
 
     expect(result.status).toBe("ok");
     expect(calls).toContain(`git -C ${tempDir} fetch --all --prune --no-tags`);
-    expect(calls).not.toContain(`git -C ${tempDir} fetch --all --prune --tags`);
+    expect(calls).not.toContain(`git -C ${tempDir} fetch --all --prune --tags --force`);
     expect(calls).toContain(
       `git -C ${tempDir} fetch origin +refs/tags/v2026.5.19-beta.2:refs/tags/v2026.5.19-beta.2`,
     );
@@ -1280,7 +1280,7 @@ describe("runGatewayUpdate", () => {
       [`git -C ${tempDir} rev-parse --abbrev-ref --symbolic-full-name @{upstream}`]: {
         stdout: "origin/main",
       },
-      [`git -C ${tempDir} fetch --all --prune --tags`]: { stdout: "" },
+      [`git -C ${tempDir} fetch --all --prune --tags --force`]: { stdout: "" },
       [`git -C ${tempDir} rev-parse @{upstream}`]: { stdout: "upstream123" },
       [`git -C ${tempDir} rev-list --max-count=10 upstream123`]: { stdout: "upstream123\n" },
       [`git -C ${tempDir} rebase upstream123`]: { code: 1, stderr: "conflict" },
@@ -1332,7 +1332,7 @@ describe("runGatewayUpdate", () => {
       reason: "unsupported_git_channel",
       steps: [],
     });
-    expect(calls).not.toContain(`git -C ${tempDir} fetch --all --prune --tags`);
+    expect(calls).not.toContain(`git -C ${tempDir} fetch --all --prune --tags --force`);
     expect(calls.some((call) => call.includes("checkout"))).toBe(false);
   });
 
@@ -3369,7 +3369,7 @@ describe("runGatewayUpdate", () => {
       if (key === `git -C ${tempDir} status --porcelain -- :!dist/control-ui/`) {
         return toCommandResult();
       }
-      if (key === `git -C ${tempDir} fetch --all --prune --tags`) {
+      if (key === `git -C ${tempDir} fetch --all --prune --tags --force`) {
         return toCommandResult();
       }
       if (key === `git -C ${tempDir} tag --list v* --sort=-v:refname`) {
@@ -3420,6 +3420,10 @@ describe("runGatewayUpdate", () => {
       calls.lastIndexOf(`git -C ${tempDir} rev-parse HEAD`),
     );
     expect(calls.lastIndexOf("pnpm install")).toBeLessThan(calls.lastIndexOf("pnpm build"));
+    // Regression guard for #123318: the stable fetch must be force-tolerant so an
+    // upstream-recreated tag overwrites the local copy instead of clobber-rejecting
+    // and aborting the update at fetch-failed. Fails pre-fix (no `--force` emitted).
+    expect(calls).toContain(`git -C ${tempDir} fetch --all --prune --tags --force`);
   });
 
   it("repairs UI assets when doctor run removes control-ui files", async () => {
