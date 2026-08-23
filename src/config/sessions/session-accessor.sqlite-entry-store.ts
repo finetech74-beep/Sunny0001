@@ -17,6 +17,7 @@ import {
   trackSessionEntryCacheWrite,
 } from "./session-accessor.sqlite-entry-cache.js";
 import {
+  sqliteLifecycleSessionEntriesEqual as lifecycleEntriesEqual,
   sqliteLifecycleTargetSnapshotsEqual,
   sqliteSessionEntriesEqual,
   sqliteSessionSnapshotRowsEqual,
@@ -206,13 +207,15 @@ export function assertSessionEntrySelectionUnchanged(
   expected: SqliteSessionEntrySelectionSnapshot,
   current: SqliteSessionEntrySelectionSnapshot,
   operationLabel: string,
+  preserveOwnerProjection = false,
 ): void {
+  const entriesEqual = preserveOwnerProjection ? lifecycleEntriesEqual : sqliteSessionEntriesEqual;
   const selectedMatches =
     expected.selected?.row.session_key === current.selected?.row.session_key &&
-    sqliteSessionEntriesEqual(expected.selected?.entry, current.selected?.entry);
+    entriesEqual(expected.selected?.entry, current.selected?.entry);
   if (
     !selectedMatches ||
-    !sqliteSessionSnapshotRowsEqual(expected.selectedRows, current.selectedRows)
+    !sqliteSessionSnapshotRowsEqual(expected.selectedRows, current.selectedRows, entriesEqual)
   ) {
     throw new SqliteSessionMutationConflictError(operationLabel);
   }
@@ -500,25 +503,18 @@ export function deleteLifecycleTargetRows(
   }
 }
 
-function sqliteLifecycleTargetMatchesExpectedEntry(
-  database: OpenClawAgentDatabase,
-  target: { canonicalKey: string; storeKeys: string[] },
-  expectedEntry: SessionEntry | undefined,
-): boolean {
-  const current = resolveLifecyclePrimaryEntry(database, target)?.entry;
-  if (!current || !expectedEntry) {
-    return current === expectedEntry;
-  }
-  return sqliteSessionEntriesEqual(current, expectedEntry);
-}
-
 export function assertLifecycleTargetUnchanged(
   database: OpenClawAgentDatabase,
   target: { canonicalKey: string; storeKeys: string[] },
   expectedEntry: SessionEntry | undefined,
   operation: "deleted" | "reset",
 ): void {
-  if (sqliteLifecycleTargetMatchesExpectedEntry(database, target, expectedEntry)) {
+  const current = resolveLifecyclePrimaryEntry(database, target)?.entry;
+  if (
+    current && expectedEntry
+      ? sqliteSessionEntriesEqual(current, expectedEntry)
+      : current === expectedEntry
+  ) {
     return;
   }
   throw new Error(`SQLite session entry changed before ${operation} lifecycle mutation`);

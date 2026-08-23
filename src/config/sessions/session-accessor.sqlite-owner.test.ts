@@ -7,8 +7,11 @@ import {
 } from "../../state/openclaw-agent-db.js";
 import { withOpenClawTestState } from "../../test-utils/openclaw-test-state.js";
 import {
+  applySessionEntryLifecycleMutation,
   assignSessionOwner,
   loadSessionEntry,
+  resetSessionEntryLifecycle,
+  updateSessionEntry,
   upsertSessionEntryCore,
 } from "./session-accessor.js";
 
@@ -94,6 +97,226 @@ describe("SQLite session owner assignment", () => {
           dflt_value: null,
         });
       }
+    });
+  });
+
+  it("allows lifecycle updates after assigning an owner", async () => {
+    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+      const scope = {
+        agentId: "main",
+        env: state.env,
+        sessionKey: "agent:main:owned-lifecycle-session",
+      };
+      await upsertSessionEntryCore(scope, {
+        sessionId: "session-owned-lifecycle",
+        updatedAt: 1,
+      });
+      let releaseBuilder: () => void = () => undefined;
+      const builderGate = new Promise<void>((resolve) => {
+        releaseBuilder = resolve;
+      });
+      let markBuilderStarted: () => void = () => undefined;
+      const builderStarted = new Promise<void>((resolve) => {
+        markBuilderStarted = resolve;
+      });
+      const mutation = applySessionEntryLifecycleMutation({
+        agentId: scope.agentId,
+        storePath: state.statePath("agents", "main", "sessions", "sessions.json"),
+        upserts: [
+          {
+            sessionKey: scope.sessionKey,
+            buildEntry: async ({ currentEntry }) => {
+              markBuilderStarted();
+              await builderGate;
+              return currentEntry ? { ...currentEntry, label: "updated", updatedAt: 3 } : null;
+            },
+          },
+        ],
+        skipMaintenance: true,
+      });
+
+      await builderStarted;
+      assignSessionOwner(scope, {
+        owner: { type: "human", id: "profile-owner" },
+        assignedBy: { type: "human", id: "profile-assigner" },
+        assignedAt: 2,
+      });
+      releaseBuilder();
+
+      await expect(mutation).resolves.toMatchObject({ afterCount: 1 });
+
+      expect(loadSessionEntry(scope)).toMatchObject({
+        label: "updated",
+        owner: {
+          actor: { type: "human", id: "profile-owner" },
+          assignedBy: { type: "human", id: "profile-assigner" },
+          assignedAt: 2,
+        },
+        sessionId: "session-owned-lifecycle",
+        updatedAt: 3,
+      });
+    });
+  });
+
+  it("rejects a lifecycle removal planned before assigning an owner", async () => {
+    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+      const scope = {
+        agentId: "main",
+        env: state.env,
+        sessionKey: "agent:main:owned-lifecycle-removal",
+      };
+      const blockerKey = "agent:main:lifecycle-removal-blocker";
+      const storePath = state.statePath("agents", "main", "sessions", "sessions.json");
+      await upsertSessionEntryCore(scope, {
+        sessionId: "session-owned-lifecycle-removal",
+        updatedAt: 1,
+      });
+      const expectedEntry = loadSessionEntry(scope);
+      if (!expectedEntry) {
+        throw new Error("expected persisted lifecycle removal entry");
+      }
+      let releaseBuilder: () => void = () => undefined;
+      const builderGate = new Promise<void>((resolve) => {
+        releaseBuilder = resolve;
+      });
+      let markBuilderStarted: () => void = () => undefined;
+      const builderStarted = new Promise<void>((resolve) => {
+        markBuilderStarted = resolve;
+      });
+      const mutation = applySessionEntryLifecycleMutation({
+        agentId: scope.agentId,
+        storePath,
+        removals: [{ expectedEntry, sessionKey: scope.sessionKey }],
+        upserts: [
+          {
+            sessionKey: blockerKey,
+            buildEntry: async () => {
+              markBuilderStarted();
+              await builderGate;
+              return { sessionId: "lifecycle-removal-blocker", updatedAt: 1 };
+            },
+          },
+        ],
+        skipMaintenance: true,
+      });
+
+      await builderStarted;
+      assignSessionOwner(scope, {
+        owner: { type: "human", id: "profile-owner" },
+        assignedBy: { type: "human", id: "profile-assigner" },
+        assignedAt: 2,
+      });
+      releaseBuilder();
+
+      await expect(mutation).rejects.toThrow("changed before lifecycle removal");
+      expect(loadSessionEntry(scope)).toMatchObject({
+        owner: {
+          actor: { type: "human", id: "profile-owner" },
+          assignedBy: { type: "human", id: "profile-assigner" },
+          assignedAt: 2,
+        },
+        sessionId: "session-owned-lifecycle-removal",
+      });
+    });
+  });
+
+  it("rejects a lifecycle reset prepared before assigning an owner", async () => {
+    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+      const scope = {
+        agentId: "main",
+        env: state.env,
+        sessionKey: "agent:main:owned-lifecycle-reset",
+      };
+      const storePath = state.statePath("agents", "main", "sessions", "sessions.json");
+      await upsertSessionEntryCore(scope, {
+        sessionId: "session-owned-lifecycle-reset",
+        updatedAt: 1,
+      });
+      let releaseBuilder: () => void = () => undefined;
+      const builderGate = new Promise<void>((resolve) => {
+        releaseBuilder = resolve;
+      });
+      let markBuilderStarted: () => void = () => undefined;
+      const builderStarted = new Promise<void>((resolve) => {
+        markBuilderStarted = resolve;
+      });
+      const mutation = resetSessionEntryLifecycle({
+        agentId: scope.agentId,
+        storePath,
+        target: { canonicalKey: scope.sessionKey, storeKeys: [scope.sessionKey] },
+        buildNextEntry: async () => {
+          markBuilderStarted();
+          await builderGate;
+          return { sessionId: "replacement-session", updatedAt: 3 };
+        },
+      });
+
+      await builderStarted;
+      assignSessionOwner(scope, {
+        owner: { type: "human", id: "profile-owner" },
+        assignedBy: { type: "human", id: "profile-assigner" },
+        assignedAt: 2,
+      });
+      releaseBuilder();
+
+      await expect(mutation).rejects.toThrow("changed before reset lifecycle mutation");
+      expect(loadSessionEntry(scope)).toMatchObject({
+        owner: {
+          actor: { type: "human", id: "profile-owner" },
+          assignedBy: { type: "human", id: "profile-assigner" },
+          assignedAt: 2,
+        },
+        sessionId: "session-owned-lifecycle-reset",
+      });
+    });
+  });
+
+  it("allows an owner-preserving entry patch after assigning an owner", async () => {
+    await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+      const scope = {
+        agentId: "main",
+        env: state.env,
+        sessionKey: "agent:main:owned-reply-patch",
+      };
+      await upsertSessionEntryCore(scope, {
+        sessionId: "session-owned-reply-patch",
+        updatedAt: 1,
+      });
+      let releasePatch: () => void = () => undefined;
+      const patchGate = new Promise<void>((resolve) => {
+        releasePatch = resolve;
+      });
+      let markPatchStarted: () => void = () => undefined;
+      const patchStarted = new Promise<void>((resolve) => {
+        markPatchStarted = resolve;
+      });
+      const patch = updateSessionEntry(
+        scope,
+        async () => {
+          markPatchStarted();
+          await patchGate;
+          return { label: "updated", updatedAt: 3 };
+        },
+        { preserveOwnerProjection: true },
+      );
+
+      await patchStarted;
+      assignSessionOwner(scope, {
+        owner: { type: "human", id: "profile-owner" },
+        assignedBy: { type: "human", id: "profile-assigner" },
+        assignedAt: 2,
+      });
+      releasePatch();
+
+      await expect(patch).resolves.toMatchObject({
+        label: "updated",
+        owner: {
+          actor: { type: "human", id: "profile-owner" },
+          assignedBy: { type: "human", id: "profile-assigner" },
+          assignedAt: 2,
+        },
+        sessionId: "session-owned-reply-patch",
+      });
     });
   });
 });
