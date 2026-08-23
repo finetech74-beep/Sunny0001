@@ -17,7 +17,7 @@ import {
 } from "./apply-patch-file-ops.js";
 import { applyUpdateHunk } from "./apply-patch-update.js";
 import type { MemoryWriteProvenanceObserver } from "./memory-write-provenance.js";
-import { resolvePathFromInput } from "./path-policy.js";
+import { preserveAtPrefixedRelativePath, resolvePathFromInput } from "./path-policy.js";
 import type { AgentTool } from "./runtime/index.js";
 import { assertSandboxPath } from "./sandbox-paths.js";
 import {
@@ -309,10 +309,12 @@ async function ensureDir(filePath: string, ops: PatchFileOps) {
   await ops.mkdirp(parent);
 }
 
-async function assertPatchParentPath(filePath: string, options: ApplyPatchOptions) {
+async function assertPatchParentPath(rawFilePath: string, options: ApplyPatchOptions) {
   if (options.workspaceOnly === false || options.sandbox) {
     return;
   }
+  // Sandboxed calls return above, so this only ever runs the host-only probe.
+  const filePath = await preserveAtPrefixedRelativePath(rawFilePath, options.cwd);
   const parent = path.dirname(filePath);
   if (!parent || parent === ".") {
     return;
@@ -358,10 +360,16 @@ async function assertNoExistingParentAliases(params: { parentPath: string; rootP
 }
 
 async function resolvePatchPath(
-  filePath: string,
+  rawFilePath: string,
   options: ApplyPatchOptions,
   aliasPolicy: PathAliasPolicy = PATH_ALIAS_POLICIES.strict,
 ): Promise<{ resolved: string; display: string }> {
+  // No bridge here: every SandboxFsBridge.resolvePath() implementation (docker
+  // fs-bridge.ts, remote-fs-bridge.ts) resolves filePath+cwd with plain path.resolve
+  // and never strips a leading "@" the way the host resolveToCwd()/normalizeAtPrefix()
+  // chain does, so the "./" disambiguation this returns is inert for sandboxed calls
+  // — routing it through the bridge would only add a real round-trip with no effect.
+  const filePath = await preserveAtPrefixedRelativePath(rawFilePath, options.cwd);
   if (options.sandbox) {
     const resolved = options.sandbox.bridge.resolvePath({
       filePath,
