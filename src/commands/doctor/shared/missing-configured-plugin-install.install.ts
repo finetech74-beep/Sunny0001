@@ -25,6 +25,7 @@ import {
 import { installPluginFromNpmSpec } from "../../../plugins/install.js";
 import {
   buildNpmResolutionInstallFields,
+  isExactRegistryNpmSpec,
   resolveNpmInstallRecordSpec,
 } from "../../../plugins/installs.js";
 import { isClawHubTrustSkippedOutcome } from "../../../plugins/update.js";
@@ -113,6 +114,24 @@ function formatInstalledConfiguredPluginChange(params: {
     : `Installed missing configured plugin "${params.pluginId}" from ${params.installSpec}.`;
 }
 
+/**
+ * A stale version-bound runtime repair must preserve an operator's explicit
+ * npm pin: converging the package payload must not silently downgrade an
+ * exact `record.spec` to the catalog's floating selector, or the security
+ * audit reports `installs_unpinned_npm_specs`. When the prior record held an
+ * exact selector, persist the successful resolved cohort version as the new
+ * active pin instead of the floating catalog spec.
+ */
+function shouldPinResolvedSpecForStaleVersionBoundRepair(params: {
+  repairReason?: InstallCandidateRepairReason;
+  priorRecord?: PluginInstallRecord;
+}): boolean {
+  return (
+    params.repairReason === "stale-version-bound-runtime" &&
+    isExactRegistryNpmSpec(params.priorRecord?.spec)
+  );
+}
+
 export async function installCandidate(params: {
   candidate: DownloadableInstallCandidate;
   config: OpenClawConfig;
@@ -179,7 +198,10 @@ export async function installCandidate(params: {
       records: params.records,
       npmInstallSpec,
       npmRecordSpec: npmSpecs?.recordSpec ?? npmInstallSpec,
-      pinResolvedRegistrySpec: false,
+      pinResolvedRegistrySpec: shouldPinResolvedSpecForStaleVersionBoundRepair({
+        repairReason: params.repairReason,
+        priorRecord: params.records[candidate.pluginId],
+      }),
       packagePath: existingNpmPackagePath,
       version: existingNpmPackageVersion,
     });
@@ -304,6 +326,10 @@ export async function installCandidate(params: {
     };
   }
   const pluginId = result.pluginId;
+  const pinResolvedRegistrySpec = shouldPinResolvedSpecForStaleVersionBoundRepair({
+    repairReason: params.repairReason,
+    priorRecord: params.records[candidate.pluginId],
+  });
   return {
     records: {
       ...params.records,
@@ -312,7 +338,7 @@ export async function installCandidate(params: {
         spec: resolveNpmInstallRecordSpec({
           requestedSpec: npmSpecs?.recordSpec ?? npmInstallSpec,
           resolution: result.npmResolution,
-          pinResolvedRegistrySpec: false,
+          pinResolvedRegistrySpec,
         }),
         installPath: result.targetDir,
         version: result.version,
