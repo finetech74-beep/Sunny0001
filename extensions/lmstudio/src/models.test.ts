@@ -895,7 +895,7 @@ describe("lmstudio-models", () => {
     expect(bytesEmitted).toBeLessThan(32 * 1024 * 1024);
   });
 
-  it("bounds model load error bodies", async () => {
+  it("suppresses truncated model load error bodies", async () => {
     const body = `${"lmstudio load unavailable ".repeat(512)}tail`;
     const tracked = cancelTrackedResponse(body, { status: 503 });
     const textSpy = vi.spyOn(tracked.response, "text").mockRejectedValue(new Error("unbounded"));
@@ -917,14 +917,124 @@ describe("lmstudio-models", () => {
       modelKey: "qwen3-8b-instruct",
     }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(
-      /LM Studio model load failed \(503\): lmstudio load unavailable/,
-    );
+    expect((error as Error).message).toBe("LM Studio model load failed (503)");
+    expect((error as Error).message).not.toContain("lmstudio load unavailable");
     expect((error as Error).message).not.toContain("tail");
     expect(tracked.wasCanceled()).toBe(true);
     expect(textSpy).not.toHaveBeenCalled();
   });
 
+  it("redacts reflected credentials from model load error body text", async () => {
+    // Upstream proxies may reflect an Authorization header in error bodies.
+    // Sanitize that text through the tool-payload redactor so credentials
+    // never reach the thrown error message.
+    const body = `upstream proxy error: rejected Bearer sk-reflected-secret-abc123xyz`;
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith("/api/v1/models")) {
+        return jsonResponse({
+          models: [{ type: "llm", key: "qwen3-8b-instruct", loaded_instances: [] }],
+        });
+      }
+      if (String(url).endsWith("/api/v1/models/load")) {
+        return new Response(body, { status: 502 });
+      }
+      throw new Error(`Unexpected fetch URL: ${String(url)}`);
+    });
+    vi.stubGlobal("fetch", asFetch(fetchMock));
+
+    const error = await ensureLmstudioModelLoaded({
+      baseUrl: "http://localhost:1234/v1",
+      modelKey: "qwen3-8b-instruct",
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    // The Bearer credential must be absent from the operator-visible error.
+    expect((error as Error).message).not.toMatch(/sk-reflected-secret/);
+    // Safe diagnostics (status code, upstream error label) must still appear.
+    expect((error as Error).message).toMatch(/LM Studio model load failed \(502\)/);
+    expect((error as Error).message).toContain("upstream proxy error");
+  });
+
+  it("redacts short reflected API keys from model load error body text", async () => {
+    // LM Studio accepts short configured API keys that fall below the generic
+    // standalone-Bearer redactor's length threshold; scrub the exact outbound
+    // credential so a reflected `Bearer <key>` value cannot leak.
+    const body = `upstream proxy error: rejected Bearer sk-test`;
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith("/api/v1/models")) {
+        return jsonResponse({
+          models: [{ type: "llm", key: "qwen3-8b-instruct", loaded_instances: [] }],
+        });
+      }
+      if (String(url).endsWith("/api/v1/models/load")) {
+        return new Response(body, { status: 502 });
+      }
+      throw new Error(`Unexpected fetch URL: ${String(url)}`);
+    });
+    vi.stubGlobal("fetch", asFetch(fetchMock));
+
+    const error = await ensureLmstudioModelLoaded({
+      baseUrl: "http://localhost:1234/v1",
+      apiKey: "sk-test",
+      modelKey: "qwen3-8b-instruct",
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toContain("sk-test");
+    expect((error as Error).message).toMatch(/LM Studio model load failed \(502\)/);
+  });
+
+  it("suppresses truncated error bodies so a split credential cannot leak", async () => {
+    // A reflected credential that straddles the 8 KiB byte cap cannot be
+    // reliably redacted, so the whole body must be omitted when truncated.
+    const secret = "split-credential-xyz";
+    const prefix = "x".repeat(8 * 1024 - 5);
+    const tracked = cancelTrackedResponse(`${prefix}Bearer ${secret}${"y".repeat(1000)}`, {
+      status: 502,
+    });
+    const textSpy = vi.spyOn(tracked.response, "text").mockRejectedValue(new Error("unbounded"));
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith("/api/v1/models")) {
+        return jsonResponse({
+          models: [{ type: "llm", key: "qwen3-8b-instruct", loaded_instances: [] }],
+        });
+      }
+      if (String(url).endsWith("/api/v1/models/load")) {
+        return tracked.response;
+      }
+      throw new Error(`Unexpected fetch URL: ${String(url)}`);
+    });
+    vi.stubGlobal("fetch", asFetch(fetchMock));
+
+    const error = await ensureLmstudioModelLoaded({
+      baseUrl: "http://localhost:1234/v1",
+      apiKey: secret,
+      modelKey: "qwen3-8b-instruct",
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("LM Studio model load failed (502)");
+    expect((error as Error).message).not.toContain(secret);
+    expect((error as Error).message).not.toContain("Bearer");
+    expect((error as Error).message).not.toContain(prefix.slice(0, 20));
+    expect(tracked.wasCanceled()).toBe(true);
+    expect(textSpy).not.toHaveBeenCalled();
+  });
+
+  it("reloads model to the clamped default target when already loaded below the default window", async () => {
+    const fetchMock = createModelLoadFetchMock({
+      loadedContextLength: 4096,
+      maxContextLength: 32768,
+    });
+    vi.stubGlobal("fetch", asFetch(fetchMock));
+
+    await expect(
+      ensureLmstudioModelLoaded({
+        baseUrl: "http://localhost:1234/v1",
+        modelKey: "qwen3-8b-instruct",
+      }),
+    ).resolves.toBe("qwen3-8b-instruct");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expectLoadContextLength(fetchMock, 32768);
+  });
   it("loads model with clamped context length and merged headers", async () => {
     const fetchMock = createModelLoadFetchMock({ maxContextLength: 32768 });
     vi.stubGlobal("fetch", asFetch(fetchMock));
