@@ -18,6 +18,7 @@ import {
   resolveSkillCommandInvocation,
 } from "../../skills/discovery/chat-commands.js";
 import type { ExplicitSkillSelection, SkillCommandSpec } from "../../skills/types.js";
+import { normalizeCommandBody } from "../commands-registry-normalize.js";
 import {
   copyReplyPayloadMetadata,
   markCommandReplyForDelivery,
@@ -466,25 +467,20 @@ export async function handleInlineActions(params: {
       }
     }
 
-    const rewrittenBody = skillInvocation.command.promptTemplate
-      ? expandBundleCommandPromptTemplate(
-          skillInvocation.command.promptTemplate,
-          skillInvocation.args,
-        )
-      : [
-          `Use the "${skillInvocation.command.skillName}" skill for this request.`,
-          skillInvocation.args ? `User input:\n${skillInvocation.args}` : null,
-        ]
-          .filter((entry): entry is string => Boolean(entry))
-          .join("\n\n");
-    ctx.Body = rewrittenBody;
-    ctx.agentText = rewrittenBody;
-    ctx.BodyForAgent = rewrittenBody;
-    sessionCtx.Body = rewrittenBody;
-    sessionCtx.agentText = rewrittenBody;
-    sessionCtx.BodyForAgent = rewrittenBody;
-    sessionCtx.BodyStripped = rewrittenBody;
-    cleanedBody = rewrittenBody;
+    if (skillInvocation.command.promptTemplate) {
+      const rewrittenBody = expandBundleCommandPromptTemplate(
+        skillInvocation.command.promptTemplate,
+        skillInvocation.args,
+      );
+      ctx.Body = rewrittenBody;
+      ctx.agentText = rewrittenBody;
+      ctx.BodyForAgent = rewrittenBody;
+      sessionCtx.Body = rewrittenBody;
+      sessionCtx.agentText = rewrittenBody;
+      sessionCtx.BodyForAgent = rewrittenBody;
+      sessionCtx.BodyStripped = rewrittenBody;
+      cleanedBody = rewrittenBody;
+    }
   }
 
   const sendInlineReply = async (reply?: ReplyPayload) => {
@@ -519,11 +515,14 @@ export async function handleInlineActions(params: {
   if (
     allowTextCommands &&
     (hasSkillReferences || hasSkillSlashCandidate) &&
-    !skillInvocation &&
+    !skillInvocation?.command.promptTemplate &&
     (hasSkillSlashCandidate || resolveSlashCommandName(cleanedBody) === null)
   ) {
+    const referenceText = hasSkillSlashCandidate
+      ? normalizeCommandBody(cleanedBody, { botUsername: ctx.BotUsername })
+      : cleanedBody;
     const referenced = expandExplicitSkillReferences({
-      text: cleanedBody,
+      text: referenceText,
       skillCommands,
       allSkillCommands,
     });
