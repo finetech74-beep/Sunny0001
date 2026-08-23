@@ -32,6 +32,7 @@ import {
   clearRecoveredOwnerEmbeddedRuns,
   clearRecoveredOwnerMarkers,
   countActiveCoreModelCalls,
+  diagnosticToolKey,
   type DiagnosticRecoveryEmbeddedRun,
   type DiagnosticRecoveryModelCall,
   type DiagnosticRecoveryTool,
@@ -40,6 +41,7 @@ import {
   ownerRefsForRecovery,
   ownerRefsForStartedEvent,
   pruneActivityStartedBeforeRecoveryCutoff,
+  recordDiagnosticToolProgress,
   rememberRecoveredOwnerStartEventCutoffs,
   shouldIgnoreRecoveredOwnerStartEvent,
 } from "./diagnostic-run-activity-recovery.js";
@@ -47,7 +49,6 @@ import {
   buildDiagnosticSessionActivitySnapshot,
   type DiagnosticSessionActivitySnapshot,
 } from "./diagnostic-run-activity-snapshot.js";
-
 export type { DiagnosticSessionActivitySnapshot } from "./diagnostic-run-activity-snapshot.js";
 export type { DiagnosticEmbeddedRunOwner } from "../infra/diagnostic-model-request-provenance.js";
 
@@ -79,7 +80,7 @@ type ModelStartedActivityEvent = Pick<
 
 type RunProgressEvent = Pick<
   Extract<DiagnosticEventPayload, { type: "run.progress" }>,
-  "runId" | "sessionId" | "sessionKey" | "reason"
+  "runId" | "sessionId" | "sessionKey" | "toolCallId" | "reason"
 > & { progressKind?: "semantic" | "liveness" };
 
 // Quiet-but-alive tools are normal agent behavior; the CLI byte watchdog kills
@@ -260,18 +261,6 @@ function touchSemanticSessionActivity(
   touchSessionActivity(activity, reason, params.now);
 }
 
-function toolKey(event: {
-  runId?: string;
-  sessionId?: string;
-  sessionKey?: string;
-  toolCallId?: string;
-  toolName: string;
-}): string {
-  return `${event.runId ?? event.sessionId ?? event.sessionKey ?? "unknown"}:${
-    event.toolCallId ?? event.toolName
-  }`;
-}
-
 function modelCallKey(event: { runId?: string; provider?: string; model?: string }): string {
   return `${event.runId ?? "unknown"}:${event.provider ?? "provider"}:${event.model ?? "model"}`;
 }
@@ -282,7 +271,7 @@ function recordToolStarted(event: DiagnosticToolStartedActivityEvent): void {
     return;
   }
   const now = Date.now();
-  activity.activeTools.set(toolKey(event), {
+  activity.activeTools.set(diagnosticToolKey(event), {
     runId: event.runId,
     sessionId: event.sessionId,
     sessionKey: event.sessionKey,
@@ -291,6 +280,7 @@ function recordToolStarted(event: DiagnosticToolStartedActivityEvent): void {
     toolCallId: event.toolCallId,
     startedAt: now,
     lastProgressAt: now,
+    lastProgressReason: `tool:${event.toolName}:started`,
   });
   touchSessionActivity(activity, `tool:${event.toolName}:started`, now);
 }
@@ -305,7 +295,7 @@ function recordToolEnded(
   if (!activity) {
     return;
   }
-  activity.activeTools.delete(toolKey(event));
+  activity.activeTools.delete(diagnosticToolKey(event));
   touchSessionActivity(activity, `tool:${event.toolName}:ended`);
 }
 
@@ -419,12 +409,15 @@ function applyRunProgress(params: RunProgressEvent, semantic = false): void {
   if (!activity) {
     return;
   }
+  const now = Date.now();
+  const toolProgressKey = params.toolCallId ? diagnosticToolKey({ ...params, runId }) : undefined;
+  recordDiagnosticToolProgress(activity.activeTools, toolProgressKey, params.reason, now);
   // Only an explicit fact from the current owner may clear its recovery evidence.
   if (!semantic || !runId) {
-    touchSessionActivity(activity, params.reason);
+    touchSessionActivity(activity, params.reason, now);
     return;
   }
-  touchSemanticSessionActivity(activity, params.reason, { runId });
+  touchSemanticSessionActivity(activity, params.reason, { runId, now });
 }
 
 function recordRunCompleted(
