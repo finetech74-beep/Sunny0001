@@ -88,6 +88,7 @@ function mount(patch: Partial<ChatPaneHeaderProps> = {}) {
     workspaceRoot: "/repo/openclaw",
     workspaceLabel: "openclaw",
     workspaceIcon: null,
+    workspaceIconAvailability: false,
     parentSession: null,
     branch: "feature/header",
     branches: [],
@@ -292,17 +293,49 @@ describe("chat pane header", () => {
     expect(container.querySelector(".chat-pane__palette-open")).toBeNull();
   });
 
-  it("places the session menu last in the header action row", () => {
+  it("groups session controls with the identity trail", () => {
     const { container } = mount({
       mergedChrome: true,
       onClosePane: vi.fn(),
       sessionMenuAction: html`<button data-action="session-menu"></button>`,
+      sharingControl: html`<button data-action="sharing"></button>`,
+      presence: html`<span data-slot="presence"></span>`,
     });
+    const controls = container.querySelector(".chat-pane__session-controls");
+    const identity = container.querySelector(".chat-pane__session-identity");
     const actions = container.querySelector(".chat-pane__actions");
 
-    expect(actions?.lastElementChild?.getAttribute("data-action")).toBe("session-menu");
+    expect(identity?.querySelector('[data-action="session-menu"]')).not.toBeNull();
+    expect(controls?.querySelectorAll("[data-action], [data-slot]")).toHaveLength(2);
+    expect(actions?.querySelector('[data-action="session-menu"]')).toBeNull();
     expect(actions?.querySelector(".chat-pane__palette-open")).not.toBeNull();
     expect(actions?.querySelector(".chat-pane__close-pane")).not.toBeNull();
+  });
+
+  it("omits people controls when the session menu is the only identity action", () => {
+    const { container } = mount({ sessionMenuAction: html`<button></button>` });
+    expect(container.querySelector(".chat-pane__session-controls")).toBeNull();
+  });
+
+  it("uses the app tooltip for the header owner without a native title", async () => {
+    const { container } = mount({
+      showOwnerChip: true,
+      ownerViewing: true,
+      session: row({
+        owner: { actor: { type: "human", id: "profile-ada", label: "Ada" } },
+      }),
+    });
+    const ownerChip = container.querySelector<HTMLElement & { updateComplete: Promise<boolean> }>(
+      "openclaw-session-owner-chip",
+    );
+    await ownerChip?.updateComplete;
+    const owner = ownerChip?.querySelector<HTMLElement>(".session-owner-chip");
+
+    expect(owner?.hasAttribute("title")).toBe(false);
+    expect(
+      (owner?.closest("openclaw-tooltip") as (HTMLElement & { content?: string }) | null)?.content,
+    ).toBe("Created by Ada");
+    expect(owner?.getAttribute("aria-label")).toContain("viewing now");
   });
 
   it("moves narrow session actions into the compact menu", () => {
@@ -434,14 +467,14 @@ describe("chat pane header", () => {
     expect(container.querySelector(".chat-pane__placement-chip")).toBeNull();
   });
 
-  it("places pane presence between the identity trail and face control", () => {
+  it("keeps pane presence inside the identity trail", () => {
     const { container } = mount({
       presence: html`<span data-slot="presence"></span>`,
       faceControl: html`<span data-slot="face"></span>`,
     });
     const crumbs = container.querySelector(".chat-pane__crumbs");
-    expect(crumbs?.nextElementSibling?.getAttribute("data-slot")).toBe("presence");
-    expect(crumbs?.nextElementSibling?.nextElementSibling?.getAttribute("data-slot")).toBe("face");
+    expect(crumbs?.querySelector('[data-slot="presence"]')).not.toBeNull();
+    expect(crumbs?.nextElementSibling?.getAttribute("data-slot")).toBe("face");
   });
 
   it("leads with the project, then a separator, then the session title", () => {
@@ -451,12 +484,57 @@ describe("chat pane header", () => {
     expect(segments).toEqual([
       "chat-pane__workspace-menu",
       "chat-pane__crumb-sep",
-      "chat-pane__session-title chat-pane__session-title-button",
+      "chat-pane__session-identity",
     ]);
     expect(crumbs?.querySelector(".chat-pane__crumb-sep")?.textContent).toBe("/");
     expect(crumbs?.querySelector(".chat-pane__crumb-sep")?.getAttribute("aria-hidden")).toBe(
       "true",
     );
+    expect(crumbs?.querySelector(".chat-pane__workspace-chip")?.textContent?.trim()).toBe(
+      "openclaw",
+    );
+  });
+
+  it("uses a custom project icon without repeating the project name or slash", () => {
+    const { container } = mount({
+      workspaceIconAvailability: true,
+      workspaceIcon: {
+        routeUrl: "/__openclaw__/workspace-icon/agent%3Amain%3Atest",
+        authTokens: [],
+        authReady: false,
+      },
+    });
+    const crumbs = container.querySelector(".chat-pane__crumbs");
+
+    expect([...(crumbs?.children ?? [])].map((child) => child.className)).toEqual([
+      "chat-pane__workspace-menu",
+      "chat-pane__session-identity",
+    ]);
+    expect(crumbs?.querySelector(".chat-pane__crumb-sep")).toBeNull();
+    expect(crumbs?.querySelector("openclaw-workspace-icon")).not.toBeNull();
+    expect(crumbs?.querySelector(".chat-pane__workspace-chip")?.textContent?.trim()).toBe("");
+    expect(crumbs?.querySelector(".chat-pane__session-title-text")?.textContent).toBe(
+      "Session title",
+    );
+  });
+
+  it("keeps an unresolved project icon neutral without painting the fallback label", () => {
+    const { container } = mount({
+      workspaceIconAvailability: null,
+      workspaceIcon: {
+        routeUrl: "/__openclaw__/workspace-icon/agent%3Amain%3Atest",
+        authTokens: [],
+        authReady: false,
+      },
+    });
+    const crumbs = container.querySelector(".chat-pane__crumbs");
+
+    expect([...(crumbs?.children ?? [])].map((child) => child.className)).toEqual([
+      "chat-pane__workspace-menu",
+      "chat-pane__session-identity",
+    ]);
+    expect(crumbs?.querySelector(".chat-pane__crumb-sep")).toBeNull();
+    expect(crumbs?.querySelector(".chat-pane__workspace-chip")?.textContent?.trim()).toBe("");
   });
 
   it("places a clickable parent between the project and child session", () => {
@@ -469,7 +547,7 @@ describe("chat pane header", () => {
       "chat-pane__crumb-sep",
       "chat-pane__parent-session",
       "chat-pane__crumb-sep",
-      "chat-pane__session-title chat-pane__session-title-button",
+      "chat-pane__session-identity",
     ]);
     const parent = crumbs?.querySelector<HTMLButtonElement>(".chat-pane__parent-session");
     expect(parent?.textContent?.trim()).toBe("Release prep");
@@ -481,8 +559,20 @@ describe("chat pane header", () => {
     const { container } = mount({ workspaceLabel: null, workspaceRoot: null });
     expect(container.querySelector(".chat-pane__crumb-sep")).toBeNull();
     expect(container.querySelector(".chat-pane__crumbs")?.firstElementChild?.className).toContain(
-      "chat-pane__session-title",
+      "chat-pane__session-identity",
     );
+  });
+
+  it("holds the title's position and height through a rename", () => {
+    const rest = mount();
+    const editing = mount({ editing: true, renameValue: "Session title" });
+    const restIdentity = rest.container.querySelector(".chat-pane__session-identity");
+    const editIdentity = editing.container.querySelector(".chat-pane__session-identity");
+
+    // Same slot in the same group: renaming replaces the title in place rather
+    // than reflowing the trail around a wider control.
+    expect(restIdentity?.children).toHaveLength(editIdentity?.children.length ?? -1);
+    expect(editIdentity?.lastElementChild?.className).toBe("chat-pane__session-title-input");
   });
 
   it("keeps the rename input inside the trail so the project stays visible", () => {
@@ -520,8 +610,10 @@ describe("chat pane header", () => {
         participants: [
           { type: "human", id: "profile-bob", label: "Bob" },
           { type: "agent", id: "research", label: "Research" },
+          { type: "human", id: "profile-carol", label: "Carol" },
+          { type: "agent", id: "release", label: "Release" },
         ],
-        participantCount: 2,
+        participantCount: 4,
       }),
     });
     const facepile = mounted.container.querySelector<
@@ -535,6 +627,24 @@ describe("chat pane header", () => {
         avatar.getAttribute("data-viewer-id"),
       ),
     ).toEqual(["profile-bob", "research"]);
+    expect(facepile?.querySelector(".viewer-avatar--overflow")?.textContent?.trim()).toBe("+2");
+    const tooltips = [...(facepile?.querySelectorAll("openclaw-tooltip") ?? [])];
+    expect(
+      tooltips
+        .slice(0, 2)
+        .map((tooltip) => (tooltip as HTMLElement & { content?: string }).content),
+    ).toEqual(["Bob · Member", "Research · Agent"]);
+    const hiddenMemberRows = tooltips[2]?.querySelectorAll(
+      ".viewer-facepile__overflow-tooltip-row",
+    );
+    expect(
+      [...(hiddenMemberRows ?? [])].map((row) =>
+        row.querySelector(".viewer-facepile__overflow-tooltip-label")?.textContent?.trim(),
+      ),
+    ).toEqual(["Carol · Member", "Release · Agent"]);
+    expect(tooltips[2]?.querySelectorAll('openclaw-viewer-avatar[variant="tooltip"]')).toHaveLength(
+      2,
+    );
   });
 
   it.each([
@@ -593,7 +703,7 @@ describe("chat pane header", () => {
     expect(facepile !== null).toBe(expectedViewers.length > 0);
   });
 
-  it("updates the header owner vitality from live session presence", async () => {
+  it("keeps the header owner fully visible while reflecting live session presence", async () => {
     const sessionKey = "agent:main:current";
     const owners = [
       { type: "human" as const, id: "profile-ada", label: "Ada" },
@@ -611,9 +721,9 @@ describe("chat pane header", () => {
     >("openclaw-session-owner-chip");
 
     await ownerChip?.updateComplete;
-    expect(mounted.container.querySelector(".session-owner-chip--header")?.classList).toContain(
-      "session-owner-chip--away",
-    );
+    const ownerAvatar = mounted.container.querySelector<HTMLElement>(".session-owner-chip--header");
+    expect(ownerAvatar?.classList).not.toContain("session-owner-chip--away");
+    expect(ownerAvatar?.getAttribute("aria-label")).not.toContain("viewing now");
     mounted.pane.presencePayload = {
       presence: [
         {
@@ -630,6 +740,11 @@ describe("chat pane header", () => {
     expect(mounted.container.querySelector(".session-owner-chip--header")?.classList).not.toContain(
       "session-owner-chip--away",
     );
+    expect(
+      mounted.container
+        .querySelector<HTMLElement>(".session-owner-chip--header")
+        ?.getAttribute("aria-label"),
+    ).toContain("viewing now");
   });
 
   it("renders the durable session actor avatar with the header attribution semantics", async () => {
@@ -658,7 +773,10 @@ describe("chat pane header", () => {
     });
     const chip = mounted.container.querySelector(".session-owner-chip--header");
     expect(chip?.getAttribute("aria-label")).toBe("Created by Ada");
-    expect(chip?.getAttribute("title")).toBe("Created by Ada");
+    expect(chip?.hasAttribute("title")).toBe(false);
+    expect(
+      (chip?.closest("openclaw-tooltip") as (HTMLElement & { content?: string }) | null)?.content,
+    ).toBe("Created by Ada");
   });
 
   it("routes Enter and Escape from the rename input", () => {
@@ -826,8 +944,11 @@ describe("chat pane parent resolution", () => {
 });
 
 describe("chat pane workspace chip icon", () => {
-  async function mountChip(workspaceIcon: ChatPaneHeaderProps["workspaceIcon"]) {
-    const { container } = mount({ workspaceIcon });
+  async function mountChip(
+    workspaceIcon: ChatPaneHeaderProps["workspaceIcon"],
+    onWorkspaceIconAvailabilityChange?: (available: boolean | null) => void,
+  ) {
+    const { container } = mount({ workspaceIcon, onWorkspaceIconAvailabilityChange });
     const element = container.querySelector("openclaw-workspace-icon") as
       | (HTMLElement & { updateComplete?: Promise<unknown> })
       | null;
@@ -872,6 +993,64 @@ describe("chat pane workspace chip icon", () => {
     expect(container.querySelector(".workspace-icon")).toBeNull();
     expect(container.querySelector(".chat-pane__workspace-chip svg")).not.toBeNull();
     fetchSpy.mockRestore();
+  });
+
+  it("reports when the gateway project icon has loaded", async () => {
+    const png = new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      blob: async () => png,
+    } as unknown as Response);
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:workspace-icon");
+    const onWorkspaceIconAvailabilityChange = vi.fn();
+    try {
+      const { element } = await mountChip(
+        {
+          routeUrl: "/__openclaw__/workspace-icon/agent%3Amain%3Aone",
+          authTokens: ["token"],
+          authReady: true,
+        },
+        onWorkspaceIconAvailabilityChange,
+      );
+      await element?.updateComplete;
+
+      await vi.waitFor(() =>
+        expect(onWorkspaceIconAvailabilityChange).toHaveBeenLastCalledWith(true),
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("reports a project icon as pending until the gateway confirms it is absent", async () => {
+    let resolveRoute: ((response: Response) => void) | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveRoute = resolve;
+        }),
+    );
+    const onWorkspaceIconAvailabilityChange = vi.fn();
+    try {
+      const { element } = await mountChip(
+        {
+          routeUrl: "/__openclaw__/workspace-icon/agent%3Amain%3Amissing",
+          authTokens: ["token"],
+          authReady: true,
+        },
+        onWorkspaceIconAvailabilityChange,
+      );
+
+      expect(onWorkspaceIconAvailabilityChange).toHaveBeenLastCalledWith(null);
+      resolveRoute?.({ ok: false, status: 404 } as Response);
+      await element?.updateComplete;
+      await vi.waitFor(() =>
+        expect(onWorkspaceIconAvailabilityChange).toHaveBeenLastCalledWith(false),
+      );
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("recovers the workspace icon after a transient route timeout", async () => {

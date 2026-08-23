@@ -147,13 +147,28 @@ suite.define(() => {
   it("keeps the web expand/collapse controls in plain browsers", async () => {
     const page = await openPage({ nativeNav: false });
 
-    const toggle = page.locator(".shell-chrome-controls__nav-toggle");
-    await expect.poll(() => toggle.isVisible()).toBe(true);
-    await expect.poll(() => toggle.getAttribute("aria-label")).toBe("Collapse sidebar");
-    await toggle.click();
-    await expect.poll(() => toggle.getAttribute("aria-label")).toBe("Expand sidebar");
-    await toggle.click();
-    await expect.poll(() => toggle.getAttribute("aria-label")).toBe("Collapse sidebar");
+    const collapse = page.locator(".sidebar-brand__collapse");
+    await expect.poll(() => collapse.isVisible()).toBe(true);
+    await expect.poll(() => collapse.getAttribute("aria-label")).toBe("Collapse sidebar");
+    await collapse.click();
+    const expand = page.locator(".shell-chrome-controls__nav-toggle");
+    await expect.poll(() => expand.isVisible()).toBe(true);
+    await expect.poll(() => expand.getAttribute("aria-label")).toBe("Expand sidebar");
+    await expect
+      .poll(() => page.locator(".shell-chrome-controls__separator").isVisible())
+      .toBe(true);
+    await expand.focus();
+    await page.keyboard.press("Meta+b");
+    await expect.poll(() => collapse.isVisible()).toBe(true);
+    await expect
+      .poll(() => collapse.evaluate((element) => element === document.activeElement))
+      .toBe(true);
+    await collapse.click();
+    await expand.click();
+    await expect.poll(() => collapse.isVisible()).toBe(true);
+    await expect
+      .poll(() => collapse.evaluate((element) => element === document.activeElement))
+      .toBe(true);
   });
 
   it("keeps pointer-triggered sidebar focus from opening its tooltip", async () => {
@@ -207,9 +222,10 @@ suite.define(() => {
     });
     expect(initialWidth).toBeGreaterThan(0);
 
-    // Expanded native-nav hosts keep the cluster's search (no native search
-    // control exists while the rail is open) but hide the duplicate nav toggle.
-    await expect.poll(() => page.locator(".shell-chrome-controls__search").isVisible()).toBe(true);
+    // Expanded native-nav hosts keep search in the sidebar header while both
+    // duplicate in-page collapse controls stay hidden.
+    await expect.poll(() => page.locator(".sidebar-brand__search").isVisible()).toBe(true);
+    await expect.poll(() => page.locator(".sidebar-brand__collapse").isVisible()).toBe(false);
     await expect
       .poll(() => page.locator(".shell-chrome-controls__nav-toggle").isVisible())
       .toBe(false);
