@@ -321,6 +321,17 @@ export const icons = {
     <path d="M19.071 19.071A10 10 0 0 1 12 22 14.5 14.5 0 0 1 8.44 8.45" />
     <path d="M2 12h10" />
     <path d="m2 2 20 20" />`),
+  queueList: strokeIcon(svg` <path d="M8 6h13" />
+    <path d="M8 12h13" />
+    <path d="M8 18h13" />
+    <circle cx="3" cy="6" r="1" />
+    <circle cx="3" cy="12" r="1" />
+    <circle cx="3" cy="18" r="1" />`),
+  listEnd: strokeIcon(svg` <path d="M16 5H3" />
+    <path d="M16 12H3" />
+    <path d="M9 19H3" />
+    <path d="m16 16-3 3 3 3" />
+    <path d="M21 5v12a2 2 0 0 1-2 2h-6" />`),
 
   ...toolIcons,
 } as const;
