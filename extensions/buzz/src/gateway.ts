@@ -7,6 +7,12 @@ import { computeBackoff, sleepWithAbort } from "openclaw/plugin-sdk/runtime-env"
 import type { ChannelGatewayContext } from "../runtime-api.js";
 import { sendBuzzTextOneShot, startBuzzBus, type BuzzBus } from "./buzz-bus.js";
 import { handleBuzzInbound } from "./inbound.js";
+import {
+  advanceBuzzRecoveryWatermark,
+  createBuzzRecoveryFrontier,
+  openBuzzRecoveryWatermarkStore,
+  resolveBuzzColdStartSince,
+} from "./recovery-watermark.js";
 import { getBuzzRuntime } from "./runtime.js";
 import { buildBuzzTarget, isConfiguredBuzzChannel, parseBuzzTarget } from "./target.js";
 import {
@@ -77,6 +83,26 @@ export async function startBuzzGatewayAccount(ctx: ChannelGatewayContext<Resolve
   const configuredChannelIds = new Set(channelIds);
   const profileName = resolveBuzzProfileName({ cfg: ctx.cfg, account, channelIds });
 
+  const watermarkStore = openBuzzRecoveryWatermarkStore({
+    accountId: account.accountId,
+    onError: (error) => {
+      ctx.log?.warn?.(
+        `[${account.accountId}] Buzz recovery watermark unavailable: ${error.message}`,
+      );
+    },
+  });
+  const reportWatermarkError = (error: Error) => {
+    ctx.log?.warn?.(`[${account.accountId}] Buzz recovery watermark failed: ${error.message}`);
+  };
+  const commitRecoveryCheckpoint = (channelId: string, seconds: number) => {
+    void advanceBuzzRecoveryWatermark({
+      store: watermarkStore,
+      channelId,
+      seconds,
+      onError: reportWatermarkError,
+    });
+  };
+
   let hasAttemptedSession = false;
   let reconnectAttempt = 0;
   while (!ctx.abortSignal.aborted) {
@@ -88,9 +114,24 @@ export async function startBuzzGatewayAccount(ctx: ChannelGatewayContext<Resolve
       reportBusFailure = resolve;
     });
     try {
-      const sessionSince =
-        Math.floor(Date.now() / 1000) - (hasAttemptedSession ? RECONNECT_LOOKBACK_SECONDS : 0);
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const reconnectSince = nowSeconds - RECONNECT_LOOKBACK_SECONDS;
+      const coldStartSince = hasAttemptedSession
+        ? undefined
+        : await resolveBuzzColdStartSince({
+            store: watermarkStore,
+            channelIds,
+            nowSeconds,
+            lookbackSeconds: RECONNECT_LOOKBACK_SECONDS,
+            onError: reportWatermarkError,
+          });
       hasAttemptedSession = true;
+      const sinceFor = (channelId: string) =>
+        coldStartSince ? (coldStartSince.get(channelId) ?? nowSeconds) : reconnectSince;
+      const recoveryFrontier = createBuzzRecoveryFrontier({
+        sinceFor,
+        onCheckpoint: commitRecoveryCheckpoint,
+      });
       bus = await startBuzzBus({
         accountId: account.accountId,
         relayUrl: account.relayUrl,
@@ -98,7 +139,8 @@ export async function startBuzzGatewayAccount(ctx: ChannelGatewayContext<Resolve
         authTag: account.authTag,
         profileName,
         channelIds,
-        since: sessionSince,
+        since: sinceFor,
+        recoveryFrontier,
         signal: ctx.abortSignal,
         onMessage: async (message, sessionBus, signal) => {
           // Subscription filters reduce traffic, but relay events remain untrusted.
