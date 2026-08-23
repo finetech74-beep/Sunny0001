@@ -201,6 +201,21 @@ function isOpenClawStableCorrectionVersion(value: string): boolean {
   return parsed !== null && isOpenClawCorrectionSemver(parsed);
 }
 
+/**
+ * Resolves the release cohort a version belongs to. Stable correction releases
+ * (`2026.7.1-2`) ship from the same cohort as their base release (`2026.7.1`),
+ * so callers comparing or targeting a cohort must normalize both ends here
+ * instead of deriving the rule again.
+ */
+export function resolveOpenClawReleaseCohortVersion(value: string): string {
+  const trimmed = value.trim();
+  const parsed = parseOpenClawReleaseVersion(trimmed);
+  if (!parsed || !isOpenClawCorrectionSemver(parsed)) {
+    return trimmed;
+  }
+  return `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+}
+
 /** Compares OpenClaw monthly patch release versions across alpha, beta, stable, and corrections. */
 export function compareOpenClawReleaseVersions(left: string, right: string): number | null {
   const parsedLeft = parseOpenClawReleaseVersion(left);
