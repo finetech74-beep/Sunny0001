@@ -367,6 +367,7 @@ export async function executePreparedReplyRun(state: PreparedReplyRunAdmission) 
       ? { onQueueDisposition: opts.onFollowupQueueDisposition }
       : {}),
     messageId: sessionCtx.MessageSidFull ?? sessionCtx.MessageSid,
+    messageIds: sessionCtx.MessageSids,
     summaryLine: baseBodyTrimmedRaw,
     ...(queuedToolsAllow !== undefined ? { toolsAllow: queuedToolsAllow } : {}),
     ...(opts?.disableTools !== undefined ? { disableTools: opts.disableTools } : {}),
