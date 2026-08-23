@@ -812,6 +812,34 @@ describe("CronService persists delivered status", () => {
     expectDeliveryNotRequested(updated);
   });
 
+  // Regression for the resolveDeliveryState fold-in: `none` means the runner does not
+  // deliver, not that nothing was delivered — for this mode `delivered` already is the
+  // verified message-tool send, so it must persist "delivered", not "not-requested".
+  it("persists lastDeliveryStatus=delivered for a verified none-mode agent send", async () => {
+    const updated = await runIsolatedJobAndReadState({
+      job: buildIsolatedAgentTurnJob("delivery-none-verified-send"),
+      delivered: true,
+    });
+    expectSuccessfulCronRun(updated);
+    expect(updated?.state.lastDelivered).toBe(true);
+    expect(updated?.state.lastDeliveryStatus).toBe("delivered");
+    expect(updated?.state.lastDeliveryError).toBeUndefined();
+  });
+
+  it("emits delivered in the finished event for a verified none-mode agent send", async () => {
+    let capturedEvent: { jobId: string; delivered?: boolean; deliveryStatus?: string } | undefined;
+    await runIsolatedJobAndReadState({
+      job: buildIsolatedAgentTurnJob("delivery-none-verified-send-event"),
+      delivered: true,
+      onFinished: (evt) => {
+        capturedEvent = evt;
+      },
+    });
+
+    expect(capturedEvent?.delivered).toBe(true);
+    expect(capturedEvent?.deliveryStatus).toBe("delivered");
+  });
+
   it("preserves delivery errors when requested delivery reports not delivered", async () => {
     const updated = await runIsolatedJobAndReadState({
       job: buildAnnounceIsolatedAgentTurnJob("delivery-requested-error"),
