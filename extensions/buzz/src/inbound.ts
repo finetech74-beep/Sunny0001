@@ -162,7 +162,7 @@ export async function handleBuzzInbound(params: {
           channelId,
           text,
           threadId: message.threadId,
-          replyToId: message.id,
+          replyToId: message.threadId ?? message.id,
         });
       },
       onError: (error) => {
@@ -178,7 +178,7 @@ export async function handleBuzzInbound(params: {
           await bus.sendTyping({
             channelId,
             threadId: message.threadId,
-            replyToId: message.id,
+            replyToId: message.threadId ?? message.id,
           });
         },
         keepaliveIntervalMs: 3_000,

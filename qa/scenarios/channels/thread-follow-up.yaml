@@ -9,10 +9,10 @@ scenario:
       - channels.native-threads
     secondary:
       - channels.automatic-final-reply
-  objective: Verify a follow-up sent inside a thread receives one reply in the same thread.
+  objective: Verify later replies in a thread remain direct children of the original root.
   successCriteria:
     - The transport accepts a normalized threaded inbound message.
-    - The visible reply carries the same normalized thread id.
+    - Each later visible Buzz reply carries the root as both its thread id and direct reply target.
     - No matching reply leaks into the top-level conversation.
   docsRefs:
     - docs/channels/qa-channel.md
@@ -29,6 +29,7 @@ scenario:
     config:
       rootMarker: QA-THREAD-ROOT-OK
       replyMarker: QA-THREAD-FOLLOW-UP-OK
+      secondReplyMarker: QA-THREAD-FOLLOW-UP-TWO-OK
 
 flow:
   steps:
@@ -105,6 +106,7 @@ flow:
               expr: "`${transport.id === 'qa-channel' ? '' : '@openclaw '}Reply exactly: ${config.replyMarker}`"
             threadId:
               ref: threadId
+          saveAs: followUpInbound
         - waitForOutbound:
             conversation:
               id:
@@ -120,8 +122,56 @@ flow:
             timeoutMs:
               expr: liveTurnTimeoutMs(env, 45000)
           saveAs: outbound
+        - if:
+            expr: transport.id === 'buzz'
+            then:
+              - assert:
+                  expr: outbound.replyToId === threadId && outbound.replyToId !== followUpInbound.id
+                  message: Buzz reply 1 nested below the thread root
         - assert:
             expr: "!state.getSnapshot().messages.some((candidate) => candidate.direction === 'outbound' && String(candidate.text ?? '').includes(config.replyMarker) && candidate.threadId !== threadId)"
             message:
               expr: "`thread reply leaked outside ${threadId}; transcript=${formatTransportTranscript(state, { conversationId })}`"
-      detailsExpr: "`${outbound.threadId}: ${outbound.text}`"
+        - set: secondOutboundStartIndex
+          value:
+            expr: state.getSnapshot().messages.filter((candidate) => candidate.direction === 'outbound').length
+        - sendInbound:
+            conversation:
+              id:
+                ref: conversationId
+              kind:
+                ref: conversationKind
+            senderId:
+              ref: senderId
+            senderName: QA Driver
+            text:
+              expr: "`${transport.id === 'qa-channel' ? '' : '@openclaw '}Reply exactly: ${config.secondReplyMarker}`"
+            threadId:
+              ref: threadId
+          saveAs: secondFollowUpInbound
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: conversationId
+              kind:
+                ref: conversationKind
+            sinceIndex:
+              ref: secondOutboundStartIndex
+            textIncludes:
+              ref: config.secondReplyMarker
+            threadId:
+              ref: threadId
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 45000)
+          saveAs: secondOutbound
+        - if:
+            expr: transport.id === 'buzz'
+            then:
+              - assert:
+                  expr: secondOutbound.replyToId === threadId && secondOutbound.replyToId !== secondFollowUpInbound.id
+                  message: Buzz reply 2 nested below the thread root
+        - assert:
+            expr: "!state.getSnapshot().messages.some((candidate) => candidate.direction === 'outbound' && String(candidate.text ?? '').includes(config.secondReplyMarker) && candidate.threadId !== threadId)"
+            message:
+              expr: "`second thread reply leaked outside ${threadId}; transcript=${formatTransportTranscript(state, { conversationId })}`"
+      detailsExpr: "JSON.stringify({ harness: transport.id === 'buzz' ? 'Buzz live relay + QA Lab + ephemeral Gateway + mock-openai' : 'QA Lab + ephemeral Gateway', verdict: 'PASS', scenario: scenario.id, transport: transport.id, directRepliesAnchoredToRoot: transport.id !== 'buzz' || [outbound, secondOutbound].every((candidate) => candidate.replyToId === threadId), topLevelLeak: false })"

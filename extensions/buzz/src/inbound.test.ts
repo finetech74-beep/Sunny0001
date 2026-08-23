@@ -296,7 +296,7 @@ describe("handleBuzzInbound", () => {
     expect(runtime.channel.inbound.dispatch).not.toHaveBeenCalled();
   });
 
-  it("preserves Buzz thread and reply identifiers for agent replies", async () => {
+  it("anchors Buzz agent replies and typing to the original thread root", async () => {
     const runtime = createPluginRuntimeMock();
     setBuzzRuntime(runtime);
     const bus = createBus();
@@ -329,7 +329,7 @@ describe("handleBuzzInbound", () => {
       channelId: ROOM_ID,
       text: "threaded reply to @Alice",
       threadId: "event-root",
-      replyToId: "event-reply",
+      replyToId: "event-root",
     });
 
     const typing = dispatch.replyPipeline?.typing;
@@ -338,7 +338,37 @@ describe("handleBuzzInbound", () => {
     expect(bus.sendTyping).toHaveBeenCalledWith({
       channelId: ROOM_ID,
       threadId: "event-root",
-      replyToId: "event-reply",
+      replyToId: "event-root",
+    });
+  });
+
+  it("replies directly to a top-level Buzz message", async () => {
+    const runtime = createPluginRuntimeMock();
+    setBuzzRuntime(runtime);
+    const bus = createBus();
+
+    await handleBuzzInbound({
+      account: createAccount(),
+      cfg: {} satisfies OpenClawConfig,
+      bus,
+      message: createMessage({ id: "event-top", mentionedPubkeys: [BOT_PUBLIC_KEY] }),
+      signal: createSignal(),
+    });
+
+    const dispatch = firstDispatch(runtime);
+    await dispatch.delivery.deliver({ text: "top-level reply" }, { kind: "final" });
+    expect(bus.sendText).toHaveBeenCalledWith({
+      channelId: ROOM_ID,
+      text: "top-level reply",
+      threadId: undefined,
+      replyToId: "event-top",
+    });
+
+    await dispatch.replyPipeline?.typing?.start();
+    expect(bus.sendTyping).toHaveBeenCalledWith({
+      channelId: ROOM_ID,
+      threadId: undefined,
+      replyToId: "event-top",
     });
   });
 
