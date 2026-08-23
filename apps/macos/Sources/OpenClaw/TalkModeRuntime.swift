@@ -90,8 +90,35 @@ actor TalkModeRuntime {
     private var lastPlaybackWasPCM: Bool = false
 
     private var silenceWindow: TimeInterval = .init(TalkModeRuntime.defaultSilenceTimeoutMs) / 1000
+    private var idleTimeout: TimeInterval?
+    private var lastInteractionAt: Date?
+    private static let idleSpeechRecognitionGrace: TimeInterval = 1.0
     private let minSpeechRMS: Double = 1e-3
     private let speechBoostFactor: Double = 6.0
+
+    static func shouldExpireIdleTimeout(
+        now: Date,
+        lastInteractionAt: Date,
+        idleTimeout: TimeInterval,
+        lastSpeechEnergyAt: Date?,
+        speechRecognitionGrace: TimeInterval) -> Bool
+    {
+        guard idleTimeout > 0 else { return false }
+        let deadline = lastInteractionAt.addingTimeInterval(idleTimeout)
+        guard now >= deadline else { return false }
+        // Raw energy may precede transcription near the deadline, but it never
+        // moves the deadline. Grace is hard-capped at deadline + grace so
+        // continuous ambient sound cannot keep Talk alive.
+        guard speechRecognitionGrace > 0,
+              now < deadline.addingTimeInterval(speechRecognitionGrace),
+              let lastSpeechEnergyAt,
+              lastSpeechEnergyAt <= now,
+              now.timeIntervalSince(lastSpeechEnergyAt) <= speechRecognitionGrace
+        else {
+            return true
+        }
+        return false
+    }
 
     static func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
         SpeechRecognitionRequestPolicy.configureInteractiveTranscription(request)
@@ -120,6 +147,7 @@ actor TalkModeRuntime {
         if paused {
             self.lastTranscript = ""
             self.lastHeard = nil
+            self.lastInteractionAt = nil
             self.lastSpeechEnergyAt = nil
             await MainActor.run { TalkModeController.shared.updatePartialTranscript("") }
             await self.stopRecognition()
@@ -160,6 +188,7 @@ actor TalkModeRuntime {
         await self.startRecognition()
         guard self.isCurrent(gen) else { return }
         self.phase = .listening
+        self.lastInteractionAt = Date()
         await MainActor.run { TalkModeController.shared.updatePhase(.listening) }
         self.startSilenceMonitor()
     }
@@ -177,6 +206,7 @@ actor TalkModeRuntime {
 
         self.lastTranscript = ""
         self.lastHeard = nil
+        self.lastInteractionAt = nil
         self.lastSpeechEnergyAt = nil
         self.phase = .idle
         await self.stopRecognition()
@@ -357,6 +387,7 @@ actor TalkModeRuntime {
         if !trimmed.isEmpty {
             self.lastTranscript = trimmed
             self.lastHeard = Date()
+            self.lastInteractionAt = self.lastHeard
         }
 
         await MainActor.run { TalkModeController.shared.updatePartialTranscript(trimmed) }
@@ -384,7 +415,10 @@ actor TalkModeRuntime {
 
     private func checkSilence() async {
         guard !self.isPaused else { return }
-        guard self.phase == .listening else { return }
+        // Idle expiry runs in every active phase so a stalled reply or long
+        // playback still deactivates Talk after the configured deadline.
+        await self.checkIdleTimeout()
+        guard self.isEnabled, self.phase == .listening else { return }
         let transcript = self.lastTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !transcript.isEmpty else { return }
         guard let lastHeard else { return }
@@ -393,10 +427,35 @@ actor TalkModeRuntime {
         await self.finalizeTranscript(transcript)
     }
 
+    private func checkIdleTimeout() async {
+        guard let idleTimeout else { return }
+        let anchor = self.lastInteractionAt ?? Date()
+        if self.lastInteractionAt == nil {
+            self.lastInteractionAt = anchor
+        }
+        let now = Date()
+        guard Self.shouldExpireIdleTimeout(
+            now: now,
+            lastInteractionAt: anchor,
+            idleTimeout: idleTimeout,
+            lastSpeechEnergyAt: self.lastSpeechEnergyAt,
+            speechRecognitionGrace: Self.idleSpeechRecognitionGrace)
+        else { return }
+        let elapsed = now.timeIntervalSince(anchor)
+        self.logger.info("talk idle timeout expired after \(elapsed, privacy: .public)s")
+        self.lastTranscript = ""
+        self.lastHeard = nil
+        // Tear down locally first so a leftover partial cannot still be sent
+        // while AppState's unstructured Talk disable task is in flight.
+        await self.setEnabled(false)
+        await AppStateStore.shared.setTalkEnabled(false)
+    }
+
     private func startListening() async {
         self.phase = .listening
         self.lastTranscript = ""
         self.lastHeard = nil
+        self.lastInteractionAt = Date()
         await MainActor.run {
             TalkModeController.shared.updatePhase(.listening)
             TalkModeController.shared.updateLevel(0)
@@ -407,6 +466,7 @@ actor TalkModeRuntime {
     private func finalizeTranscript(_ text: String) async {
         self.lastTranscript = ""
         self.lastHeard = nil
+        self.lastInteractionAt = Date()
         self.phase = .thinking
         await MainActor.run {
             TalkModeController.shared.commitTranscript(text)
@@ -588,6 +648,8 @@ extension TalkModeRuntime {
                 return
             }
             guard self.isCurrent(gen) else { return }
+            // Reset idle anchor so the timeout does not fire during playback.
+            self.lastInteractionAt = Date()
 
             self.logger.info("talk assistant text len=\(assistantText.count, privacy: .public)")
             await self.playAssistant(text: assistantText)
@@ -605,6 +667,7 @@ extension TalkModeRuntime {
         if self.isPaused {
             self.lastTranscript = ""
             self.lastHeard = nil
+            self.lastInteractionAt = nil
             self.lastSpeechEnergyAt = nil
             await MainActor.run {
                 TalkModeController.shared.updateLevel(0)
@@ -1335,6 +1398,7 @@ extension TalkModeRuntime {
                         "\(configuredSilenceMs, privacy: .public)ms -> 2000ms")
         }
         self.silenceWindow = TimeInterval(effectiveSilenceMs) / 1000
+        self.idleTimeout = cfg.idleTimeoutS.map(TimeInterval.init)
         self.speechLocaleID = cfg.speechLocaleID
         self.apiKey = cfg.apiKey
         self.mlxReferenceAudioPath = cfg.referenceAudioPath
@@ -1351,6 +1415,7 @@ extension TalkModeRuntime {
                     "apiKey=\(hasApiKey, privacy: .public) " +
                     "interrupt=\(cfg.interruptOnSpeech, privacy: .public) " +
                     "silenceTimeoutMs=\(cfg.silenceTimeoutMs, privacy: .public) " +
+                    "idleTimeoutS=\(cfg.idleTimeoutS ?? 0, privacy: .public) " +
                     "speechLocale=\(cfg.speechLocaleID ?? "device", privacy: .public)")
     }
 
@@ -1364,48 +1429,45 @@ extension TalkModeRuntime {
         TalkConfigParsing.resolvedSilenceTimeoutMs(talk, fallback: self.defaultSilenceTimeoutMs)
     }
 
+    static func resolvedIdleTimeoutS(_ talk: [String: AnyCodable]?) -> Int? {
+        TalkConfigParsing.resolvedIdleTimeoutS(talk)
+    }
+
     private func fetchTalkConfig() async -> TalkModeGatewayConfigState {
         let env = ProcessInfo.processInfo.environment
         let envVoice = env["ELEVENLABS_VOICE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let sagVoice = env["SAG_VOICE_ID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let envApiKey = env["ELEVENLABS_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localConfig = OpenClawConfigFile.loadDict()
 
         do {
             let snap: ConfigSnapshot = try await GatewayConnection.shared.requestDecoded(
                 method: .talkConfig,
                 params: ["includeSecrets": AnyCodable(true)],
                 timeoutMs: 8000)
-            let parsed = TalkModeGatewayConfigParser.parse(
-                snapshot: snap,
-                defaultProvider: Self.defaultTalkProvider,
-                defaultModelIdFallback: Self.defaultModelIdFallback,
-                defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
-                envVoice: envVoice,
-                sagVoice: sagVoice,
-                envApiKey: envApiKey)
-            if parsed.missingResolvedPayload {
-                self.ttsLogger.info("talk config ignored: normalized payload missing talk.resolved")
-            }
-            await MainActor.run {
-                AppStateStore.shared.seamColorHex = parsed.seamColorHex
-            }
-            if parsed.activeProvider == Self.defaultTalkProvider {
-                self.ttsLogger.info("talk config provider from talk.resolved")
-            } else if parsed.activeProvider == Self.mlxTalkProvider ||
-                parsed.activeProvider == Self.systemTalkProvider
-            {
-                self.ttsLogger.info(
-                    "talk provider \(parsed.activeProvider, privacy: .public) active")
-            } else {
-                self.ttsLogger
-                    .info(
-                        """
-                        talk provider \(parsed.activeProvider, privacy: .public) uses gateway talk.speak \
-                        with system voice fallback
-                        """)
-            }
-            return parsed
+            return await self.adoptParsedTalkConfig(
+                TalkModeGatewayConfigParser.parse(
+                    snapshot: snap,
+                    defaultProvider: Self.defaultTalkProvider,
+                    defaultModelIdFallback: Self.defaultModelIdFallback,
+                    defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
+                    envVoice: envVoice,
+                    sagVoice: sagVoice,
+                    envApiKey: envApiKey))
         } catch {
+            self.logger.error(
+                "talk config fetch failed: \(error.localizedDescription, privacy: .public)")
+            if let localSnap = TalkModeGatewayConfigParser.snapshot(fromLocalConfig: localConfig) {
+                return await self.adoptParsedTalkConfig(
+                    TalkModeGatewayConfigParser.parse(
+                        snapshot: localSnap,
+                        defaultProvider: Self.defaultTalkProvider,
+                        defaultModelIdFallback: Self.defaultModelIdFallback,
+                        defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
+                        envVoice: envVoice,
+                        sagVoice: sagVoice,
+                        envApiKey: envApiKey))
+            }
             return TalkModeGatewayConfigParser.fallback(
                 defaultModelIdFallback: Self.defaultModelIdFallback,
                 defaultSilenceTimeoutMs: Self.defaultSilenceTimeoutMs,
@@ -1413,6 +1475,33 @@ extension TalkModeRuntime {
                 sagVoice: sagVoice,
                 envApiKey: envApiKey)
         }
+    }
+
+    private func adoptParsedTalkConfig(
+        _ parsed: TalkModeGatewayConfigState) async -> TalkModeGatewayConfigState
+    {
+        if parsed.missingResolvedPayload {
+            self.ttsLogger.info("talk config ignored: normalized payload missing talk.resolved")
+        }
+        await MainActor.run {
+            AppStateStore.shared.seamColorHex = parsed.seamColorHex
+        }
+        if parsed.activeProvider == Self.defaultTalkProvider {
+            self.ttsLogger.info("talk config provider from talk.resolved")
+        } else if parsed.activeProvider == Self.mlxTalkProvider ||
+            parsed.activeProvider == Self.systemTalkProvider
+        {
+            self.ttsLogger.info(
+                "talk provider \(parsed.activeProvider, privacy: .public) active")
+        } else {
+            self.ttsLogger
+                .info(
+                    """
+                    talk provider \(parsed.activeProvider, privacy: .public) uses gateway talk.speak \
+                    with system voice fallback
+                    """)
+        }
+        return parsed
     }
 
     // MARK: - Audio level handling
