@@ -64,7 +64,7 @@ function requireProvisionedEnvironment(
     !supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt)
   ) {
     throw new Error(
-      `Worker environment is not dispatchable with the current execution-context or loop-guard contract: ${environment.state}`,
+      `Worker environment is not dispatchable with the current execution-context contract: ${environment.state}`,
     );
   }
   return {

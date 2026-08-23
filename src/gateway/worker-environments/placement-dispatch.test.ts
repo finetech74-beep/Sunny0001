@@ -676,7 +676,7 @@ describe("worker placement dispatch", () => {
     harness.markEnvironmentProtocolFeatures(["worker-execution-context-v1"]);
 
     await expect(harness.service.dispatch(REQUEST)).rejects.toThrow(
-      "current execution-context or loop-guard contract",
+      "current execution-context contract",
     );
 
     expect(harness.placements.current()).toMatchObject({ state: "failed" });

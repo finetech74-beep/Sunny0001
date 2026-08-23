@@ -103,6 +103,21 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
       );
       return;
     }
+    // A bundle admitted for the execution carrier but predating the loop-guard
+    // launch contract cannot serve the next turn (the launcher fence rejects
+    // it), so reclaim it for reprovisioning instead of re-adopting. This is
+    // the launcher-rejection path only: pending workspace results are fenced
+    // separately (stale recovery keeps active + turnClaim while waiting).
+    if (!supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt)) {
+      await failure.reclaimActive(
+        placement,
+        environment,
+        new Error(
+          "Active worker bundle lacks the loop-guard capability; reprovision the worker before launch",
+        ),
+      );
+      return;
+    }
     try {
       // Paired nodes are persistent runners, not one-shot SSH children. Their
       // dormant lease remains authoritative while offline; validate and create
@@ -244,7 +259,10 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
         );
         continue;
       }
-      if (!isCurrentActiveWorkerEnvironment(placement, environment)) {
+      if (
+        !isCurrentActiveWorkerEnvironment(placement, environment) ||
+        (environment && !supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt))
+      ) {
         await failure.reclaimActive(
           placement,
           environment,

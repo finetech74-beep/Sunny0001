@@ -1,8 +1,5 @@
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
-import {
-  supportsWorkerExecutionContextLaunch,
-  supportsWorkerLoopGuardLaunch,
-} from "./admission.js";
+import { supportsWorkerExecutionContextLaunch } from "./admission.js";
 import { placementTurnOwner, type WorkerPlacementExecutionMode } from "./placement-record.js";
 import type {
   createWorkerSessionPlacementStore,
@@ -123,12 +120,8 @@ export function isCurrentActiveWorkerEnvironment(
     placement.workerBundleHash &&
     environment.bootstrapReceipt?.bundleHash === placement.workerBundleHash &&
     // A persisted bundle hash can still match a worker using an older launch shape.
-    // Recovery may reuse only the currently admitted execution-context dialect,
-    // and only bundles that also understand the serialized loop-guard state:
-    // re-adopting a loop-guard-less worker would let the launcher fence reject
-    // the next turn, so it must be reclaimed for reprovisioning instead.
+    // Recovery may reuse only the currently admitted execution-context dialect.
     supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt) &&
-    supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt) &&
     environment.attachedSessionIds.length === 1 &&
     environment.attachedSessionIds[0] === placement.sessionId,
   );

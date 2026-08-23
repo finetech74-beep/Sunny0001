@@ -199,6 +199,13 @@ describe("worker turn launcher loop-guard capability fence", () => {
         // defaults so the serialization path is exercised end to end (guards
         // are opt-in; without the block the resolver yields all-undefined).
         config: {
+          agents: {
+            defaults: {
+              models: {
+                "openai/gpt-test": { agentRuntime: { id: "openclaw" } },
+              },
+            },
+          },
           tools: { loopDetection: {} },
         },
       },
