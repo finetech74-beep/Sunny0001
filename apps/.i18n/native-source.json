@@ -19256,6 +19256,28 @@
       ]
     },
     {
+      "id": "native.apple.f33946b549ee36a3",
+      "source": "%@ (Enhanced)",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-localized-call",
+          "path": "apps/shared/OpenClawKit/Sources/OpenClawKit/TalkSystemVoiceCatalog.swift"
+        }
+      ]
+    },
+    {
+      "id": "native.apple.e8b067d3f7e6f264",
+      "source": "%@ (Premium)",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-localized-call",
+          "path": "apps/shared/OpenClawKit/Sources/OpenClawKit/TalkSystemVoiceCatalog.swift"
+        }
+      ]
+    },
+    {
       "id": "native.apple.a903558d0b95b184",
       "source": "%@ (override)",
       "surface": "apple",
@@ -35992,12 +36014,34 @@
       ]
     },
     {
+      "id": "native.apple.3090f308aec2322f",
+      "source": "On-Device Voice",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-call",
+          "path": "apps/ios/Sources/Design/SettingsProTabSections.swift"
+        }
+      ]
+    },
+    {
       "id": "native.apple.debe9748091f7f42",
       "source": "On-device recognition is unavailable for the selected language on this Mac.",
       "surface": "apple",
       "sites": [
         {
           "kind": "conditional-branch",
+          "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
+        }
+      ]
+    },
+    {
+      "id": "native.apple.74cec4e910226818",
+      "source": "On-device voice",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-named-argument",
           "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
         }
       ]
@@ -44494,6 +44538,17 @@
       ]
     },
     {
+      "id": "native.apple.6043e15022c524e6",
+      "source": "Speech",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-call",
+          "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
+        }
+      ]
+    },
+    {
       "id": "native.apple.c1ba9dc40fcbf2ab",
       "source": "Speech Language",
       "surface": "apple",
@@ -45286,6 +45341,14 @@
       "source": "System Default",
       "surface": "apple",
       "sites": [
+        {
+          "kind": "ui-localized-call",
+          "path": "apps/ios/Sources/Voice/TalkSystemVoiceSelection.swift"
+        },
+        {
+          "kind": "ui-call",
+          "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
+        },
         {
           "kind": "ui-localized-call",
           "path": "apps/shared/OpenClawKit/Sources/OpenClawChatUI/ChatTalkActivityViews.swift"
@@ -48417,6 +48480,17 @@
       ]
     },
     {
+      "id": "native.apple.060fb2ab25c2016b",
+      "source": "Used when Talk Mode falls back to the built-in system voice.",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-named-argument",
+          "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
+        }
+      ]
+    },
+    {
       "id": "native.apple.0ccaa66ff183fbb7",
       "source": "Used when the companion UI cannot display an approval prompt.",
       "surface": "apple",
@@ -48779,6 +48853,10 @@
         {
           "kind": "ui-call",
           "path": "apps/ios/Sources/Design/SettingsProTabSections.swift"
+        },
+        {
+          "kind": "ui-call",
+          "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
         }
       ]
     },
@@ -49187,6 +49265,28 @@
         {
           "kind": "ui-call",
           "path": "apps/ios/Sources/Settings/VoiceWakeWordsSettingsView.swift"
+        }
+      ]
+    },
+    {
+      "id": "native.apple.4c08340a8ece8dfa",
+      "source": "Want more voices? Download them in Settings > Accessibility > Spoken Content > Voices.",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-call",
+          "path": "apps/ios/Sources/Design/SettingsProTabSections.swift"
+        }
+      ]
+    },
+    {
+      "id": "native.apple.1a5cbc0eed7fc941",
+      "source": "Want more voices? Download them in System Settings > Accessibility > Spoken Content > Voices.",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "ui-call",
+          "path": "apps/macos/Sources/OpenClaw/VoiceWakeSettings.swift"
         }
       ]
     },
