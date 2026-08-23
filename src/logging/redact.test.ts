@@ -1603,6 +1603,36 @@ describe("redactSensitiveText", () => {
     expect(output).toBe(input);
   });
 
+  it("redacts a large payload with no default-pattern matches quickly", () => {
+    // "npm_telegram_package_spec" trips the outer prefilter (couldMatchDefaultRedactPatterns)
+    // without matching any real DEFAULT_REDACT_PATTERNS entry, so the full per-pattern walk
+    // below runs against every pattern in the table for a payload above the chunk threshold.
+    const benignTrigger = "npm_telegram_package_spec";
+    const filler = "the quick brown fox jumps over the lazy dog ".repeat(40_000);
+    const input = `${benignTrigger} ${filler}`;
+    expect(input.length).toBeGreaterThan(32_768);
+
+    const startedAt = performance.now();
+    const output = redactSensitiveText(input, { mode: "tools" });
+    expect(performance.now() - startedAt).toBeLessThan(200);
+    expect(output).toBe(input);
+  });
+
+  it("masks a configured sticky pattern that only matches at a chunk boundary", () => {
+    // A sticky (`y`) configured pattern only matches at the regex's current lastIndex, so a
+    // whole-text test() proves nothing beyond position 0; it must still fall through to bounded
+    // replacement, which retries the pattern at every chunk start (here, offset 16_384).
+    const chunkSize = 16_384;
+    const secret = "SECRETVALUE12345";
+    const input = `${"x".repeat(chunkSize)}${secret}${"y".repeat(20_000)}`;
+    expect(input.length).toBeGreaterThan(32_768);
+    const output = redactSensitiveText(input, {
+      mode: "tools",
+      patterns: [/SECRETVALUE\d+/y],
+    });
+    expect(output).not.toContain(secret);
+  });
+
   it("masks Fireworks tokens that cross bounded-replacement chunk boundaries", () => {
     const chunkSize = 16_384;
     const prefix = `${"x".repeat(chunkSize - 2)} `;

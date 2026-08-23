@@ -753,6 +753,16 @@ function redactText(
     next = redactFormBody(next);
   }
   for (const pattern of patterns) {
+    const isChunkUnsafe = options?.fullContext || chunkUnsafePatterns.has(pattern);
+    // Bounded patterns are vetted to never match a chunk without also matching the full,
+    // unchunked text, so a cheap whole-text test() first lets non-matching patterns (the
+    // common case across a large default pattern table) skip the chunked replace entirely.
+    // Sticky (`y`) patterns only match at the regex's current lastIndex, so a whole-text
+    // test() only proves a match at position 0 and can miss a match that bounded replacement
+    // would still find at a later chunk start; exempt them from the prefilter.
+    if (!isChunkUnsafe && !pattern.sticky && !pattern.test(next)) {
+      continue;
+    }
     const replacer = (...args: unknown[]) => {
       const hasNamedGroups =
         args.length > 0 &&
@@ -768,10 +778,9 @@ function redactText(
       const input = typeof args[inputIndex] === "string" ? args[inputIndex] : "";
       return redactMatch(match, groups, pattern, { input, offset });
     };
-    next =
-      options?.fullContext || chunkUnsafePatterns.has(pattern)
-        ? next.replace(pattern, replacer)
-        : replacePatternBounded(next, pattern, replacer);
+    next = isChunkUnsafe
+      ? next.replace(pattern, replacer)
+      : replacePatternBounded(next, pattern, replacer);
   }
   return next;
 }
