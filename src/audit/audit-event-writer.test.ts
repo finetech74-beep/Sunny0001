@@ -26,6 +26,11 @@ import {
 } from "./execution-identity-context.js";
 import type { TrustedMessageAuditEvent } from "./message-audit-events.js";
 
+// A blocked event loop here means a synchronous SQLite open/insert waited out
+// OPENCLAW_SQLITE_BUSY_TIMEOUT_MS (5s); 1s still catches that while absorbing
+// shared-runner scheduling jitter that pushed a 25ms timer past 250ms in CI.
+const EVENT_LOOP_PROBE_BOUND_MS = 1_000;
+
 function defineObjectPrototypeProperties(descriptors: PropertyDescriptorMap): void {
   // oxlint-disable-next-line no-extend-native -- Exercise hostile prototype pollution across the real clone boundary.
   Object.defineProperties(Object.prototype, descriptors);
@@ -269,7 +274,7 @@ describe("audit event writer", () => {
       const eventLoopDelay = await new Promise<number>((resolve) => {
         setTimeout(() => resolve(performance.now() - probeStartedAt), 25);
       });
-      expect(eventLoopDelay).toBeLessThan(250);
+      expect(eventLoopDelay).toBeLessThan(EVENT_LOOP_PROBE_BOUND_MS);
       await writer.ready;
       expect(writer.record({ ...input(), sourceId: "cold-owner", runId: "cold-owner" })).toBe(true);
     } finally {
@@ -384,7 +389,7 @@ describe("audit event writer", () => {
       const eventLoopDelay = await new Promise<number>((resolve) => {
         setTimeout(() => resolve(performance.now() - eventLoopProbeStartedAt), 25);
       });
-      expect(eventLoopDelay).toBeLessThan(250);
+      expect(eventLoopDelay).toBeLessThan(EVENT_LOOP_PROBE_BOUND_MS);
       expect(readSqliteBusyTimeout(db)).toBe(5_000);
       expect(
         writer.recordExecutionIdentity({
