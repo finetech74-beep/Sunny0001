@@ -77,6 +77,7 @@ import {
   isAgentSessionModelPatchOrigin,
   snapshotAgentModelFallback,
 } from "./session-model-patch-origin.js";
+import { SESSION_PERMISSION_MODE_ROOT_POLICY } from "./session-permission-policy.js";
 import { applySessionContextWindowPatch } from "./sessions-patch-context-window.js";
 import { applySessionsPatchSubagentPolicy } from "./sessions-patch-subagent-policy.js";
 
@@ -568,8 +569,8 @@ export async function projectSessionsPatchEntry(params: {
   }
   if (patch.permissionMode === null) {
     delete next.permissionMode;
-  } else if (patch.permissionMode && !next.sessionRoot) {
-    return invalid("permission mode requires a session root; choose Default or a rooted session");
+  } else if (SESSION_PERMISSION_MODE_ROOT_POLICY.rejects(patch.permissionMode, next.sessionRoot)) {
+    return invalid(SESSION_PERMISSION_MODE_ROOT_POLICY.message);
   } else if (patch.permissionMode) {
     next.permissionMode = patch.permissionMode;
   }

@@ -103,6 +103,7 @@ import {
   type PrepareGatewaySessionLifecycle,
   rollbackGatewaySessionPreparation,
 } from "./session-lifecycle-preparation.js";
+import { SESSION_PERMISSION_MODE_ROOT_POLICY } from "./session-permission-policy.js";
 import { resolvePluginSessionOwnershipError } from "./session-plugin-ownership.js";
 import { notifyGatewaySessionReset } from "./session-reset-notifications.js";
 import {
@@ -1189,6 +1190,22 @@ export async function performGatewaySessionReset(params: {
           return;
         }
         preparedLifecycle = prepared.value;
+      }
+      // Validate only a newly requested mode so legacy rows remain resettable; preparation
+      // must resolve its root first, but hooks and runtime cleanup must not run on rejection.
+      const invalidPermissionModeRoot = admittedWorkReleased
+        ? SESSION_PERMISSION_MODE_ROOT_POLICY.rejects(
+            params.permissionMode,
+            params.clearSpawnedCwd
+              ? undefined
+              : (preparedLifecycle?.sessionRoot ?? params.sessionRoot ?? currentEntry?.sessionRoot),
+          )
+        : false;
+      if (invalidPermissionModeRoot) {
+        resetPreparationError = errorShape(
+          ErrorCodes.INVALID_REQUEST,
+          SESSION_PERMISSION_MODE_ROOT_POLICY.message,
+        );
       }
     },
     run: async () => {

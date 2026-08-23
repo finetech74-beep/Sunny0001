@@ -2351,6 +2351,34 @@ test("sessions.create reset-in-place clears a prior node binding for Gateway exe
   expect(gatewaySession.payload?.entry.execCwd).toBeUndefined();
 });
 
+test("sessions.create rejects a rootless permission mode before main-session reset", async () => {
+  testState.sessionConfig = { dmScope: "main" };
+  const { storePath } = await createSessionStoreDir();
+  await writeSessionStore({ entries: { main: sessionStoreEntry("sess-rootless-reset-parent") } });
+  const before = loadSessionEntry({ sessionKey: "agent:main:main", storePath });
+
+  const reset = await directSessionReq(
+    "sessions.create",
+    {
+      agentId: "main",
+      parentSessionKey: "main",
+      emitCommandHooks: true,
+      execNode: "macbook",
+      permissionMode: "guarded",
+    },
+    { client: { connect: { scopes: ["operator.admin"] } } as never },
+  );
+
+  expect(reset).toMatchObject({
+    ok: false,
+    error: {
+      code: "INVALID_REQUEST",
+      message: "permission mode requires a session root; choose Default or a rooted session",
+    },
+  });
+  expect(loadSessionEntry({ sessionKey: "agent:main:main", storePath })).toEqual(before);
+});
+
 test("sessions.reset preserves the recorded permission boundary", async () => {
   await createSessionStoreDir();
   await writeSessionStore({
