@@ -19179,6 +19179,17 @@
       ]
     },
     {
+      "id": "native.apple.1a7cfafd3300c9d2",
+      "source": " || marker === ",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "conditional-branch",
+          "path": "apps/macos/Sources/OpenClaw/ExecArgPatternSafetyJS.generated.swift"
+        }
+      ]
+    },
+    {
       "id": "native.apple.8f3ff2869ea615f8",
       "source": " · \\(repairCount) repair",
       "surface": "apple",
