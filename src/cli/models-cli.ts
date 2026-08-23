@@ -142,7 +142,7 @@ export function registerModelsCli(program: Command) {
     .argument("<model>", "Model id or alias")
     .action(async (model: string, _opts: unknown, command: Command) => {
       const runtime = await loadModelsRuntime();
-      runtime.rejectAgentScopedModelWrite(command, "set");
+      runtime.rejectAgentScopedModelCommand(command, "set");
       await runtime.runModelsCommand(async () => {
         const { modelsSetCommand } = await import("../commands/models/set.js");
         await modelsSetCommand(model, runtime.defaultRuntime);
@@ -155,7 +155,7 @@ export function registerModelsCli(program: Command) {
     .argument("<model>", "Model id or alias")
     .action(async (model: string, _opts: unknown, command: Command) => {
       const runtime = await loadModelsRuntime();
-      runtime.rejectAgentScopedModelWrite(command, "set-image");
+      runtime.rejectAgentScopedModelCommand(command, "set-image");
       await runtime.runModelsCommand(async () => {
         const { modelsSetImageCommand } = await import("../commands/models/set-image.js");
         await modelsSetImageCommand(model, runtime.defaultRuntime);
@@ -169,8 +169,9 @@ export function registerModelsCli(program: Command) {
     .description("List model aliases")
     .option("--json", "Output JSON", false)
     .option("--plain", "Plain output", false)
-    .action(async (opts) => {
-      await withModelsRuntime(async ({ defaultRuntime }) => {
+    .action(async (opts, command: Command) => {
+      await withModelsRuntime(async ({ defaultRuntime, rejectAgentScopedModelCommand }) => {
+        rejectAgentScopedModelCommand(command, "aliases list");
         const { modelsAliasesListCommand } = await loadModelsAliasesCommands();
         await modelsAliasesListCommand({ ...opts, json: hasJsonOutput(opts) }, defaultRuntime);
       });
@@ -181,8 +182,9 @@ export function registerModelsCli(program: Command) {
     .description("Add or update a model alias")
     .argument("<alias>", "Alias name")
     .argument("<model>", "Model id or alias")
-    .action(async (alias: string, model: string) => {
-      await withModelsRuntime(async ({ defaultRuntime }) => {
+    .action(async (alias: string, model: string, _opts: unknown, command: Command) => {
+      await withModelsRuntime(async ({ defaultRuntime, rejectAgentScopedModelCommand }) => {
+        rejectAgentScopedModelCommand(command, "aliases add");
         const { modelsAliasesAddCommand } = await loadModelsAliasesCommands();
         await modelsAliasesAddCommand(alias, model, defaultRuntime);
       });
@@ -192,8 +194,9 @@ export function registerModelsCli(program: Command) {
     .command("remove")
     .description("Remove a model alias")
     .argument("<alias>", "Alias name")
-    .action(async (alias: string) => {
-      await withModelsRuntime(async ({ defaultRuntime }) => {
+    .action(async (alias: string, _opts: unknown, command: Command) => {
+      await withModelsRuntime(async ({ defaultRuntime, rejectAgentScopedModelCommand }) => {
+        rejectAgentScopedModelCommand(command, "aliases remove");
         const { modelsAliasesRemoveCommand } = await loadModelsAliasesCommands();
         await modelsAliasesRemoveCommand(alias, defaultRuntime);
       });
@@ -286,8 +289,9 @@ export function registerModelsCli(program: Command) {
     .option("--set-default", "Set agents.defaults.model to the first selection", false)
     .option("--set-image", "Set agents.defaults.imageModel to the first image selection", false)
     .option("--json", "Output JSON", false)
-    .action(async (opts) => {
-      await withModelsRuntime(async ({ defaultRuntime }) => {
+    .action(async (opts, command: Command) => {
+      await withModelsRuntime(async ({ defaultRuntime, rejectAgentScopedModelCommand }) => {
+        rejectAgentScopedModelCommand(command, "scan");
         const { modelsScanCommand } = await import("../commands/models/scan.js");
         await modelsScanCommand({ ...opts, json: hasJsonOutput(opts) }, defaultRuntime);
       });
