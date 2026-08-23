@@ -112,8 +112,8 @@ export function createResponsesTerminalController(params: {
   reasoningBlocksById: Map<string, ResponsesThinkingBlock>;
   startedTextBlocksByItemId: Map<string, TextBlockReference>;
   outputItemContentIndexes: {
-    get: (item: ResponseOutputItem) => number | undefined;
-    set: (item: ResponseOutputItem, contentIndex: number) => void;
+    get: (item: ResponseOutputItem, outputIndex?: number) => number | undefined;
+    set: (item: ResponseOutputItem, contentIndex: number, outputIndex?: number) => void;
   };
   getLastTextBlock: () => TextBlockReference | null;
   setLastTextBlock: (block: TextBlockReference | null) => void;
@@ -142,7 +142,22 @@ export function createResponsesTerminalController(params: {
       }
     }
   };
-  const appendText = (item: ResponseOutputMessage): number | undefined => {
+  const findStartedText = (item: ResponseOutputMessage, contentIndex?: number) => {
+    const exact = params.startedTextBlocksByItemId.get(item.id);
+    if (exact) {
+      return { key: item.id, reference: exact };
+    }
+    if (contentIndex === undefined) {
+      return undefined;
+    }
+    for (const [key, reference] of params.startedTextBlocksByItemId) {
+      if (reference.index === contentIndex) {
+        return { key, reference };
+      }
+    }
+    return undefined;
+  };
+  const appendText = (item: ResponseOutputMessage, contentIndex?: number): number | undefined => {
     const text = (Array.isArray(item.content) ? item.content : [])
       .map((part) => {
         const content = part as { type: string; text?: string; refusal?: string };
@@ -151,7 +166,8 @@ export function createResponsesTerminalController(params: {
           : (content.refusal ?? "");
       })
       .join("");
-    const started = params.startedTextBlocksByItemId.get(item.id);
+    const startedMatch = findStartedText(item, contentIndex);
+    const started = startedMatch?.reference;
     if (!text && !started) {
       return undefined;
     }
@@ -161,7 +177,7 @@ export function createResponsesTerminalController(params: {
       started.block.text = text;
       started.block.textSignature = encodeTextSignatureV1(item.id, phase);
       params.setLastTextBlock({ block: started.block, index: started.index, phase });
-      params.startedTextBlocksByItemId.delete(item.id);
+      params.startedTextBlocksByItemId.delete(startedMatch.key);
       if (text.startsWith(previousText)) {
         const delta = text.slice(previousText.length);
         if (delta) {
@@ -221,18 +237,19 @@ export function createResponsesTerminalController(params: {
   };
   const recoverTerminalOutput = (items: ResponseOutputItem[], includeToolCalls: boolean) => {
     let hasCompletedLaterOutput = false;
-    for (const item of items.toReversed()) {
+    for (const [terminalIndex, item] of Array.from(items.entries()).toReversed()) {
+      const contentIndex = params.outputItemContentIndexes.get(item, terminalIndex);
       if (item.type === "reasoning") {
         // Terminal snapshots only backfill streamed reasoning; missing reasoning is never emitted.
-        hasCompletedLaterOutput ||= params.outputItemContentIndexes.get(item) !== undefined;
+        hasCompletedLaterOutput ||= contentIndex !== undefined;
         continue;
       }
       if (item.type !== "message" && item.type !== "function_call") {
         continue;
       }
       if (
-        params.outputItemContentIndexes.get(item) !== undefined ||
-        (item.type === "message" && params.startedTextBlocksByItemId.has(item.id))
+        contentIndex !== undefined ||
+        (item.type === "message" && findStartedText(item, contentIndex) !== undefined)
       ) {
         hasCompletedLaterOutput = true;
         continue;
@@ -250,13 +267,13 @@ export function createResponsesTerminalController(params: {
     }
     for (const [terminalIndex, item] of items.entries()) {
       if (item.type === "message") {
-        const contentIndex = params.outputItemContentIndexes.get(item);
-        if (contentIndex !== undefined && !params.startedTextBlocksByItemId.has(item.id)) {
+        const contentIndex = params.outputItemContentIndexes.get(item, terminalIndex);
+        if (contentIndex !== undefined && !findStartedText(item, contentIndex)) {
           continue;
         }
-        const appendedIndex = appendText(item);
+        const appendedIndex = appendText(item, contentIndex);
         if (appendedIndex !== undefined) {
-          params.outputItemContentIndexes.set(item, appendedIndex);
+          params.outputItemContentIndexes.set(item, appendedIndex, terminalIndex);
         }
       } else {
         params.setLastTextBlock(null);
@@ -267,8 +284,19 @@ export function createResponsesTerminalController(params: {
           output.providerReplay.data === item.encrypted_content;
         if (item.type === "compaction" && !alreadyCapturedCompaction) {
           let replayIndex = blocks.length;
-          for (const laterItem of items.slice(terminalIndex + 1)) {
-            const laterContentIndex = params.outputItemContentIndexes.get(laterItem);
+          for (
+            let laterTerminalIndex = terminalIndex + 1;
+            laterTerminalIndex < items.length;
+            laterTerminalIndex += 1
+          ) {
+            const laterItem = items[laterTerminalIndex];
+            if (!laterItem) {
+              continue;
+            }
+            const laterContentIndex = params.outputItemContentIndexes.get(
+              laterItem,
+              laterTerminalIndex,
+            );
             if (laterContentIndex !== undefined) {
               replayIndex = laterContentIndex;
               break;
@@ -282,10 +310,10 @@ export function createResponsesTerminalController(params: {
             options?.reasoningReplayMetadata,
           );
         } else if (includeToolCalls && item.type === "function_call") {
-          if (params.outputItemContentIndexes.get(item) !== undefined) {
+          if (params.outputItemContentIndexes.get(item, terminalIndex) !== undefined) {
             continue;
           }
-          params.outputItemContentIndexes.set(item, appendToolCall(item));
+          params.outputItemContentIndexes.set(item, appendToolCall(item), terminalIndex);
         }
       }
     }

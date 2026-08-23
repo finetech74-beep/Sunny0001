@@ -11,12 +11,14 @@ export type ResponsesStreamOutputSlot<TMessage, TToolCall> =
       item: ResponseReasoningItem;
       block: ResponsesThinkingBlock;
       contentIndex: number;
+      outputIndex: number | undefined;
     }
   | {
       type: "text";
       item: TMessage;
       block: TextContent | null;
       contentIndex: number | undefined;
+      outputIndex: number | undefined;
       pendingText: string | null;
       collapseCandidate: TextBlockReference | null;
     }
@@ -35,6 +37,7 @@ type ResponsesOutputIdentityItem = {
 
 export function createResponsesOutputContentIndex() {
   const indexes = new Map<string, number>();
+  const outputIndexes = new Map<number, number>();
   const identity = (item: ResponsesOutputIdentityItem): string | undefined => {
     if ((item.type === "reasoning" || item.type === "message") && item.id) {
       return `${item.type}:${item.id}`;
@@ -44,17 +47,38 @@ export function createResponsesOutputContentIndex() {
       : undefined;
   };
   return {
-    get(item: ResponsesOutputIdentityItem): number | undefined {
+    get(item: ResponsesOutputIdentityItem, outputIndex?: number): number | undefined {
+      if (outputIndex !== undefined) {
+        const indexed = outputIndexes.get(outputIndex);
+        if (indexed !== undefined) {
+          return indexed;
+        }
+      }
       const key = identity(item);
       return key === undefined ? undefined : indexes.get(key);
     },
-    set(item: ResponsesOutputIdentityItem, contentIndex: number): void {
+    set(item: ResponsesOutputIdentityItem, contentIndex: number, outputIndex?: number): void {
+      if (outputIndex !== undefined) {
+        outputIndexes.set(outputIndex, contentIndex);
+      }
       const key = identity(item);
       if (key !== undefined) {
         indexes.set(key, contentIndex);
       }
     },
+    setEvent(item: ResponsesOutputIdentityItem, contentIndex: number, event: object): void {
+      this.set(item, contentIndex, readResponsesOutputIndex(event));
+    },
   };
+}
+
+export function forgetResponsesTextAliases(
+  started: Map<string, unknown>,
+  ...itemIds: string[]
+): void {
+  for (const itemId of itemIds) {
+    started.delete(itemId);
+  }
 }
 
 export function appendResponsesPendingTextDelta<TSlot extends DeferredTextSlot>(

@@ -41,6 +41,111 @@ describe("OpenAI ChatGPT Responses inference streaming", () => {
     messages: [{ role: "user", content: "hi", timestamp: 1 }],
   } satisfies Context;
 
+  const outputMessage = (id: string, phase: "commentary" | "final_answer", text: string) => ({
+    id,
+    type: "message",
+    role: "assistant",
+    status: "completed",
+    phase,
+    content: [{ type: "output_text", text, annotations: [] }],
+  });
+
+  it.each(["sse", "websocket"] as const)(
+    "preserves Codex output_index ordering across rotated terminal message IDs over %s",
+    async (transport) => {
+      const events = [
+        {
+          type: "response.output_item.done",
+          sequence_number: 0,
+          output_index: 0,
+          item: outputMessage("msg_stream_commentary", "commentary", "Checking..."),
+        },
+        {
+          type: "response.output_item.done",
+          sequence_number: 1,
+          output_index: 1,
+          item: outputMessage("msg_stream_answer", "final_answer", "Done."),
+        },
+        {
+          type: "response.completed",
+          sequence_number: 2,
+          response: {
+            id: "resp_codex_rotated_terminal_messages",
+            status: "completed",
+            output: [
+              outputMessage("msg_terminal_commentary", "commentary", "Checking..."),
+              outputMessage("msg_terminal_answer", "final_answer", "Done."),
+            ],
+            usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 },
+          },
+        },
+      ];
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+
+      if (transport === "sse") {
+        fetchMock.mockResolvedValue(
+          new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        );
+      } else {
+        class RotatedMessageWebSocket extends EventTarget {
+          constructor() {
+            super();
+            queueMicrotask(() => this.dispatchEvent(new Event("open")));
+          }
+
+          send(): void {
+            for (const event of events) {
+              queueMicrotask(() => {
+                this.dispatchEvent(
+                  Object.assign(new Event("message"), { data: JSON.stringify(event) }),
+                );
+              });
+            }
+          }
+
+          close(): void {}
+        }
+        vi.stubGlobal("WebSocket", RotatedMessageWebSocket);
+      }
+
+      const stream = streamOpenAICodexResponses(model, context, {
+        apiKey: createJwt({
+          "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" },
+        }),
+        transport,
+      });
+      const streamEvents = [];
+      for await (const event of stream) {
+        streamEvents.push(event);
+      }
+
+      expect(streamEvents.filter((event) => event.type === "error")).toEqual([]);
+      const terminal = streamEvents.find((event) => event.type === "done");
+      expect(terminal).toMatchObject({
+        type: "done",
+        reason: "stop",
+        message: {
+          responseId: "resp_codex_rotated_terminal_messages",
+          content: [
+            { type: "text", text: "Checking..." },
+            { type: "text", text: "Done." },
+          ],
+        },
+      });
+      if (terminal?.type === "done") {
+        expect(terminal.message.content.filter((block) => block.type === "text")).toHaveLength(2);
+        expect(terminal.message.content.some((block) => block.type === "toolCall")).toBe(false);
+      }
+      if (transport === "websocket") {
+        expect(fetchMock).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it("preserves incomplete SSE terminals without exposing truncated tool calls", async () => {
     const terminal = {
       type: "response.incomplete",

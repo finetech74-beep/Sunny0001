@@ -350,7 +350,7 @@ const fixtures: ParityFixture[] = [
       },
       completed("resp_commentary_terminal_tool", [
         {
-          id: "msg_tool_commentary",
+          id: "msg_tool_commentary_terminal_rotated",
           type: "message",
           role: "assistant",
           status: "completed",
@@ -386,6 +386,68 @@ const fixtures: ParityFixture[] = [
       ],
       responseId: "resp_commentary_terminal_tool",
       stopReason: "toolUse",
+      error: null,
+    },
+  },
+  {
+    name: "terminal snapshot matches rotated message ids by output index",
+    events: [
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: {
+          id: "msg_stream_rotated_commentary",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          phase: "commentary",
+          content: [{ type: "output_text", text: "Checking...", annotations: [] }],
+        },
+      },
+      {
+        type: "response.output_item.done",
+        output_index: 1,
+        item: {
+          id: "msg_stable_answer",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "Done.", annotations: [] }],
+        },
+      },
+      completed("resp_rotated_terminal_message_id", [
+        {
+          id: "msg_terminal_rotated_commentary",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          phase: "commentary",
+          content: [{ type: "output_text", text: "Checking...", annotations: [] }],
+        },
+        {
+          id: "msg_terminal_rotated_answer",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "Done.", annotations: [] }],
+        },
+      ]),
+    ],
+    canonical: {
+      events: [
+        { type: "text_start", contentIndex: 0 },
+        { type: "text_end", contentIndex: 0, content: "Checking..." },
+        { type: "text_start", contentIndex: 1 },
+        { type: "text_end", contentIndex: 1, content: "Done." },
+      ],
+      content: [
+        { type: "text", text: "Checking..." },
+        { type: "text", text: "Done." },
+      ],
+      responseId: "resp_rotated_terminal_message_id",
+      stopReason: "stop",
       error: null,
     },
   },
@@ -646,7 +708,7 @@ const fixtures: ParityFixture[] = [
         type: "response.output_item.added",
         output_index: 0,
         item: {
-          id: "msg_unfinished_terminal",
+          id: "msg_unfinished_added_rotated",
           type: "message",
           role: "assistant",
           status: "in_progress",
@@ -657,20 +719,20 @@ const fixtures: ParityFixture[] = [
       {
         type: "response.content_part.added",
         output_index: 0,
-        item_id: "msg_unfinished_terminal",
+        item_id: "msg_unfinished_content_rotated",
         content_index: 0,
         part: { type: "output_text", text: "", annotations: [] },
       },
       {
         type: "response.output_text.delta",
         output_index: 0,
-        item_id: "msg_unfinished_terminal",
+        item_id: "msg_unfinished_delta_rotated",
         content_index: 0,
         delta: "Partial",
       },
       completed("resp_unfinished_terminal_message", [
         {
-          id: "msg_unfinished_terminal",
+          id: "msg_unfinished_terminal_rotated",
           type: "message",
           role: "assistant",
           status: "completed",
