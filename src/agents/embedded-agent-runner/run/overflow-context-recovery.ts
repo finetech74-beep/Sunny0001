@@ -6,6 +6,7 @@ import type { AssistantMessage } from "../../../llm/types.js";
 import { MAX_OVERFLOW_COMPACTION_ATTEMPTS } from "../../agent-compaction-constants.js";
 import { projectAgentRunAttemptTerminal } from "../../agent-run-terminal-outcome.js";
 import {
+  classifyFailoverReason,
   extractObservedOverflowTokenCount,
   isCompactionFailureError,
   isLikelyContextOverflowError,
@@ -44,6 +45,13 @@ type EmbeddedRunOverflowRecoveryOutcome =
       userText: string;
     };
 
+function isProviderContextOverflow(errorText: string, provider: string): boolean {
+  return (
+    classifyFailoverReason(errorText, { provider }) === "context_overflow" ||
+    isLikelyContextOverflowError(errorText)
+  );
+}
+
 export async function recoverEmbeddedRunOverflow(
   input: EmbeddedRunCompactionRecoveryInput & {
     aborted: boolean;
@@ -61,7 +69,7 @@ export async function recoverEmbeddedRunOverflow(
       ? (() => {
           if (input.promptError) {
             const errorText = formatErrorMessage(input.promptError);
-            if (isLikelyContextOverflowError(errorText)) {
+            if (isProviderContextOverflow(errorText, input.provider)) {
               return { text: errorText, source: "promptError" as const };
             }
             // A non-overflow prompt failure must not inherit a stale assistant
@@ -79,7 +87,10 @@ export async function recoverEmbeddedRunOverflow(
               source: "assistantError" as const,
             };
           }
-          if (input.assistantErrorText && isLikelyContextOverflowError(input.assistantErrorText)) {
+          if (
+            input.assistantErrorText &&
+            isProviderContextOverflow(input.assistantErrorText, input.provider)
+          ) {
             return { text: input.assistantErrorText, source: "assistantError" as const };
           }
           return null;

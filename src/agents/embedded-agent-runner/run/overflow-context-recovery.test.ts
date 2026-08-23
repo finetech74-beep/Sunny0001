@@ -1,10 +1,19 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResultPromptProjectionState } from "../session-prompt-state.js";
+import type { recoverEmbeddedRunOverflow } from "./overflow-context-recovery.js";
 import type { EmbeddedRunAttemptResult } from "./types.js";
 
 const truncateOversizedToolResultsInActiveTargetMock = vi.hoisted(() =>
   vi.fn(async () => ({ truncated: true, truncatedCount: 1 })),
 );
+const classifyFailoverReasonMock = vi.hoisted(() =>
+  vi.fn((_errorText: string, _options?: { provider?: string }): "context_overflow" | null => null),
+);
+
+vi.mock("../../embedded-agent-helpers.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../embedded-agent-helpers.js")>()),
+  classifyFailoverReason: classifyFailoverReasonMock,
+}));
 
 vi.mock("../tool-result-truncation.js", () => ({
   resolveLiveToolResultMaxChars: () => 32_000,
@@ -12,31 +21,29 @@ vi.mock("../tool-result-truncation.js", () => ({
   truncateOversizedToolResultsInActiveTarget: truncateOversizedToolResultsInActiveTargetMock,
 }));
 
-describe("recoverEmbeddedRunOverflow", () => {
-  it("passes the frozen prompt projection into append-only fallback truncation", async () => {
-    const { recoverEmbeddedRunOverflow } = await import("./overflow-context-recovery.js");
-    const promptError = new Error("Context window exceeded for this request");
-    const projectionState: ToolResultPromptProjectionState = {
-      replacements: new Map(),
-      frozen: new Set(["tool:call_1:1"]),
-      ambiguousBaseKeys: new Set(),
-      sourceTextByKey: new Map(),
-    };
-    const attempt = {
-      terminal: { kind: "failed", source: "prompt", error: promptError },
-      messagesSnapshot: [
-        {
-          role: "toolResult",
-          toolCallId: "call_1",
-          toolName: "read",
-          content: [{ type: "text", text: "x".repeat(64_000) }],
-          isError: false,
-          timestamp: 1,
-        },
-      ],
-    } as EmbeddedRunAttemptResult;
+type RecoveryInput = Parameters<typeof recoverEmbeddedRunOverflow>[0];
 
-    const result = await recoverEmbeddedRunOverflow({
+function buildRecoveryInput(params: {
+  promptError: Error;
+  provider: string;
+  messagesSnapshot?: EmbeddedRunAttemptResult["messagesSnapshot"];
+  overflowCompactionAttempts: number;
+  attemptCompactionCount: number;
+}): { input: RecoveryInput; projectionState: ToolResultPromptProjectionState } {
+  const projectionState: ToolResultPromptProjectionState = {
+    replacements: new Map(),
+    frozen: new Set(["tool:call_1:1"]),
+    ambiguousBaseKeys: new Set(),
+    sourceTextByKey: new Map(),
+  };
+  const attempt = {
+    terminal: { kind: "failed", source: "prompt", error: params.promptError },
+    messagesSnapshot: params.messagesSnapshot,
+  } as EmbeddedRunAttemptResult;
+
+  return {
+    projectionState,
+    input: {
       runParams: {
         runId: "run-1",
         sessionId: "session-1",
@@ -50,7 +57,7 @@ describe("recoverEmbeddedRunOverflow", () => {
         autoCompactionCount: 0,
         lastCompactionTokensAfter: undefined,
         lastContextBudgetStatus: undefined,
-        overflowCompactionAttempts: 3,
+        overflowCompactionAttempts: params.overflowCompactionAttempts,
         timeoutCompactionAttempts: 0,
         toolResultTruncationAttempted: false,
       },
@@ -61,27 +68,24 @@ describe("recoverEmbeddedRunOverflow", () => {
           messages,
         }: {
           messages: EmbeddedRunAttemptResult["messagesSnapshot"];
-        }) => ({
-          messages,
-          estimatedTokens: 0,
-        }),
+        }) => ({ messages, estimatedTokens: 0 }),
         compact: async () => ({ ok: true, compacted: false }),
       },
       contextTokenBudget: 200_000,
       genericCompactionRecoveryAllowed: true,
       aborted: false,
       signalOwnedInterruption: false,
-      promptError,
+      promptError: params.promptError,
       attempt,
       toolResultPromptProjectionState: projectionState,
-      attemptCompactionCount: 0,
+      attemptCompactionCount: params.attemptCompactionCount,
       runtimeAuthPlan: {},
       resolvedSessionKey: "agent:main:session-1",
       sessionAgentId: "main",
       agentDir: "/tmp/agent",
       workspaceDir: "/tmp/workspace",
-      provider: "openai",
-      modelId: "gpt-test",
+      provider: params.provider,
+      modelId: "test-model",
       harnessRuntime: "embedded",
       thinkLevel: "off",
       authProfileIdSource: "auto",
@@ -95,7 +99,37 @@ describe("recoverEmbeddedRunOverflow", () => {
       prepareCurrentTranscriptRetry: () => {},
       prepareCompactedTranscriptRetry: async () => {},
       armPostCompactionGuard: () => {},
-    } as unknown as Parameters<typeof recoverEmbeddedRunOverflow>[0]);
+    } as unknown as RecoveryInput,
+  };
+}
+
+describe("recoverEmbeddedRunOverflow", () => {
+  beforeEach(() => {
+    truncateOversizedToolResultsInActiveTargetMock.mockClear();
+    classifyFailoverReasonMock.mockReset().mockReturnValue(null);
+  });
+
+  it("passes the frozen prompt projection into append-only fallback truncation", async () => {
+    const { recoverEmbeddedRunOverflow } = await import("./overflow-context-recovery.js");
+    const promptError = new Error("Context window exceeded for this request");
+    const { input, projectionState } = buildRecoveryInput({
+      promptError,
+      provider: "openai",
+      messagesSnapshot: [
+        {
+          role: "toolResult",
+          toolCallId: "call_1",
+          toolName: "read",
+          content: [{ type: "text", text: "x".repeat(64_000) }],
+          isError: false,
+          timestamp: 1,
+        },
+      ],
+      overflowCompactionAttempts: 3,
+      attemptCompactionCount: 0,
+    });
+
+    const result = await recoverEmbeddedRunOverflow(input);
 
     expect(result).toEqual({ action: "retry" });
     expect(truncateOversizedToolResultsInActiveTargetMock).toHaveBeenCalledWith(
@@ -107,5 +141,30 @@ describe("recoverEmbeddedRunOverflow", () => {
         }),
       }),
     );
+  });
+
+  it("routes the Anthropic long-context usage response into overflow recovery", async () => {
+    const { recoverEmbeddedRunOverflow } = await import("./overflow-context-recovery.js");
+    classifyFailoverReasonMock.mockImplementation((errorText, options) =>
+      options?.provider === "anthropic" && errorText.includes("Extra usage is required")
+        ? "context_overflow"
+        : null,
+    );
+    const { input } = buildRecoveryInput({
+      promptError: new Error(
+        '429 {"type":"error","error":{"type":"rate_limit_error","message":"Extra usage is required for long context requests."}}',
+      ),
+      provider: "anthropic",
+      overflowCompactionAttempts: 0,
+      attemptCompactionCount: 1,
+    });
+
+    await expect(recoverEmbeddedRunOverflow(input)).resolves.toEqual({ action: "retry" });
+    expect(classifyFailoverReasonMock).toHaveBeenCalledWith(
+      expect.stringContaining("Extra usage is required for long context requests"),
+      { provider: "anthropic" },
+    );
+    expect(input.state.overflowCompactionAttempts).toBe(1);
+    expect(truncateOversizedToolResultsInActiveTargetMock).not.toHaveBeenCalled();
   });
 });
