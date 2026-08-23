@@ -160,6 +160,7 @@ function startThreadWithHarness(
     dynamicTools: [],
     webSearchAllowed: false,
     developerInstructions: undefined,
+    agentWorkspaceDeveloperInstructionsAllowed: true,
     finalConfigPatch: undefined,
     bundleMcpThreadConfig,
     nativeToolSurfaceEnabled: true,

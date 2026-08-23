@@ -210,9 +210,9 @@ const threadBindingSchema = z
     connectionScope: z.literal("supervision").optional(),
     supervisionSourceThreadId: z.string().trim().min(1).optional(),
     authProfileId: optionalStringSchema,
-    // Freeze OpenClaw-carried AGENTS.md at thread creation; bootstrap refreshes
-    // must not mutate the inherited policy of a resumed native session.
-    agentWorkspaceDeveloperInstructions: optionalNonBlankStringSchema,
+    // Freeze agent-workspace AGENTS.md at thread creation. Null records an
+    // intentionally empty snapshot; undefined identifies a legacy binding.
+    agentWorkspaceDeveloperInstructions: optionalNonBlankStringSchema.nullable(),
     model: optionalStringSchema,
     // Codex App Server owns selection for supervised and adopted threads. Keep
     // this marker across resumes so OpenClaw never substitutes a default or fallback.

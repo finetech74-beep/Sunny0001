@@ -109,6 +109,8 @@ export async function startCodexAttemptRuntime(resources: CodexAttemptResources)
       webSearchAllowed: toolState.webSearchAllowed,
       developerInstructions,
       agentWorkspaceDeveloperInstructions: context.agentWorkspaceDeveloperInstructions,
+      agentWorkspaceDeveloperInstructionsAllowed:
+        context.workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed,
       buildFinalConfigPatch: buildNativeHookRelayFinalConfigPatch,
       bundleMcpThreadConfig,
       configuredMcpOwnershipVersion: attemptTools.configuredMcpOwnershipVersion,
