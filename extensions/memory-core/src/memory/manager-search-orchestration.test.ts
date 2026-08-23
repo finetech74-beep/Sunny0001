@@ -498,7 +498,7 @@ describe("memory index", () => {
     await pendingSync;
   });
 
-  it("waits for dirty sync before querying", async () => {
+  it("returns existing-index results without waiting for dirty sync", async () => {
     providerFixture.forceNoProvider = true;
     const manager = await getPersistentManager(
       createCfg({ provider: "none", minScore: 0, onSearch: true, hybrid: { enabled: true } }),
@@ -510,11 +510,24 @@ describe("memory index", () => {
     );
     await vi.waitFor(() => expect(manager.status().dirty).toBe(true));
 
+    // The search-triggered sync is fire-and-forget; the search returns results
+    // from the existing index without blocking on the dirty sync.
     const results = await manager.search("current dirty search sync", {
       maxResults: 5,
       minScore: 0,
     });
 
-    expect(results.some((entry) => entry.path === "memory/search-sync.md")).toBe(true);
+    // The newly written file is not yet indexed, so it does not appear in
+    // results until the background sync completes.
+    expect(results.some((entry) => entry.path === "memory/search-sync.md")).toBe(false);
+
+    // After the background sync settles, a subsequent search finds the file.
+    await vi.waitFor(async () => {
+      const laterResults = await manager.search("current dirty search sync", {
+        maxResults: 5,
+        minScore: 0,
+      });
+      expect(laterResults.some((entry) => entry.path === "memory/search-sync.md")).toBe(true);
+    });
   });
 });

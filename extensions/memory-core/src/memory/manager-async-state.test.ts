@@ -67,14 +67,38 @@ describe("memory manager async state", () => {
     expect(syncMock).not.toHaveBeenCalled();
   });
 
-  it("reports background search sync failures", async () => {
+  it.each([
+    { name: "dirty only", dirty: true, sessionsDirty: false },
+    { name: "sessions dirty only", dirty: false, sessionsDirty: true },
+    { name: "dirty and sessions dirty", dirty: true, sessionsDirty: true },
+  ])("fires $name search sync without blocking the caller", async ({ dirty, sessionsDirty }) => {
+    let releaseSync = () => {};
+    const pendingSync = new Promise<void>((resolve) => {
+      releaseSync = () => resolve();
+    });
+    const syncMock = vi.fn(async () => await pendingSync);
+
+    await startAsyncSearchSync({
+      enabled: true,
+      dirty,
+      sessionsDirty,
+      sync: syncMock,
+      onError: vi.fn(),
+    });
+
+    // The caller returns immediately without waiting for the sync to settle.
+    await vi.waitFor(() => expect(syncMock).toHaveBeenCalledWith({ reason: "search" }));
+    releaseSync();
+  });
+
+  it("reports dirty search sync failures", async () => {
     const syncError = new Error("sync failed");
     const onError = vi.fn();
 
     await startAsyncSearchSync({
       enabled: true,
-      dirty: false,
-      sessionsDirty: true,
+      dirty: true,
+      sessionsDirty: false,
       sync: vi.fn(async () => {
         throw syncError;
       }),
@@ -82,29 +106,5 @@ describe("memory manager async state", () => {
     });
 
     await vi.waitFor(() => expect(onError).toHaveBeenCalledWith(syncError));
-  });
-
-  it("waits for ordinary dirty sync", async () => {
-    let releaseSync = () => {};
-    const pendingSync = new Promise<void>((resolve) => {
-      releaseSync = () => resolve();
-    });
-    const syncMock = vi.fn(async () => await pendingSync);
-    let settled = false;
-
-    const searchSync = startAsyncSearchSync({
-      enabled: true,
-      dirty: true,
-      sessionsDirty: false,
-      sync: syncMock,
-      onError: vi.fn(),
-    }).then(() => {
-      settled = true;
-    });
-
-    await vi.waitFor(() => expect(syncMock).toHaveBeenCalledWith({ reason: "search" }));
-    expect(settled).toBe(false);
-    releaseSync();
-    await searchSync;
   });
 });

@@ -554,6 +554,52 @@ describe("memory_search unavailable payloads", () => {
     expect(getMemorySyncMockCalls()).toBe(0);
   });
 
+  it("preserves staleness when background sync clears dirty between query and status sampling", async () => {
+    // Simulate the fire-and-forget race: dirty is true at query time, then
+    // the background sync clears it before status is sampled post-search.
+    let statusCallCount = 0;
+    setMemorySearchManagerImpl(async () => ({
+      manager: {
+        search: vi.fn(async () => []),
+        readFile: vi.fn(async () => ({ status: "ok", text: "", path: "", from: 1, lines: 120 })),
+        status: () => {
+          statusCallCount += 1;
+          return {
+            backend: "builtin" as const,
+            files: 1,
+            chunks: 1,
+            // dirty=true on the first call (query time), false afterwards
+            dirty: statusCallCount === 1,
+            workspaceDir: "/workspace",
+            dbPath: "/workspace/.memory/index.sqlite",
+            provider: "builtin",
+            model: "builtin",
+            requestedProvider: "builtin",
+            sources: ["memory" as const],
+            sourceCounts: [{ source: "memory" as const, files: 1, chunks: 1 }],
+            custom: undefined,
+          };
+        },
+        sync: vi.fn(),
+        probeVectorAvailability: vi.fn(async () => true),
+        close: vi.fn(async () => {}),
+      },
+    }));
+    const tool = createMemorySearchToolOrThrow({
+      config: {
+        agents: { list: [{ id: "main", default: true }] },
+        memory: { citations: "off" },
+      },
+    });
+
+    const result = await tool.execute("race-sync", { query: "hidden codeword" });
+
+    expect(result.details).toMatchObject({
+      stale: true,
+      warning: "Memory index is dirty. Search results may be incomplete.",
+    });
+  });
+
   it("surfaces embedding bootstrap degradation when keyword search has no hits", async () => {
     let searchCalls = 0;
     setMemorySearchImpl(async (opts) => {
