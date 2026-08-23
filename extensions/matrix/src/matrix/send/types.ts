@@ -98,6 +98,8 @@ export type MatrixSendOpts = {
   replyToId?: string;
   threadId?: string | number | null;
   timeoutMs?: number;
+  /** Override text event type for non-media Matrix replies. */
+  msgtype?: MatrixTextMsgType;
   /** Opaque durable queue id used to derive Matrix transaction ids. */
   deliveryQueueId?: string;
   /** Stable provider-send index within one durable payload. */

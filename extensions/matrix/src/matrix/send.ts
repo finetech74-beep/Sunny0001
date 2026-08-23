@@ -324,7 +324,7 @@ export async function sendMessageMatrix(
             if (!chunk.trim()) {
               continue;
             }
-            const content = buildTextContent(chunk, relation);
+            const content = buildTextContent(chunk, relation, { msgtype: opts.msgtype });
             await enrichMatrixFormattedContent({
               client,
               content,
