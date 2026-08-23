@@ -197,7 +197,7 @@ describeControlUiE2e("Control UI cloud workspace conflict recovery", () => {
             summary: getComputedStyle(node.nextElementSibling!).whiteSpace,
           })),
         )
-        .toEqual({ title: "normal", summary: "normal" });
+        .toEqual({ title: "nowrap", summary: "nowrap" });
       for (const item of [title, summary, dismiss]) {
         const [itemBox, noticeBox] = await Promise.all([item.boundingBox(), notice.boundingBox()]);
         expect(itemBox).not.toBeNull();

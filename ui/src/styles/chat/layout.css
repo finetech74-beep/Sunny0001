@@ -331,12 +331,6 @@ openclaw-chat-page {
   white-space: nowrap;
 }
 
-.chat-workspace-conflict-notice .chat-composer-neighbor-card__copy :is(strong, span) {
-  overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
-}
-
 .chat-composer-neighbor-card__copy strong {
   color: var(--text);
   font-weight: 600;
