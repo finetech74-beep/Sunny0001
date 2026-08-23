@@ -15,6 +15,7 @@ import {
 } from "../../../infra/outbound/session-binding-service.js";
 import { normalizeLegacySessionEntryDelivery } from "../../../infra/state-migrations.legacy-session-store.js";
 import { setActivePluginRegistry } from "../../../plugins/runtime.js";
+import { defaultRuntime } from "../../../runtime.js";
 import {
   createChannelTestPluginBase,
   createTestRegistry,
@@ -435,6 +436,7 @@ async function deliverSlackChannelAnnouncement(params: {
   callGateway: typeof runtimeCallGateway;
   isActive?: boolean;
   sessionId?: string;
+  getRequesterSessionActivity?: () => { sessionId?: string; isActive: boolean };
   expectsCompletionMessage?: boolean;
   directIdempotencyKey: string;
   requesterSessionKey?: string;
@@ -454,6 +456,7 @@ async function deliverSlackChannelAnnouncement(params: {
   sendMessage?: typeof runtimeSendMessage;
   internalEvents?: AgentInternalEvent[];
   sourceSessionKey?: string;
+  sourceRunId?: string | null;
   sourceChannel?: string;
   sourceTool?: string;
   runtimeConfig?: Record<string, unknown>;
@@ -467,10 +470,12 @@ async function deliverSlackChannelAnnouncement(params: {
   } as const;
   testing.setDepsForTest({
     callGateway: params.callGateway,
-    getRequesterSessionActivity: () => ({
-      sessionId: params.sessionId ?? "requester-session-channel",
-      isActive: params.isActive === true,
-    }),
+    getRequesterSessionActivity:
+      params.getRequesterSessionActivity ??
+      (() => ({
+        sessionId: params.sessionId ?? "requester-session-channel",
+        isActive: params.isActive === true,
+      })),
     getRuntimeConfig: () => (params.runtimeConfig ?? {}) as never,
     ...(params.requesterSessionEntry
       ? {
@@ -501,7 +506,8 @@ async function deliverSlackChannelAnnouncement(params: {
     bestEffortDeliver: true,
     directIdempotencyKey: params.directIdempotencyKey,
     internalEvents: params.internalEvents,
-    sourceRunId: "run-generated-media",
+    sourceRunId:
+      params.sourceRunId === null ? undefined : (params.sourceRunId ?? "run-generated-media"),
     sourceSessionKey: params.sourceSessionKey,
     sourceChannel: params.sourceChannel,
     sourceTool: params.sourceTool,
@@ -4266,6 +4272,121 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
 
   it.each([
     {
+      name: "ordinary subagent completion",
+      sourceTool: "subagent_announce",
+      sourceSessionKey: "agent:worker:subagent:child",
+      sourceRunId: "run-child",
+      transientFirst: false,
+      expectedSource: "run run-child",
+    },
+    {
+      name: "agent harness completion",
+      sourceTool: "agent_harness_task",
+      sourceSessionKey: "codex-native:child-thread",
+      sourceRunId: null,
+      transientFirst: false,
+      expectedSource: "session codex-native:child-thread",
+    },
+    {
+      name: "completion after a transient direct retry",
+      sourceTool: "subagent_announce",
+      sourceSessionKey: "agent:worker:subagent:retry-child",
+      sourceRunId: "run-retry-child",
+      transientFirst: true,
+      expectedSource: "run run-retry-child",
+    },
+  ] as const)("logs one recovered direct failure for $name", async (testCase) => {
+    const logSpy = vi.spyOn(defaultRuntime, "log").mockImplementation(() => {});
+    let gatewayAttempts = 0;
+    let activityChecks = 0;
+    const callGateway = vi.fn(async (opts: Parameters<typeof runtimeCallGateway>[0]) => {
+      gatewayAttempts += 1;
+      if (testCase.transientFirst && gatewayAttempts === 1) {
+        throw new Error("gateway not connected");
+      }
+      opts.onAccepted?.({ status: "accepted" });
+      return {
+        result: {
+          payloads: [],
+          deliveryStatus: { status: "failed", errorMessage: "direct agent failed" },
+        },
+      };
+    }) as unknown as typeof runtimeCallGateway;
+    const queueEmbeddedAgentMessageWithOutcome = createQueueOutcomeMock(true);
+
+    try {
+      const result = await deliverSlackChannelAnnouncement({
+        callGateway,
+        directIdempotencyKey: `announce-recovered-${testCase.sourceTool}`,
+        getRequesterSessionActivity: () => ({
+          sessionId: "requester-session-recovered",
+          isActive: activityChecks++ > 0,
+        }),
+        queueEmbeddedAgentMessageWithOutcome,
+        sourceSessionKey: testCase.sourceSessionKey,
+        sourceRunId: testCase.sourceRunId,
+        sourceTool: testCase.sourceTool,
+      });
+
+      expect(result).toMatchObject({ delivered: true, path: "steered" });
+      expect(result.phases).toMatchObject([
+        {
+          phase: "direct-primary",
+          delivered: false,
+          path: "direct",
+          error: "direct agent failed",
+        },
+        {
+          phase: "steer-fallback",
+          delivered: true,
+          path: "steered",
+          deliveredAt: 4_200,
+          enqueuedAt: 4_100,
+          error: undefined,
+        },
+      ]);
+      expect(callGateway).toHaveBeenCalledTimes(testCase.transientFirst ? 2 : 1);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy).toHaveBeenCalledWith(
+        `[warn] Subagent completion direct announce failed for ${testCase.expectedSource}: direct agent failed; recovered via steered`,
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("logs one terminal direct failure for an unrecovered agent harness completion", async () => {
+    const logSpy = vi.spyOn(defaultRuntime, "log").mockImplementation(() => {});
+    const callGateway = vi.fn(async () => {
+      throw new Error("gateway not connected");
+    }) as unknown as typeof runtimeCallGateway;
+
+    try {
+      const result = await deliverSlackChannelAnnouncement({
+        callGateway,
+        directIdempotencyKey: "announce-unrecovered-agent-harness",
+        sourceSessionKey: "codex-native:failed-child-thread",
+        sourceRunId: null,
+        sourceTool: "agent_harness_task",
+      });
+
+      expect(result).toMatchObject({
+        delivered: false,
+        path: "direct",
+        error: "gateway not connected",
+      });
+      expect(callGateway).toHaveBeenCalledTimes(4);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(logSpy).toHaveBeenCalledWith(
+        "[warn] Subagent completion direct announce failed for session codex-native:failed-child-thread: gateway not connected",
+      );
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    {
       name: "a transient network cause wrapped by outbound delivery",
       createError: () =>
         new Error("outbound delivery failed", { cause: new Error("connect ECONNRESET") }),
@@ -4403,6 +4524,7 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
   });
 
   it("retries writer-claim rebound failures without send evidence", async () => {
+    const logSpy = vi.spyOn(defaultRuntime, "log").mockImplementation(() => {});
     let attempts = 0;
     const callGatewaySpy = vi.fn();
     const callGateway: typeof runtimeCallGateway = async <
@@ -4434,31 +4556,59 @@ describe("deliverSubagentAnnouncement completion delivery", () => {
     expect(result.delivered).toBe(true);
     expect(result.path).toBe("direct");
     expect(callGatewaySpy).toHaveBeenCalledTimes(2);
+    expect(
+      logSpy.mock.calls.filter(([message]) =>
+        String(message).startsWith("[warn] Subagent completion direct announce failed"),
+      ),
+    ).toEqual([
+      [
+        "[warn] Subagent completion direct announce failed for run run-generated-media: session writer claim changed before transcript persistence; recovered via direct retry",
+      ],
+    ]);
+    logSpy.mockRestore();
   });
 
   it("stops a direct Gateway retry when source ownership changes after the first attempt", async () => {
+    const previousTestFast = process.env.OPENCLAW_TEST_FAST;
+    process.env.OPENCLAW_TEST_FAST = "1";
+    const logSpy = vi.spyOn(defaultRuntime, "log").mockImplementation(() => {});
     let sourceEffectsAllowed = true;
     const callGatewaySpy = vi.fn();
     const callGateway: typeof runtimeCallGateway = async <
       T = Record<string, unknown>,
     >(): Promise<T> => {
       callGatewaySpy();
-      sourceEffectsAllowed = false;
+      setTimeout(() => {
+        sourceEffectsAllowed = false;
+      }, 0);
       throw new Error("gateway not connected");
     };
-    const result = await deliverSlackChannelAnnouncement({
-      callGateway,
-      directIdempotencyKey: "announce-retry-source-owner-changed",
-      isSourceSessionEffectsAllowed: () => sourceEffectsAllowed,
-    });
+    try {
+      const result = await deliverSlackChannelAnnouncement({
+        callGateway,
+        directIdempotencyKey: "announce-retry-source-owner-changed",
+        isSourceSessionEffectsAllowed: () => sourceEffectsAllowed,
+      });
 
-    expect(result).toMatchObject({
-      delivered: false,
-      path: "none",
-      reason: "source_owner_changed",
-      terminal: true,
-    });
-    expect(callGatewaySpy).toHaveBeenCalledOnce();
+      expect(result).toMatchObject({
+        delivered: false,
+        path: "none",
+        reason: "source_owner_changed",
+        terminal: true,
+      });
+      expect(callGatewaySpy).toHaveBeenCalledOnce();
+      expect(logSpy).toHaveBeenCalledOnce();
+      expect(logSpy).toHaveBeenCalledWith(
+        "[warn] Subagent completion direct announce failed for run run-generated-media: gateway not connected",
+      );
+    } finally {
+      logSpy.mockRestore();
+      if (previousTestFast === undefined) {
+        delete process.env.OPENCLAW_TEST_FAST;
+      } else {
+        process.env.OPENCLAW_TEST_FAST = previousTestFast;
+      }
+    }
   });
 
   it("does not text-fallback when source ownership changes during the Gateway attempt", async () => {

@@ -220,7 +220,10 @@ export async function deliverSubagentAnnouncement(params: {
     return { delivered: false, path: "queued", disposition: "session_queued" };
   }
 
-  return await runSubagentAnnounceDispatch({
+  // Completion diagnostics wait for the final dispatch outcome so direct
+  // retries, fallback recovery, and terminal failure each log exactly once.
+  let transientDirectError: string | undefined;
+  const delivery = await runSubagentAnnounceDispatch({
     expectsCompletionMessage: params.expectsCompletionMessage,
     requireDirectDelivery: params.requireDirectDelivery,
     signal: params.signal,
@@ -260,12 +263,33 @@ export async function deliverSubagentAnnouncement(params: {
         expectsCompletionMessage: params.expectsCompletionMessage,
         requireVisibleReply: params.requireVisibleReply,
         onDeliveryResult: params.onDeliveryResult,
+        onTransientFailure: params.expectsCompletionMessage
+          ? (error) => (transientDirectError = error)
+          : undefined,
         signal: params.signal,
         bestEffortDeliver: params.bestEffortDeliver,
         resolveGatewayContext: params.resolveGatewayContext,
       });
     },
   });
+  const failedDirectError = delivery.phases?.find(
+    (phase) => phase.phase === "direct-primary" && !phase.delivered && phase.path === "direct",
+  )?.error;
+  const directError =
+    failedDirectError ??
+    transientDirectError ??
+    (!delivery.delivered && delivery.path === "direct" ? delivery.error : undefined);
+  if (params.expectsCompletionMessage && directError) {
+    const source = params.sourceRunId
+      ? ` for run ${params.sourceRunId}`
+      : params.sourceSessionKey
+        ? ` for session ${params.sourceSessionKey}`
+        : "";
+    defaultRuntime.log(
+      `[warn] Subagent completion direct announce failed${source}: ${directError}${delivery.delivered ? `; recovered via ${failedDirectError ? delivery.path : "direct retry"}` : ""}`,
+    );
+  }
+  return delivery;
 }
 
 const testing = {

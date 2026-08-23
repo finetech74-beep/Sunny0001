@@ -226,6 +226,7 @@ function resolveDirectAnnounceTransientRetryDelaysMs() {
 
 export async function runAnnounceDeliveryWithRetry<T>(params: {
   operation: string;
+  onTransientFailure?: (error: string) => void;
   signal?: AbortSignal;
   isAttemptAllowed?: () => boolean;
   run: () => Promise<T>;
@@ -249,9 +250,13 @@ export async function runAnnounceDeliveryWithRetry<T>(params: {
       }
       const nextAttempt = retryIndex + 2;
       const maxAttempts = retryDelaysMs.length + 1;
-      defaultRuntime.log(
-        `[warn] Subagent announce ${params.operation} transient failure, retrying ${nextAttempt}/${maxAttempts} in ${Math.round(delayMs / 1000)}s: ${summarizeDeliveryError(err)}`,
-      );
+      const error = summarizeDeliveryError(err);
+      params.onTransientFailure?.(error);
+      if (!params.onTransientFailure) {
+        defaultRuntime.log(
+          `[warn] Subagent announce ${params.operation} transient failure, retrying ${nextAttempt}/${maxAttempts} in ${Math.round(delayMs / 1000)}s: ${error}`,
+        );
+      }
       await waitForAnnounceRetryDelay(delayMs, params.signal);
     }
   }
