@@ -143,7 +143,11 @@ export function resolveManualCompactionCliTarget(params: {
   // the native bindings themselves, but only when exactly one runtime can
   // serve the selected provider; ambiguity must not compact the wrong history.
   const boundRuntimeIds = new Set([
-    ...Object.keys(params.entry?.cliSessionBindings ?? {}),
+    // Only entries that still hold a session id count as bound: a cleared
+    // binding leaves an auth-boundary tombstone whose runtime owns nothing.
+    ...Object.entries(params.entry?.cliSessionBindings ?? {}).flatMap(([runtime, binding]) =>
+      binding?.sessionId ? [runtime] : [],
+    ),
     ...Object.keys(params.entry?.cliSessionIds ?? {}),
     ...(params.entry?.claudeCliSessionId ? ["claude-cli"] : []),
   ]);

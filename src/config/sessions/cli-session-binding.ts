@@ -99,6 +99,35 @@ export function getCliSessionBinding(
   if (normalizedFromMap) {
     return { sessionId: normalizedFromMap };
   }
+  // A binding record with no session id is the auth-boundary tombstone
+  // `clearCliSession` leaves behind. It resumes nothing — every caller gates on
+  // `sessionId` — but it must still reach reuse resolution, which is the only
+  // thing that can tell "never bound" apart from "bound under a different auth
+  // identity". Checked after the legacy maps so a real id always wins.
+  const clearedAuthProfileId = normalizeOptionalString(fromBindings?.authProfileId);
+  const clearedAuthEpoch = normalizeOptionalString(fromBindings?.authEpoch);
+  // The epoch version alone still identifies a tombstone: an install with
+  // neither an auth profile nor a resolvable credential epoch has an empty
+  // identity, and a versioned record of that emptiness is what lets the next
+  // turn tell "the identity is still empty" (reuse resolution returns no
+  // invalidation, so raw reseed stays eligible) from "an identity appeared"
+  // (reuse resolution reports the crossing and reseed is refused). Older
+  // readers, which required a profile or epoch here, simply fall through to
+  // `undefined` and behave exactly as they did before the field existed.
+  const clearedAuthEpochVersion =
+    typeof fromBindings?.authEpochVersion === "number" &&
+    Number.isFinite(fromBindings.authEpochVersion)
+      ? fromBindings.authEpochVersion
+      : undefined;
+  if (clearedAuthProfileId || clearedAuthEpoch || clearedAuthEpochVersion !== undefined) {
+    return {
+      ...(clearedAuthProfileId ? { authProfileId: clearedAuthProfileId } : {}),
+      ...(clearedAuthEpoch ? { authEpoch: clearedAuthEpoch } : {}),
+      ...(clearedAuthEpochVersion !== undefined
+        ? { authEpochVersion: clearedAuthEpochVersion }
+        : {}),
+    };
+  }
   if (normalized === CLAUDE_CLI_BACKEND_ID) {
     // Keep accepting the shipped Claude-only field until stored sessions migrate.
     const legacy = normalizeOptionalString(entry.claudeCliSessionId);

@@ -76,6 +76,7 @@ export const resolveContextTokensForModelMock = createMock();
 export const getCliSessionBindingMock = createMock();
 const getCliSessionIdMock = createMock();
 export const clearCliSessionMock = createMock();
+const setCliSessionIdMock = createMock();
 export const setCliSessionBindingMock = createMock();
 export const loadSessionEntryMock = createMock();
 const replaceSessionEntryMock = createMock();
@@ -351,8 +352,11 @@ vi.mock("./run-subagent-registry.runtime.js", () => ({
 
 vi.mock("../../agents/cli-runner.runtime.js", () => ({
   clearCliSession: clearCliSessionMock,
+  cliSessionClearAuthFromRun: (
+    identity: { authProfileId?: string; authEpoch?: string; authEpochVersion?: number } | undefined,
+  ) => (identity ? { kind: "current", identity } : { kind: "unknown" }),
   setCliSessionBinding: setCliSessionBindingMock,
-  setCliSessionId: vi.fn(),
+  setCliSessionId: setCliSessionIdMock,
 }));
 
 vi.mock("../../agents/agent-bundle-mcp-tools.js", () => ({
@@ -623,6 +627,7 @@ function resetRunExecutionMocks(): void {
   runEmbeddedAgentMock.mockResolvedValue(makeDefaultEmbeddedResult());
   runCliAgentMock.mockReset();
   clearCliSessionMock.mockReset();
+  setCliSessionIdMock.mockReset();
   setCliSessionBindingMock.mockReset();
   getCliSessionBindingMock.mockReturnValue(undefined);
   getCliSessionIdMock.mockReturnValue(undefined);
