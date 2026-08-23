@@ -4,6 +4,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { Command } from "commander";
+import { inheritOptionFromParent } from "openclaw/plugin-sdk/cli-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { writeExternalFileWithinOutputRoot } from "../browser/output-files.js";
 import {
@@ -124,6 +125,7 @@ export function registerBrowserInspectCommands(
     .option("--labels", "Include label overlay screenshot with annotations", false)
     .option("--urls", "Append discovered link URLs to AI snapshots", false)
     .option("--out <path>", "Write snapshot to a file")
+    .option("--timeout <ms>", "Gateway timeout in milliseconds")
     .action(async (opts, cmd: Command) => {
       const parent = parentOpts(cmd);
       const profile = parent?.browserProfile;
@@ -156,6 +158,13 @@ export function registerBrowserInspectCommands(
         return;
       }
       try {
+        const leafTimeout =
+          cmd.getOptionValueSource("timeout") === "cli" && typeof opts.timeout === "string"
+            ? opts.timeout
+            : undefined;
+        const timeout = leafTimeout ?? inheritOptionFromParent<string>(cmd, "timeout");
+        const requestParent = timeout === undefined ? parent : { ...parent, timeout };
+        const snapshotTimeout = timeout === undefined ? { timeoutMs: 20_000 } : undefined;
         const query: Record<string, string | number | boolean | undefined> = {
           format,
           targetId: normalizeOptionalString(opts.targetId),
@@ -171,13 +180,13 @@ export function registerBrowserInspectCommands(
           profile,
         };
         const result = await callBrowserRequest<SnapshotResult>(
-          parent,
+          requestParent,
           {
             method: "GET",
             path: "/snapshot",
             query,
           },
-          { timeoutMs: 20000 },
+          snapshotTimeout,
         );
 
         if (opts.out) {

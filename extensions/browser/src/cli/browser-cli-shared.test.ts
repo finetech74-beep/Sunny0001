@@ -40,6 +40,40 @@ describe("callBrowserRequest", () => {
     expect(gatewayMocks.callGatewayFromCli).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { parentTimeout: "60000", commandDefault: 20_000 },
+    { parentTimeout: "5000", commandDefault: 20_000 },
+  ])(
+    "keeps command default $commandDefault ahead of parent timeout $parentTimeout",
+    async ({ parentTimeout, commandDefault }) => {
+      await callBrowserRequest(
+        { json: true, timeout: parentTimeout },
+        { method: "GET", path: "/snapshot" },
+        { timeoutMs: commandDefault },
+      );
+
+      const call = gatewayMocks.callGatewayFromCli.mock.calls[0] as unknown as
+        | CallGatewayFromCliArgs
+        | undefined;
+      expect(call?.[1]).toMatchObject({ timeout: String(commandDefault) });
+      expect(call?.[2]).toMatchObject({ timeoutMs: commandDefault });
+    },
+  );
+
+  it("uses the command timeout when the parent has no explicit override", async () => {
+    await callBrowserRequest(
+      { json: true },
+      { method: "GET", path: "/snapshot" },
+      { timeoutMs: 20_000 },
+    );
+
+    const call = gatewayMocks.callGatewayFromCli.mock.calls[0] as unknown as
+      | CallGatewayFromCliArgs
+      | undefined;
+    expect(call?.[1]).toMatchObject({ timeout: "20000" });
+    expect(call?.[2]).toMatchObject({ timeoutMs: 20_000 });
+  });
+
   it("caps explicit request timeouts to Node's safe timer range", async () => {
     await callBrowserRequest(
       { json: true },

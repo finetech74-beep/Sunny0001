@@ -41,7 +41,11 @@ vi.mock("../config/config.js", () => configMocks);
 
 const sharedMocks = vi.hoisted(() => ({
   callBrowserRequest: vi.fn(
-    async (_opts: unknown, params: { path?: string; query?: Record<string, unknown> }) => {
+    async (
+      _opts: unknown,
+      params: { path?: string; query?: Record<string, unknown> },
+      _extra?: { timeoutMs?: number; progress?: boolean },
+    ) => {
       const format = params.query?.format === "aria" ? "aria" : "ai";
       if (format === "aria") {
         return {
@@ -95,7 +99,10 @@ function installInspectSpies() {
 describe("browser cli snapshot defaults", () => {
   const runBrowserInspect = async (args: string[], withJson = false) => {
     const program = new Command();
-    const browser = program.command("browser").option("--json", "JSON output", false);
+    const browser = program
+      .command("browser")
+      .option("--json", "JSON output", false)
+      .option("--timeout <ms>", "Gateway timeout in milliseconds", "30000");
     registerBrowserInspectCommands(browser, (cmd) => cmd.parent?.opts() ?? {});
     await program.parseAsync(withJson ? ["browser", "--json", ...args] : ["browser", ...args], {
       from: "user",
@@ -181,6 +188,33 @@ describe("browser cli snapshot defaults", () => {
     const params = await runSnapshot(["--urls"]);
     expect(params?.query?.format).toBe("ai");
     expect(params?.query?.urls).toBe(true);
+  });
+
+  it.each([
+    {
+      label: "before the snapshot command",
+      args: ["--timeout", "60000", "snapshot"],
+    },
+    {
+      label: "after the snapshot command",
+      args: ["snapshot", "--timeout", "60000"],
+    },
+  ])("preserves an explicit timeout $label", async ({ args }) => {
+    await runBrowserInspect(args);
+
+    const [parent, params, extra] = sharedMocks.callBrowserRequest.mock.calls.at(-1) ?? [];
+    expect(parent).toMatchObject({ timeout: "60000" });
+    expect(params).toMatchObject({ method: "GET", path: "/snapshot" });
+    expect(extra).toBeUndefined();
+  });
+
+  it("keeps the snapshot timeout when the parent timeout is defaulted", async () => {
+    await runSnapshot([]);
+
+    const [parent, params, extra] = sharedMocks.callBrowserRequest.mock.calls.at(-1) ?? [];
+    expect(parent).toMatchObject({ timeout: "30000" });
+    expect(params).toMatchObject({ method: "GET", path: "/snapshot" });
+    expect(extra).toEqual({ timeoutMs: 20_000 });
   });
 
   it("rejects non-integer snapshot numeric options before dispatch", async () => {
