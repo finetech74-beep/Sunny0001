@@ -15,6 +15,7 @@ import {
   isCopilotCatalogModelVisible,
   resolveCopilotForwardCompatModel,
 } from "./models.js";
+import { resolveGithubCopilotIntegrationId } from "./runtime-identity.js";
 
 type GithubCopilotCatalogContext = {
   agentDir?: string;
@@ -84,9 +85,14 @@ export function createGithubCopilotDynamicModelHooks(params: {
     let discoveredModels: Awaited<ReturnType<typeof fetchCopilotModelCatalog>> = [];
     if (copilotApiToken) {
       try {
+        // The integration id changes tenant authorization and model visibility,
+        // so it participates in the cache identity: switching the identity must
+        // never reuse the previous identity's catalog within the TTL (#127287).
+        const integrationId = resolveGithubCopilotIntegrationId({ config: ctx.config });
         discoveredModels = await getCachedLiveCatalogValue({
-          keyParts: [PROVIDER_ID, "models", baseUrl, copilotApiToken],
-          load: async () => await fetchCopilotModelCatalog({ copilotApiToken, baseUrl }),
+          keyParts: [PROVIDER_ID, "models", baseUrl, copilotApiToken, integrationId],
+          load: async () =>
+            await fetchCopilotModelCatalog({ copilotApiToken, baseUrl, integrationId }),
         });
       } catch {
         discoveredModels = [];
