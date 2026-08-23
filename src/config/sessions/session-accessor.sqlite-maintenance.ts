@@ -2,6 +2,7 @@ import { uniqueStrings } from "@openclaw/normalization-core/string-normalization
 import { sql } from "kysely";
 import { executeSqliteQuerySync } from "../../infra/kysely-sync.js";
 import { getChildLogger } from "../../logging/logger.js";
+import { withOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly.js";
 import {
   runOpenClawAgentWriteTransaction,
   type OpenClawAgentDatabase,
@@ -62,7 +63,7 @@ import type { SessionEntry } from "./types.js";
 
 const MAX_SESSION_MAINTENANCE_BATCH_ENTRIES = 64;
 const MAX_SESSION_MAINTENANCE_BATCH_ARCHIVE_BYTES = 64 * 1024 * 1024;
-const SESSION_TRANSCRIPT_BYTE_QUERY_BATCH = 512;
+const SESSION_TRANSCRIPT_BYTE_QUERY_BATCH = MAX_SESSION_MAINTENANCE_BATCH_ENTRIES;
 
 type SessionMaintenanceBatch = {
   archiveBytes: number;
@@ -72,6 +73,7 @@ type SessionMaintenanceBatch = {
 };
 
 function buildSessionMaintenanceBatches(params: {
+  archiveBytesBySessionId: ReadonlyMap<string, number>;
   entryRemovals: SessionEntryMaintenancePlan["entryRemovals"];
   stateDeletePlans: readonly SessionStateDeletePlan[];
 }): SessionMaintenanceBatch[] {
@@ -164,7 +166,7 @@ function buildSessionMaintenanceBatches(params: {
     };
     group.stateDeletePlans.push(...plans);
     if (plans.some((plan) => plan.archiveTranscript)) {
-      group.archiveBytes += Math.max(...plans.map((plan) => plan.archiveByteEstimate ?? 0));
+      group.archiveBytes += params.archiveBytesBySessionId.get(sessionId) ?? 0;
     }
     if (!removalGroup) {
       standaloneGroups.push(group);
@@ -258,27 +260,36 @@ function hasStaleSqliteSessionEntryCandidate(
   });
 }
 
-function readSessionTranscriptJsonlBytes(
-  database: OpenClawAgentDatabase,
+async function readSessionTranscriptJsonlBytes(
+  scope: Pick<ResolvedSqliteReadScope, "agentId" | "env" | "path">,
   sessionIds: readonly string[],
-): Map<string, number> {
-  const db = getSessionKysely(database.db);
+): Promise<Map<string, number>> {
   const bytesBySessionId = new Map<string, number>();
   for (let offset = 0; offset < sessionIds.length; offset += SESSION_TRANSCRIPT_BYTE_QUERY_BATCH) {
     const batch = sessionIds.slice(offset, offset + SESSION_TRANSCRIPT_BYTE_QUERY_BATCH);
-    const rows = executeSqliteQuerySync(
-      database.db,
-      db
-        .selectFrom("transcript_events")
-        .select([
-          "session_id",
-          /* kysely-allow-raw: exact JSONL bytes bound maintenance worker batches. */
-          sql<number | bigint>`SUM(LENGTH(CAST(event_json AS BLOB)) + 1)`.as("jsonl_bytes"),
-        ])
-        .where("session_id", "in", batch)
-        .groupBy("session_id"),
-    ).rows;
-    for (const row of rows) {
+    // Give queued writers a turn between bounded read-only sizing batches.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const opened = withOpenClawAgentDatabaseReadOnly((database) => {
+      const db = getSessionKysely(database.db);
+      return executeSqliteQuerySync(
+        database.db,
+        db
+          .selectFrom("transcript_events")
+          .select([
+            "session_id",
+            /* kysely-allow-raw: exact JSONL bytes bound maintenance worker batches. */
+            sql<number | bigint>`SUM(LENGTH(CAST(event_json AS BLOB)) + 1)`.as("jsonl_bytes"),
+          ])
+          .where("session_id", "in", batch)
+          .groupBy("session_id"),
+      ).rows;
+    }, toDatabaseOptions(scope));
+    if (!opened.found) {
+      throw new Error(
+        `Cannot size SQLite session transcripts: ${opened.reason.replaceAll("-", " ")}`,
+      );
+    }
+    for (const row of opened.value) {
       bytesBySessionId.set(row.session_id, Number(row.jsonl_bytes));
     }
   }
@@ -474,21 +485,13 @@ export function applySessionEntryMaintenance(
       deletePlans.push(plan);
     }
   }
-  const archiveBytesBySessionId = readSessionTranscriptJsonlBytes(
-    database,
-    deletePlans.filter((plan) => plan.archiveTranscript).map((plan) => plan.sessionId),
-  );
   return {
     entryRemovals: [...removedEntriesByKey].map(([sessionKey, entry]) => ({
       expectedEntry: entry,
       maintenanceReason: removalReasonsByKey.get(sessionKey),
       sessionKey,
     })),
-    stateDeletePlans: deletePlans.map((plan) =>
-      Object.assign({}, plan, {
-        archiveByteEstimate: archiveBytesBySessionId.get(plan.sessionId) ?? 0,
-      }),
-    ),
+    stateDeletePlans: deletePlans,
     archived,
     modelRunPruned,
     pruned,
@@ -547,8 +550,22 @@ async function finalizeSqliteSessionEntryMaintenancePlansWithCommit(
   if (entryRemovals.length === 0 && stateDeletePlans.length === 0) {
     return { archivedTranscripts: [], ...committedCounts };
   }
+  let archiveBytesBySessionId: Map<string, number>;
+  try {
+    archiveBytesBySessionId = await readSessionTranscriptJsonlBytes(
+      scope,
+      stateDeletePlans.filter((plan) => plan.archiveTranscript).map((plan) => plan.sessionId),
+    );
+  } catch (error) {
+    warn("SQLite session maintenance archive sizing failed", error, stateDeletePlans);
+    return { archivedTranscripts: [], ...committedCounts };
+  }
   const publishedTranscripts: SessionLifecycleArchivedTranscript[] = [];
-  for (const batch of buildSessionMaintenanceBatches({ entryRemovals, stateDeletePlans })) {
+  for (const batch of buildSessionMaintenanceBatches({
+    archiveBytesBySessionId,
+    entryRemovals,
+    stateDeletePlans,
+  })) {
     let archivedTranscripts: SessionLifecycleArchivedTranscript[];
     try {
       const materializedPlans = await materializeSessionStateDeletePlans(batch.stateDeletePlans);

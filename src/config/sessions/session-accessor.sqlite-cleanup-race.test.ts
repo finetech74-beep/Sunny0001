@@ -854,6 +854,62 @@ describe("SQLite lifecycle cleanup races", () => {
     expect(loadSessionEntry({ sessionKey, storePath })).toBeUndefined();
   });
 
+  it("releases the store writer before maintenance archive sizing completes", async () => {
+    const removedKey = "agent:main:maintenance-sizing-removed";
+    const writerKey = "agent:main:maintenance-sizing-writer";
+    replaceSessionEntrySync(
+      { sessionKey: removedKey, storePath },
+      { sessionId: "maintenance-sizing-removed", updatedAt: 1 },
+    );
+    replaceTranscriptEventsSync(
+      { sessionKey: removedKey, sessionId: "maintenance-sizing-removed", storePath },
+      [{ type: "session", id: "maintenance-sizing-removed", content: "archive me" }],
+    );
+    replaceSessionEntrySync(
+      { sessionKey: writerKey, storePath },
+      { sessionId: "maintenance-sizing-writer", updatedAt: Date.now() },
+    );
+
+    let writerCompleted = false;
+    let writerCompletedBeforeMaterialization = false;
+    archiveMaterializationHook.beforeMaterialize = async () => {
+      writerCompletedBeforeMaterialization = writerCompleted;
+    };
+
+    const cleanup = applySessionEntryLifecycleMutation({
+      storePath,
+      maintenanceOverride: {
+        maxEntries: 1,
+        mode: "enforce",
+        pruneAfterMs: Number.MAX_SAFE_INTEGER,
+      },
+    });
+    const writer = applySessionEntryLifecycleMutation({
+      storePath,
+      skipMaintenance: true,
+      upserts: [
+        {
+          sessionKey: writerKey,
+          entry: {
+            sessionId: "maintenance-sizing-writer",
+            label: "progressed",
+            updatedAt: Date.now(),
+          },
+        },
+      ],
+    }).then((result) => {
+      writerCompleted = true;
+      return result;
+    });
+
+    await expect(cleanup).resolves.toMatchObject({ capped: 1 });
+    await writer;
+    expect(loadSessionEntry({ sessionKey: writerKey, storePath })).toMatchObject({
+      label: "progressed",
+    });
+    expect(writerCompletedBeforeMaterialization).toBe(true);
+  });
+
   it("splits byte-limited cleanup into real worker batches", async () => {
     const batches: string[][] = [];
     archiveMaterializationHook.onMaterialize = (ids) => void batches.push(ids);
