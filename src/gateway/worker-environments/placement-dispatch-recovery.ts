@@ -1,4 +1,7 @@
-import { supportsWorkerExecutionContextLaunch } from "./admission.js";
+import {
+  supportsWorkerExecutionContextLaunch,
+  supportsWorkerLoopGuardLaunch,
+} from "./admission.js";
 import {
   isCurrentActiveWorkerEnvironment,
   isUnavailableEnvironment,
@@ -100,6 +103,21 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
       );
       return;
     }
+    // A bundle admitted for the execution carrier but predating the loop-guard
+    // launch contract cannot serve the next turn (the launcher fence rejects
+    // it), so reclaim it for reprovisioning instead of re-adopting. This is
+    // the launcher-rejection path only: pending workspace results are fenced
+    // separately (stale recovery keeps active + turnClaim while waiting).
+    if (!supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt)) {
+      await failure.reclaimActive(
+        placement,
+        environment,
+        new Error(
+          "Active worker bundle lacks the loop-guard capability; reprovision the worker before launch",
+        ),
+      );
+      return;
+    }
     try {
       // Paired nodes are persistent runners, not one-shot SSH children. Their
       // dormant lease remains authoritative while offline; validate and create
@@ -150,7 +168,8 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
             exactEnvironment.state === "provisioning" ||
             exactEnvironment.state === "bootstrapping" ||
             ((exactEnvironment.state === "ready" || exactEnvironment.state === "idle") &&
-              supportsWorkerExecutionContextLaunch(exactEnvironment.bootstrapReceipt)))
+              supportsWorkerExecutionContextLaunch(exactEnvironment.bootstrapReceipt) &&
+              supportsWorkerLoopGuardLaunch(exactEnvironment.bootstrapReceipt)))
         ) {
           // Transient provider or node-enrollment failure retains its exact durable operation.
           continue;
@@ -175,7 +194,23 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
         await failure.retryFailedTeardown(placement);
         continue;
       }
-      const error = new Error(`Worker dispatch interrupted in ${placement.state}`);
+      // A starting dispatch whose environment is a current execution-context
+      // bundle but predates the loop-guard launch contract cannot safely
+      // resume: the launcher fence would reject its next turn. Fail it with
+      // the upgrade-boundary message; other interrupted states keep the
+      // generic crash-style message.
+      const environment = placement.environmentId
+        ? environments.get(placement.environmentId)
+        : undefined;
+      const missingLoopGuardContract =
+        environment &&
+        supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt) &&
+        !supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt);
+      const error = new Error(
+        missingLoopGuardContract
+          ? "Interrupted worker dispatch cannot safely resume"
+          : `Worker dispatch interrupted in ${placement.state}`,
+      );
       if (placement.state === "draining") {
         await failure.failDraining(placement, error, { forceClaimFence: true });
         continue;
@@ -224,7 +259,10 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
         );
         continue;
       }
-      if (!isCurrentActiveWorkerEnvironment(placement, environment)) {
+      if (
+        !isCurrentActiveWorkerEnvironment(placement, environment) ||
+        (environment && !supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt))
+      ) {
         await failure.reclaimActive(
           placement,
           environment,

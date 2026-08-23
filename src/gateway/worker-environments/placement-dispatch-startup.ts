@@ -1,6 +1,9 @@
 import type { DevicePlacementRequirement } from "../../agents/harness/types.js";
 import { getRuntimeConfig } from "../../config/config.js";
-import { supportsWorkerExecutionContextLaunch } from "./admission.js";
+import {
+  supportsWorkerExecutionContextLaunch,
+  supportsWorkerLoopGuardLaunch,
+} from "./admission.js";
 import { resolveDevicePlacementEligibility } from "./device-placement-eligibility.js";
 import { DEVICE_WORKER_PROVIDER_ID } from "./device-provider-identity.js";
 import type {
@@ -57,7 +60,8 @@ function requireProvisionedEnvironment(
     environment.environmentId !== expectedEnvironmentId ||
     environment.destroyRequestedAtMs !== null ||
     !environment.bootstrapReceipt ||
-    !supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt)
+    !supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt) ||
+    !supportsWorkerLoopGuardLaunch(environment.bootstrapReceipt)
   ) {
     throw new Error(
       `Worker environment is not dispatchable with the current execution-context contract: ${environment.state}`,

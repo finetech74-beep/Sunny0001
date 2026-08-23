@@ -287,17 +287,29 @@ Values shown are defaults except `applyPatch.allowModels` (empty/unset by defaul
 
 ### `tools.loopDetection`
 
-Tool-loop safety checks are **disabled by default**. Set `enabled: true` to activate detection. Settings can be defined globally in `tools.loopDetection` and overridden per-agent at `agents.entries.*.tools.loopDetection`.
+Loop protection has two layers:
+
+1. **RunLoop guards** (`maxTurns`, `maxConsecutiveErrorBatches`, `maxIdleRepeatCalls`) bound the native agent loop and are **opt-in**: they engage only when a `tools.loopDetection` block is configured, with built-in values (**200 assistant turns / 3 consecutive error batches / 3 idle repeat calls**). They are hard cutoffs: hitting a limit ends the run gracefully with a terminal message instead of another provider request. With no block anywhere, all guards stay off (pre-guard behavior).
+2. **Rolling-history detectors** (the `tools` hook layer) stay **disabled by default** and only engage when `enabled: true`.
+
+`tools.loopDetection.enabled` is the master switch: set `enabled: false` to disable **both** layers (including the runLoop guards). When `enabled` is unset inside an explicit block, the runLoop guards engage with their built-in defaults and each key below can override them. Settings can be defined globally in `tools.loopDetection` and overridden per-agent at `agents.entries.*.tools.loopDetection`.
 
 ```json5
 {
   tools: {
     loopDetection: {
+      // An explicit block is the opt-in: unset/true engages the runLoop
+      // guards with 200/3/3. false: turn every guard off (master opt-out).
       enabled: true,
+      turnLimit: 200, // max assistant turns per run
+      maxConsecutiveErrorBatches: 3, // all-error batch circuit breaker
+      maxIdleRepeatCalls: 3, // same tool name + args repeated across turns
     },
   },
 }
 ```
+
+See [Loop detection](/tools/loop-detection) for termination semantics, what counts as a repeat, and the `enabled: false` kill switch.
 
 ### `tools.web`
 
