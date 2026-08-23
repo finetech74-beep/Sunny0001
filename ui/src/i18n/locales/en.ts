@@ -3125,6 +3125,7 @@ export const en: TranslationMap = {
       title: "Swarm",
       description: "Let Code Mode orchestrate groups of subagents in parallel.",
       defaultPhase: "Unphased",
+      progress: "{complete} of {total}",
     },
     toolSearch: {
       title: "Tool Search",
@@ -5067,6 +5068,8 @@ export const en: TranslationMap = {
       titleMany: "{count} cloud workspace conflicts",
       description:
         "OpenClaw kept your local versions and applied the other cloud changes. Inspect the staged result or take its version for a conflicted path.",
+      summary: "Local versions kept; inspect or take the cloud version.",
+      showCommands: "Show commands",
       morePaths: "+{count} more paths",
       stagedResult: "Staged cloud result",
       copyStagedResult: "Copy staged result ref",

@@ -16,6 +16,7 @@ type NewSessionDictationOptions = {
   canCommit: () => boolean;
   onMessage: (message: string) => void;
   onError: (message: string) => void;
+  onClearError: (message: string) => void;
   requestUpdate: () => void;
 };
 
@@ -57,6 +58,7 @@ export class NewSessionDictationControl {
         if (!this.options.canCommit()) {
           return;
         }
+        this.options.onClearError(t("newSession.dictationHoldToSpeak"));
         const next = this.options.textarea.insertTranscript(transcript);
         if (next !== null) {
           this.options.onMessage(next);

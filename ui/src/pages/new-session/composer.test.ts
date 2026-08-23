@@ -38,6 +38,7 @@ function renderComposer(
     draftAvailable?: boolean;
     onVisibilityChange?: (visibility: NewSessionVisibility) => void;
     message?: string;
+    draftOwnerKey?: string;
     agentId?: string;
     context?: ApplicationContext;
     onInput?: (message: string) => void;
@@ -55,6 +56,7 @@ function renderComposer(
   }
   let message = overrides.message ?? "";
   let agentId = overrides.agentId ?? "main";
+  let draftOwnerKey = overrides.draftOwnerKey ?? "draft:one";
   const renderCurrent = () =>
     render(
       renderNewSessionDraftComposer({
@@ -62,6 +64,7 @@ function renderComposer(
         attachmentDraft,
         canSubmit: overrides.canSubmit ?? true,
         context: overrides.context,
+        draftOwnerKey,
         isCatalogTarget: true,
         message,
         visibility: overrides.visibility,
@@ -98,6 +101,11 @@ function renderComposer(
     rerender: renderCurrent,
     rerenderForAgent: (nextAgentId: string) => {
       agentId = nextAgentId;
+      renderCurrent();
+    },
+    rerenderForDraftRoute: (nextDraftOwnerKey: string, nextMessage: string) => {
+      draftOwnerKey = nextDraftOwnerKey;
+      message = nextMessage;
       renderCurrent();
     },
   };
@@ -257,6 +265,36 @@ describe("new-session composer keyboard submission", () => {
       new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" }),
     );
     expect(message).toBe("$release_notes ");
+  });
+
+  it("closes a skill menu when a route change replaces the owned draft", () => {
+    replaceSlashCommands([
+      {
+        key: "release_notes",
+        name: "release_notes",
+        description: "Draft release notes.",
+        source: "skill",
+        skillModelVisible: true,
+      },
+    ]);
+    const onSubmit = vi.fn();
+    const { composer, rerenderForDraftRoute } = renderComposer({ onSubmit });
+    const textarea = composer.querySelector<HTMLTextAreaElement>("textarea");
+    if (!textarea) {
+      throw new Error("Expected composer textarea");
+    }
+    textarea.value = "$";
+    textarea.setSelectionRange(1, 1);
+    textarea.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
+    expect(composer.querySelector(".skill-menu")).not.toBeNull();
+
+    rerenderForDraftRoute("draft:two", "replacement task");
+    expect(composer.querySelector(".skill-menu")).toBeNull();
+
+    textarea.dispatchEvent(
+      new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "Enter" }),
+    );
+    expect(onSubmit).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -460,6 +498,7 @@ describe("new-session composer sizing lifecycle", () => {
         attachmentDraft: first.attachmentDraft,
         canSubmit: true,
         context: undefined,
+        draftOwnerKey: "draft:one",
         isCatalogTarget: true,
         message: "typed",
         modelControl: new NewSessionModelControl(() => undefined),
@@ -485,6 +524,7 @@ describe("new-session composer sizing lifecycle", () => {
         attachmentDraft: first.attachmentDraft,
         canSubmit: true,
         context: undefined,
+        draftOwnerKey: "draft:one",
         isCatalogTarget: true,
         message: "restored programmatically",
         modelControl: new NewSessionModelControl(() => undefined),

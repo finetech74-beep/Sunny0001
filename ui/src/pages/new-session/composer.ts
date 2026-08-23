@@ -152,6 +152,7 @@ export class NewSessionComposerTextareaController {
   private capturedSelection: { start: number; end: number } | null = null;
   private skillCommandClient: GatewayBrowserClient | null = null;
   private skillCommandAgentId = "";
+  private skillCommandDraftOwnerKey = "";
   readonly skillMenuState = createSkillMenuState();
 
   readonly ref = (element?: Element) => {
@@ -279,26 +280,40 @@ export class NewSessionComposerTextareaController {
 
   readonly getTextarea = () => this.textarea;
 
-  syncSkillCommandOwner(client: GatewayBrowserClient | null, agentId: string) {
+  syncSkillCommandOwner(
+    client: GatewayBrowserClient | null,
+    agentId: string,
+    draftOwnerKey: string,
+  ) {
     const normalizedAgentId = agentId.trim();
-    if (this.skillCommandClient === client && this.skillCommandAgentId === normalizedAgentId) {
+    if (
+      this.skillCommandClient === client &&
+      this.skillCommandAgentId === normalizedAgentId &&
+      this.skillCommandDraftOwnerKey === draftOwnerKey
+    ) {
       return;
     }
-    // The controller survives agent and Gateway changes. Invalidate its async
-    // menu generation so a prior owner cannot publish completions into the next draft.
+    // The controller survives route, agent, and Gateway changes. Invalidate its
+    // menu generation so a prior owner cannot publish into the next draft.
     this.skillCommandClient = client;
     this.skillCommandAgentId = normalizedAgentId;
+    this.skillCommandDraftOwnerKey = draftOwnerKey;
     resetSkillMenuState(this.skillMenuState);
   }
 
-  ownsSkillCommands(client: GatewayBrowserClient, agentId: string): boolean {
-    return this.skillCommandClient === client && this.skillCommandAgentId === agentId.trim();
+  ownsSkillCommands(client: GatewayBrowserClient, agentId: string, draftOwnerKey: string): boolean {
+    return (
+      this.skillCommandClient === client &&
+      this.skillCommandAgentId === agentId.trim() &&
+      this.skillCommandDraftOwnerKey === draftOwnerKey
+    );
   }
 
   disconnect() {
     this.resetPlaceholder();
     this.skillCommandClient = null;
     this.skillCommandAgentId = "";
+    this.skillCommandDraftOwnerKey = "";
     resetSkillMenuState(this.skillMenuState);
     if (this.textarea) {
       disconnectTextareaOverflowObserver(this.textarea);
@@ -529,6 +544,7 @@ export function renderNewSessionDraftComposer(options: {
   attachmentDraft: NewSessionAttachmentDraft;
   canSubmit: boolean;
   context: import("../../app/context.ts").ApplicationContext | undefined;
+  draftOwnerKey: string;
   isCatalogTarget: boolean;
   message: string;
   visibility?: NewSessionVisibility;
@@ -555,7 +571,11 @@ export function renderNewSessionDraftComposer(options: {
 }) {
   const readSignal = options.attachmentDraft.readSignal;
   const commandClient = options.context?.gateway.snapshot.client ?? null;
-  options.textareaController.syncSkillCommandOwner(commandClient, options.agentId);
+  options.textareaController.syncSkillCommandOwner(
+    commandClient,
+    options.agentId,
+    options.draftOwnerKey,
+  );
   return renderNewSessionComposer({
     attachmentLimits: options.context?.gateway.snapshot.hello?.policy?.attachments,
     attachments: options.attachmentDraft.attachments,
@@ -583,7 +603,11 @@ export function renderNewSessionDraftComposer(options: {
             client: commandClient,
             agentId: options.agentId,
             shouldApply: () =>
-              options.textareaController.ownsSkillCommands(commandClient, options.agentId),
+              options.textareaController.ownsSkillCommands(
+                commandClient,
+                options.agentId,
+                options.draftOwnerKey,
+              ),
           })
       : undefined,
     submitDisabledReason: options.submitDisabledReason,

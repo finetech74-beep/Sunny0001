@@ -167,6 +167,7 @@ class NewSessionPage extends OpenClawLightDomElement {
       canCommit: () => !this.submission.submitting && !this.submission.pendingCloud.sessionKey,
       onMessage: (message) => this.setMessageFromUser(message),
       onError: (message) => this.submission.setError(message),
+      onClearError: (message) => this.submission.clearErrorIf(message),
       requestUpdate: () => this.requestUpdate(),
     });
     this.subscriptions = new SubscriptionsController(this)
@@ -550,6 +551,7 @@ class NewSessionPage extends OpenClawLightDomElement {
           blockedSubmitNotice: this.submission.blockedSubmitNotice(),
           context: this.context,
           isCatalogTarget: catalog.isTarget(this.data),
+          draftOwnerKey: catalog.routeKey(this.data),
           message: this.submission.message,
           visibility: this.submission.visibility,
           draftAvailable: this.submission.canStartAsDraft(),

@@ -3,6 +3,8 @@
 import { render } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { GatewaySessionRow } from "../../../api/types.ts";
+import { i18n } from "../../../i18n/index.ts";
+import { pt_BR } from "../../../i18n/locales/pt-BR.ts";
 import { renderChatSwarmProgress } from "./chat-swarm-progress.ts";
 
 const parentSessionKey = "agent:main:parent";
@@ -31,12 +33,35 @@ function renderProgress(sessions: readonly GatewaySessionRow[]) {
   return container;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  i18n.registerTranslation("pt-BR", pt_BR);
+  await i18n.setLocale("en");
   document.body.replaceChildren();
   vi.useRealTimers();
 });
 
 describe("chat Swarm progress", () => {
+  it("renders completion progress from the active locale", async () => {
+    i18n.registerTranslation("pt-BR", {
+      labsPage: {
+        swarm: {
+          title: "Enxame",
+          progress: "{complete} de {total}",
+        },
+      },
+    });
+    await i18n.setLocale("pt-BR");
+
+    const container = renderProgress([
+      session({ key: "running", status: "running" }),
+      session({ key: "done", status: "done" }),
+    ]);
+
+    expect(
+      container.querySelector(".chat-swarm__header")?.textContent?.replace(/\s+/g, " "),
+    ).toContain("1 de 2");
+  });
+
   it("groups live collector children and maps their task states", () => {
     const container = renderProgress([
       session({ key: "queued", label: "Queued child", subagentRunState: "active" }),

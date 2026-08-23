@@ -47,7 +47,7 @@ export function renderWorkspaceConflictNotice(props: {
         >
         <span class="chat-composer-neighbor-card__copy">
           <strong>${title}</strong>
-          <span>Local versions kept; inspect or take the cloud version.</span>
+          <span>${t("chat.workspaceConflict.summary")}</span>
         </span>
         <span class="chat-workspace-conflict-notice__chevron" aria-hidden="true"
           >${icons.chevronUp}</span
@@ -94,7 +94,7 @@ export function renderWorkspaceConflictNotice(props: {
             </div>`
           : nothing}
         <details class="chat-workspace-conflict-commands-disclosure">
-          <summary>Show commands</summary>
+          <summary>${t("chat.workspaceConflict.showCommands")}</summary>
           <div class="chat-workspace-conflict-ref">
             <span>${t("chat.workspaceConflict.stagedResult")}</span>
             <code>${conflict.stagedResultRef}</code>

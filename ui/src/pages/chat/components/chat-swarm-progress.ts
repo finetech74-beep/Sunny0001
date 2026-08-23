@@ -188,7 +188,12 @@ export function renderChatSwarmProgress({
           >
             <div class="chat-swarm__header">
               <strong title=${group.groupId}>${group.label}</strong>
-              <span>${complete} of ${allTasks.length}</span>
+              <span
+                >${t("labsPage.swarm.progress", {
+                  complete: String(complete),
+                  total: String(allTasks.length),
+                })}</span
+              >
             </div>
             <div class="chat-swarm__progress" aria-hidden="true">
               ${group.phases.map((phase) => {

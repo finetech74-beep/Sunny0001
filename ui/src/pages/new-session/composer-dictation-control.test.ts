@@ -3,15 +3,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const dictationHarness = vi.hoisted(() => ({
-  options: null as null | { onCommit: (transcript: string) => void },
+  options: null as null | {
+    onCommit: (transcript: string) => void;
+    onTap: () => void;
+  },
 }));
 
 vi.mock("../chat/composer-dictation.ts", () => ({
   ComposerDictationController: class {
-    constructor(options: { onCommit: (transcript: string) => void }) {
+    constructor(options: { onCommit: (transcript: string) => void; onTap: () => void }) {
       dictationHarness.options = options;
     }
-    update(options: { onCommit: (transcript: string) => void }) {
+    update(options: { onCommit: (transcript: string) => void; onTap: () => void }) {
       dictationHarness.options = options;
     }
     dispose() {}
@@ -49,6 +52,7 @@ describe("NewSessionDictationControl", () => {
       canCommit: () => canCommit,
       onMessage,
       onError: vi.fn(),
+      onClearError: vi.fn(),
       requestUpdate: vi.fn(),
     });
 
@@ -58,5 +62,34 @@ describe("NewSessionDictationControl", () => {
 
     expect(insertTranscript).not.toHaveBeenCalled();
     expect(onMessage).not.toHaveBeenCalled();
+  });
+
+  it("clears its short-tap hint after a later dictation commits", () => {
+    const onError = vi.fn();
+    const onClearError = vi.fn();
+    const onMessage = vi.fn();
+    const control = new NewSessionDictationControl({
+      textarea: {
+        captureSelection: vi.fn(),
+        insertTranscript: vi.fn(() => "spoken task"),
+      } as never,
+      getClient: () => ({}) as never,
+      isConnected: () => true,
+      canCommit: () => true,
+      onMessage,
+      onError,
+      onClearError,
+      requestUpdate: vi.fn(),
+    });
+
+    control.render();
+    dictationHarness.options?.onTap();
+    const hint = "Hold the microphone to dictate, then release to insert what you said.";
+    expect(onError).toHaveBeenCalledWith(hint);
+
+    dictationHarness.options?.onCommit("spoken task");
+
+    expect(onClearError).toHaveBeenCalledWith(hint);
+    expect(onMessage).toHaveBeenCalledWith("spoken task");
   });
 });
