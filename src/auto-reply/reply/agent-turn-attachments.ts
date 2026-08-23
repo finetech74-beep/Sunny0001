@@ -41,6 +41,15 @@ function hasInboundHistoryMedia(ctx: MsgContext): boolean {
   );
 }
 
+/** Current-turn image indexes that media understanding already rendered as text. */
+export function collectDescribedImageAttachmentIndexes(ctx: MsgContext): Set<number> {
+  return new Set(
+    ctx.MediaUnderstanding?.filter((output) => output.kind === "image.description").map(
+      (output) => output.attachmentIndex,
+    ) ?? [],
+  );
+}
+
 /** Resolves image attachments for the current agent turn and recent image history. */
 export async function resolveAgentTurnAttachments(params: {
   ctx: MsgContext;
@@ -61,13 +70,19 @@ export async function resolveAgentTurnAttachments(params: {
     return { attachments: [], recentHistoryImages: [] };
   }
   const runtime = params.runtime ?? (await loadAgentTurnMediaRuntime());
-  const currentAttachments = runtime
+  const allCurrentAttachments = runtime
     .normalizeAttachments(params.ctx)
     .map((attachment) =>
       normalizeOptionalString(attachment.path)
         ? Object.assign({}, attachment, { url: undefined })
         : attachment,
     );
+  const describedImageAttachmentIndexes = collectDescribedImageAttachmentIndexes(params.ctx);
+  const currentAttachments = allCurrentAttachments.filter(
+    (attachment) =>
+      !describedImageAttachmentIndexes.has(attachment.index) ||
+      !runtime.isImageAttachment(attachment),
+  );
   const recentHistoryImages = includeRecentHistoryImages
     ? resolveRecentInboundHistoryImages({
         ctx: params.ctx,
@@ -75,7 +90,7 @@ export async function resolveAgentTurnAttachments(params: {
       })
     : [];
   const firstHistoryAttachmentIndex =
-    currentAttachments.reduce(
+    allCurrentAttachments.reduce(
       (maxIndex, attachment) =>
         Number.isFinite(attachment.index) ? Math.max(maxIndex, attachment.index) : maxIndex,
       -1,
@@ -141,9 +156,15 @@ export async function resolveAgentTurnAttachments(params: {
     }
   };
 
-  let currentImageResolved = false;
-  const hasCurrentMedia = currentAttachments.length > 0;
-  const hasCurrentImageCandidate = currentAttachments.some(runtime.isImageAttachment);
+  // A described current image already satisfies this turn's image context. Keep that fact so
+  // filtering its raw bytes does not incorrectly revive an unrelated recent-history image.
+  let currentImageResolved = allCurrentAttachments.some(
+    (attachment) =>
+      describedImageAttachmentIndexes.has(attachment.index) &&
+      runtime.isImageAttachment(attachment),
+  );
+  const hasCurrentMedia = allCurrentAttachments.length > 0;
+  const hasCurrentImageCandidate = allCurrentAttachments.some(runtime.isImageAttachment);
   for (const attachment of currentAttachments) {
     currentImageResolved = (await resolveImageAttachment(attachment)) || currentImageResolved;
   }

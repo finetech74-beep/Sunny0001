@@ -2549,6 +2549,176 @@ describe("tryDispatchAcpReplyCore", () => {
     ]);
   });
 
+  it("retains the first payload snapshot while dropping described current images", async () => {
+    setReadyAcpResolution();
+    const describedPath = "/tmp/openclaw-described-current.png";
+    const undescribedPath = "/tmp/openclaw-undescribed-current.jpg";
+    const pdfPath = "/tmp/openclaw-scanned-document.pdf";
+    const pdfPage = {
+      type: "image" as const,
+      mimeType: "image/png",
+      data: Buffer.from("pdf-page").toString("base64"),
+      attachmentIndex: 2,
+    };
+    acpAttachmentBuffers.set(describedPath, ACP_PNG_IMAGE_BYTES);
+    acpAttachmentBuffers.set(undescribedPath, ACP_JPEG_IMAGE_BYTES);
+    acpAttachmentBuffers.set(pdfPath, ACP_PDF_BYTES);
+    mediaUnderstandingMocks.applyMediaUnderstanding.mockImplementationOnce(async (params) => {
+      const ctx = (params as { ctx: { MediaUnderstanding?: unknown[] } }).ctx;
+      const description = {
+        kind: "image.description" as const,
+        attachmentIndex: 0,
+        text: "A described image.",
+        provider: "imageModel",
+      };
+      ctx.MediaUnderstanding = [description];
+      // A second attachment resolution would now lose this previously resolved image.
+      acpAttachmentBuffers.delete(undescribedPath);
+      return {
+        outputs: [description],
+        decisions: [],
+        extractedFileImages: [pdfPage],
+        appliedImage: true,
+        appliedAudio: false,
+        appliedVideo: false,
+        appliedFile: true,
+      };
+    });
+
+    await runDispatch({
+      bodyForAgent: "compare the images and scanned document",
+      ctxOverrides: {
+        media: [
+          { path: describedPath, contentType: "image/png", kind: "image" },
+          { path: undescribedPath, contentType: "image/jpeg", kind: "image" },
+          { path: pdfPath, contentType: "application/pdf", kind: "document" },
+        ],
+      },
+    });
+
+    expect(runTurnCall().attachments).toEqual([
+      {
+        mediaType: "image/jpeg",
+        data: ACP_JPEG_IMAGE_BYTES.toString("base64"),
+      },
+      {
+        mediaType: "image/png",
+        data: pdfPage.data,
+      },
+    ]);
+  });
+
+  it("does not revive recent history when understanding describes the sole current image", async () => {
+    setReadyAcpResolution();
+    const describedPath = "/tmp/openclaw-described-only.png";
+    const historyPath = "/tmp/openclaw-recent-history.png";
+    acpAttachmentBuffers.set(describedPath, ACP_PNG_IMAGE_BYTES);
+    acpAttachmentBuffers.set(historyPath, ACP_JPEG_IMAGE_BYTES);
+    mediaUnderstandingMocks.applyMediaUnderstanding.mockImplementationOnce(async (params) => {
+      const ctx = (
+        params as {
+          ctx: { MediaUnderstanding?: unknown[]; agentText: string };
+        }
+      ).ctx;
+      const description = {
+        kind: "image.description" as const,
+        attachmentIndex: 0,
+        text: "A described image.",
+        provider: "imageModel",
+      };
+      ctx.MediaUnderstanding = [description];
+      ctx.agentText = `${ctx.agentText}\n\n[Image 1]\n${description.text}`;
+      return {
+        outputs: [description],
+        decisions: [],
+        extractedFileImages: [],
+        appliedImage: true,
+        appliedAudio: false,
+        appliedVideo: false,
+        appliedFile: false,
+      };
+    });
+
+    await runDispatch({
+      bodyForAgent: "describe the image",
+      ctxOverrides: {
+        Timestamp: 1_700_000_060_000,
+        media: [{ path: describedPath, contentType: "image/png", kind: "image" }],
+        InboundHistory: [
+          {
+            sender: "@alice",
+            body: "<media:image>",
+            timestamp: 1_700_000_000_000,
+            messageId: "msg-history",
+            media: [{ path: historyPath, contentType: "image/jpeg", kind: "image" }],
+          },
+        ],
+      },
+    });
+
+    expect(mediaUnderstandingMocks.applyMediaUnderstanding).toHaveBeenCalledWith(
+      expect.objectContaining({ deliveredImageIndexes: new Set([0]) }),
+    );
+    expect(runTurnCall().text).toContain("[Image 1]\nA described image.");
+    expect(runTurnCall().text).not.toContain("Recent image 1");
+    expect(runTurnCall().attachments).toBeUndefined();
+  });
+
+  it("drops a retained history fallback when understanding later describes the current image", async () => {
+    setReadyAcpResolution();
+    const currentPath = "/tmp/openclaw-current-unreadable.png";
+    const historyPath = "/tmp/openclaw-history-fallback.png";
+    acpAttachmentBuffers.set(historyPath, ACP_JPEG_IMAGE_BYTES);
+    mediaUnderstandingMocks.applyMediaUnderstanding.mockImplementationOnce(async (params) => {
+      const ctx = (
+        params as {
+          ctx: { MediaUnderstanding?: unknown[]; agentText: string };
+        }
+      ).ctx;
+      const description = {
+        kind: "image.description" as const,
+        attachmentIndex: 0,
+        text: "The current image was described by the understanding path.",
+        provider: "imageModel",
+      };
+      ctx.MediaUnderstanding = [description];
+      ctx.agentText = `${ctx.agentText}\n\n[Image 1]\n${description.text}`;
+      return {
+        outputs: [description],
+        decisions: [],
+        extractedFileImages: [],
+        appliedImage: true,
+        appliedAudio: false,
+        appliedVideo: false,
+        appliedFile: false,
+      };
+    });
+
+    await runDispatch({
+      bodyForAgent: "describe the current image",
+      ctxOverrides: {
+        Timestamp: 1_700_000_060_000,
+        media: [{ path: currentPath, contentType: "image/png", kind: "image" }],
+        InboundHistory: [
+          {
+            sender: "@alice",
+            body: "<media:image>",
+            timestamp: 1_700_000_000_000,
+            messageId: "msg-history-fallback",
+            media: [{ path: historyPath, contentType: "image/jpeg", kind: "image" }],
+          },
+        ],
+      },
+    });
+
+    expect(mediaUnderstandingMocks.applyMediaUnderstanding).toHaveBeenCalledWith(
+      expect.objectContaining({ deliveredImageIndexes: new Set([1]) }),
+    );
+    expect(runTurnCall().text).toContain("The current image was described");
+    expect(runTurnCall().text).not.toContain("Recent image 1");
+    expect(runTurnCall().attachments).toBeUndefined();
+  });
+
   it("preserves chat.send inline image attachments over recent history images", async () => {
     setReadyAcpResolution();
     const image = {

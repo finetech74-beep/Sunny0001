@@ -159,6 +159,50 @@ describe("resolveCurrentTurnImages", () => {
     });
   });
 
+  it("hydrates only current images not already described as text", async () => {
+    await withTestDir({ prefix: "openclaw-current-turn-described-" }, async (base) => {
+      const describedPath = path.join(base, "described.png");
+      const undescribedPath = path.join(base, "undescribed.jpg");
+      await fs.writeFile(describedPath, PNG_IMAGE_BYTES);
+      await fs.writeFile(undescribedPath, JPEG_IMAGE_BYTES);
+
+      const result = await resolveCurrentTurnImages({
+        ctx: {
+          Body: "compare these images",
+          media: [
+            { path: describedPath, contentType: "image/png", kind: "image", workspaceDir: base },
+            {
+              path: undescribedPath,
+              contentType: "image/jpeg",
+              kind: "image",
+              workspaceDir: base,
+            },
+          ],
+          MediaUnderstanding: [
+            {
+              kind: "image.description",
+              attachmentIndex: 0,
+              text: "A described image.",
+              provider: "imageModel",
+            },
+          ],
+        } satisfies MsgContext,
+        cfg: {} as OpenClawConfig,
+      });
+
+      expect(result).toEqual({
+        images: [
+          {
+            type: "image",
+            data: JPEG_IMAGE_BYTES.toString("base64"),
+            mimeType: "image/jpeg",
+          },
+        ],
+        imageOrder: ["inline"],
+      });
+    });
+  });
+
   it.each([undefined, "application/pdf", "application/octet-stream", "image/png"] as const)(
     "never hydrates valid image bytes when the authoritative document MIME is %s",
     async (contentType) => {

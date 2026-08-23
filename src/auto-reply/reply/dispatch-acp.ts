@@ -53,6 +53,7 @@ import type { FinalizedRuntimeMsgContext } from "../templating.js";
 import { createLazyAcpElicitationHandler } from "./acp-elicitation-handler-lazy.js";
 import { createAcpReplyProjector } from "./acp-projector.js";
 import {
+  collectDescribedImageAttachmentIndexes,
   loadAgentTurnMediaRuntime,
   resolveAgentTurnAttachments,
   resolveInlineAgentImageAttachments,
@@ -764,8 +765,8 @@ export async function tryDispatchAcpReplyCore(params: {
       auditTerminalOutcome = "blocked";
       throw agentPolicyError;
     }
-    // Resolve turn attachments before media understanding so marker rendering
-    // suppresses exactly the image indexes ACP will deliver with the turn.
+    // Resolve payload bytes once so marker accounting and dispatch share the same snapshot.
+    // Media understanding may mutate context or make the original source unreadable.
     const resolvedTurnAttachments = await resolveAgentTurnAttachments({
       ctx: params.ctx,
       cfg: params.cfg,
@@ -794,14 +795,33 @@ export async function tryDispatchAcpReplyCore(params: {
     }
 
     const promptText = resolveAcpPromptText(params.ctx);
-    const mediaAttachments = resolvedTurnAttachments.attachments;
+    const describedImageIndexes = collectDescribedImageAttachmentIndexes(params.ctx);
+    const resolvedAttachmentIndexes = resolvedTurnAttachments.attachmentIndexes ?? [];
+    // History payloads are the resolved suffix because the resolver appends them after current
+    // media. Keep attachment bytes and source indexes zipped while filtering that snapshot.
+    const recentHistoryStartIndex =
+      resolvedTurnAttachments.attachments.length -
+      resolvedTurnAttachments.recentHistoryImages.length;
+    const mediaAttachmentEntries = resolvedTurnAttachments.attachments.flatMap(
+      (attachment, index) => {
+        const sourceIndex = resolvedAttachmentIndexes[index];
+        const excluded =
+          sourceIndex === undefined ||
+          describedImageIndexes.has(sourceIndex) ||
+          (describedImageIndexes.size > 0 && index >= recentHistoryStartIndex);
+        return excluded ? [] : [{ attachment, sourceIndex }];
+      },
+    );
+    const mediaAttachments = mediaAttachmentEntries.map((entry) => entry.attachment);
+    const mediaAttachmentIndexes = mediaAttachmentEntries.map((entry) => entry.sourceIndex);
+    const recentHistoryImages =
+      describedImageIndexes.size > 0 ? [] : resolvedTurnAttachments.recentHistoryImages;
     const inlineAttachments = resolveInlineAgentImageAttachments(params.images);
     const extractedAttachments = resolveInlineAgentImageAttachments(
       extractedFileImages.map(stripExtractedFileImageMetadata),
     );
     const mediaAttachmentsAreOnlyRecentHistory =
-      mediaAttachments.length > 0 &&
-      mediaAttachments.length === resolvedTurnAttachments.recentHistoryImages.length;
+      mediaAttachments.length > 0 && mediaAttachments.length === recentHistoryImages.length;
     const useMediaAttachments =
       mediaAttachments.length > 0 &&
       !(
@@ -813,7 +833,7 @@ export async function tryDispatchAcpReplyCore(params: {
       appendOrderedAcpAttachments({
         entries: attachmentEntries,
         attachments: mediaAttachments,
-        sourceIndexes: resolvedTurnAttachments.attachmentIndexes,
+        sourceIndexes: mediaAttachmentIndexes,
       });
     } else {
       appendOrderedAcpAttachments({
@@ -830,7 +850,7 @@ export async function tryDispatchAcpReplyCore(params: {
     const turnPromptText = useMediaAttachments
       ? appendRecentHistoryImageContext({
           promptText,
-          images: resolvedTurnAttachments.recentHistoryImages,
+          images: recentHistoryImages,
         })
       : promptText;
     transcriptPromptText = turnPromptText;
