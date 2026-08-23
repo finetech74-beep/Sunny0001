@@ -74,6 +74,7 @@ function removeReplyDispatchRuntimeProjections(
 
 type PreparedReplyDispatchPublicationHost = Readonly<{
   isGatewayLifecycleActive: () => boolean;
+  getPendingOwnerPublication: (agentId: string) => Promise<unknown> | undefined;
   getPendingReplacement: () => Promise<void> | undefined;
 }>;
 
@@ -105,6 +106,11 @@ export class PreparedReplyDispatchPublicationOwner {
     for (;;) {
       if (!this.host.isGatewayLifecycleActive()) {
         return undefined;
+      }
+      const pendingOwner = this.host.getPendingOwnerPublication(agentId);
+      if (pendingOwner) {
+        await pendingOwner;
+        continue;
       }
       const replacement = this.host.getPendingReplacement();
       if (replacement) {

@@ -140,12 +140,15 @@ function findConfiguredOwnerCandidates(
       : identityCandidates;
 }
 
-/** Whether a configured owner matches the requesting runtime's identity/directory. */
-export function hasConfiguredOwnerMatching(
+export function resolveConfiguredOwnerPublication(
   owners: Map<string, PreparedModelRuntimeOwner>,
   rawInput: PreparedModelRuntimeInput,
-): boolean {
-  return findConfiguredOwnerCandidates(owners, rawInput).length > 0;
+): { matches: boolean; pending?: Promise<PreparedModelRuntimeSnapshot> } {
+  const candidates = findConfiguredOwnerCandidates(owners, rawInput);
+  return {
+    matches: candidates.length > 0,
+    pending: candidates.length === 1 ? candidates[0]?.pending : undefined,
+  };
 }
 
 export function resolveConfiguredOwner(
@@ -425,6 +428,9 @@ export async function publishPreparedModelRuntimeOwnerBatch(params: {
     owner.pendingPluginGeneration = params.reusePluginGenerations
       ? owner.pluginGeneration
       : undefined;
+    // Auth invalidation wraps this batch in a transaction-wide promise. The batch promise keeps
+    // its own supersession guard, then restores the outer promise until dispatch publication.
+    const previousPending = owner.pending;
     const generation = owner.generation;
     const key = ownerKey(input);
     let registered = params.owners.get(key) === owner;
@@ -443,12 +449,17 @@ export async function publishPreparedModelRuntimeOwnerBatch(params: {
         params.owners.get(key) === owner,
       key,
       generation,
+      previousPending,
       markRegistered: () => {
         registered = true;
       },
       owner,
     };
   });
+  const candidatePublications = new Map<
+    PreparedModelRuntimeOwner,
+    Promise<PreparedModelRuntimeSnapshot>
+  >();
   const groups = new Map<PreparedModelRuntimeOwner["catalogMode"], typeof candidates>();
   for (const candidate of candidates) {
     const group = groups.get(candidate.catalogMode);
@@ -551,7 +562,9 @@ export async function publishPreparedModelRuntimeOwnerBatch(params: {
         }
         candidate.owner.snapshot = result.snapshot;
         candidate.owner.pluginGeneration = result.pluginGeneration;
-        candidate.owner.pending = undefined;
+        if (candidate.owner.pending === candidatePublications.get(candidate.owner)) {
+          candidate.owner.pending = candidate.previousPending;
+        }
         candidate.owner.needsRefresh = false;
       }
     } catch (error) {
@@ -563,7 +576,9 @@ export async function publishPreparedModelRuntimeOwnerBatch(params: {
         if (!candidate.isCurrent()) {
           continue;
         }
-        candidate.owner.pending = undefined;
+        if (candidate.owner.pending === candidatePublications.get(candidate.owner)) {
+          candidate.owner.pending = candidate.previousPending;
+        }
         candidate.owner.needsRefresh = true;
         candidate.owner.refreshError = refreshError;
       }
@@ -581,6 +596,7 @@ export async function publishPreparedModelRuntimeOwnerBatch(params: {
       }
       return results.get(candidate.owner)!.snapshot;
     });
+    candidatePublications.set(candidate.owner, pending);
     candidate.owner.pending = pending;
     void pending.catch(() => undefined);
   }
